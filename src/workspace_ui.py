@@ -83,8 +83,28 @@ def build_workspace(app):
         entry.pack(side='left', padx=(0, 12))
         app.inputs.append(entry.entry)
         app.buttons.append(entry.button)
-    quick = ttk.Frame(config)
-    quick.grid(row=2, column=1, columnspan=2, sticky='w')
+    # 조회 기간이 곧 작업할 달이다. 어느 폴더를 쓰는지 늘 보이게 한다.
+
+    def show_work_folder(*_):
+        folder = app.work_folder(quiet=True)
+        app.work_label.configure(text=f'이번 작업 폴더: {folder}  (조회 기간 종료일의 달)' if folder
+                                 else '이번 작업 폴더: 조회 기간을 확인해 주세요')
+        reload = getattr(getattr(app, 'result_tab', None), 'reload', None)
+        if reload and folder is not None and getattr(app, '_shown_work_folder', None) != folder:
+            app._shown_work_folder = folder
+            try:
+                reload()
+            except Exception:
+                pass
+    period_box = ttk.Frame(config)
+    period_box.grid(row=2, column=1, columnspan=2, sticky='w')
+    quick = ttk.Frame(period_box)
+    quick.pack(anchor='w')
+    app.work_label = ttk.Label(period_box, style='UX.Subtitle.TLabel')
+    app.work_label.pack(anchor='w', pady=(6, 0))
+    for variable in (app.folder, app.from_date, app.to_date):
+        variable.trace_add('write', show_work_folder)
+    app.after_idle(show_work_folder)
     for name, cmd in [('기간 선택', app.pick_period), *[(n, lambda n=n: app.set_period(n)) for n in ('오늘', '최근 7일', '이번 달', '지난달')]]:
         button = ttk.Button(quick, text=name, command=cmd)
         button.pack(side='left', padx=(0, 4))
@@ -139,7 +159,7 @@ def build_workspace(app):
     more.configure(menu=menu)
     more.pack(side='left', padx=4)
     app.buttons.append(more)
-    app.result_tab = ResultViewer(app.tabs, lambda: paths.folder(app.folder.get().strip()))
+    app.result_tab = ResultViewer(app.tabs, lambda: app.work_folder(quiet=True) or paths.folder(app.folder.get().strip()))
     app.tabs.add(app.result_tab, text='  결과 기록  ')
     app.log_tab = ttk.Frame(app.tabs, padding=10)
     app.tabs.add(app.log_tab, text='  상세 로그  ')

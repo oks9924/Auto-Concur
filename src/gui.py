@@ -138,13 +138,28 @@ class App(tk.Tk):
         if chosen:
             self.folder.set(chosen)
 
+    def work_folder(self, quiet: bool = False) -> Path | None:
+        """조회 기간 종료일이 속한 달의 작업 폴더. 기간이 잘못됐으면 None."""
+        from .work_folder import resolve
+        base = paths.folder(self.folder.get().strip())
+        try:
+            _, last = checked_period(self.from_date.get(), self.to_date.get())
+        except ValueError as exc:
+            if not quiet:
+                messagebox.showerror("조회 기간 확인", str(exc), parent=self)
+            return None
+        return resolve(base, parse_date(last))
+
     def edit_worksheet(self) -> None:
         from .worksheet_editor import Editor
         from .update_concur import pick_sheet
-        folder = paths.folder(self.folder.get().strip())
+        folder = self.work_folder()
+        if folder is None:
+            return
         source = pick_sheet(folder, None)
         if source is None:
-            messagebox.showinfo('작업지 없음', '먼저 ① 전표 준비의 [작업지 생성]을 눌러 주세요.', parent=self)
+            messagebox.showinfo('작업지 없음', f'이 달의 작업 폴더에 작업지가 없습니다.\n{folder}\n\n'
+                                '조회 기간이 맞는지 보고, 맞으면 ① 전표 준비의 [전표 다운로드] → [작업지 생성]부터 해 주세요.', parent=self)
             return
         try:
             cfg = {**self.cfg, 'attendee_default': self.attendee.get().strip()}
@@ -280,13 +295,17 @@ class App(tk.Tk):
         except ValueError as exc:
             messagebox.showerror("조회 기간 확인", str(exc), parent=self)
             return
+        folder = self.work_folder()
+        if folder is None:
+            return
         limit = self._limit()
         def work() -> None:
+            print(f"작업 폴더: {folder}")
             download_slips = _module("download_slips")
             return download_slips.download(
                 download_slips._norm_date(from_date),
                 download_slips._norm_date(to_date),
-                paths.folder(self.cfg["downloads_dir"]),
+                folder,
                 limit,
             )
 
@@ -297,8 +316,12 @@ class App(tk.Tk):
         )
 
     def step_organize(self) -> None:
+        folder = self.work_folder()
+        if folder is None:
+            return
         def work() -> None:
-            return _module("organize").organize(paths.folder(self.cfg["downloads_dir"]), True)
+            print(f"작업 폴더: {folder}")
+            return _module("organize").organize(folder, True)
 
         self._start(
             "작업지 생성",
@@ -310,10 +333,13 @@ class App(tk.Tk):
 
     def step_update(self) -> None:
         """카드 경비와 저장된 마일리지를 한 Concur 세션에서 이어 처리한다."""
+        folder = self.work_folder()
+        if folder is None:
+            return
         limit = self._limit()
         def work() -> None:
+            print(f"작업 폴더: {folder}")
             update_concur = _module("update_concur")
-            folder = paths.folder(self.cfg["downloads_dir"])
             return update_concur.run(
                 folder,
                 True,
