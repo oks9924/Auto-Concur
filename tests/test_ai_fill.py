@@ -117,20 +117,39 @@ def test_키가_틀리면_알아들을_말로():
         ai_fill.ask(api, ai_fill.DEFAULT_MODEL, "{}")
 
 
-def test_키는_사용자_폴더에_저장되고_화면엔_끝_4자리만(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+@pytest.fixture
+def key_home(tmp_path, monkeypatch):
+    # 진짜 사용자 폴더(%APPDATA%)를 건드리지 않게 어느 OS에서든 임시 폴더로 돌린다.
+    home = tmp_path / "auto-concur"
+    monkeypatch.setattr(secret_store, "folder", lambda: home)
     monkeypatch.delenv(secret_store.ENV, raising=False)
+    return home
+
+
+def test_키는_사용자_폴더에_저장되고_화면엔_끝_4자리만(key_home):
     assert secret_store.load() == ""
     secret_store.save("  ABCDEFGH12345678  ")
     assert secret_store.load() == "ABCDEFGH12345678"
-    assert secret_store.folder() == tmp_path / "auto-concur"
     assert secret_store.hint(secret_store.load()) == "…5678"
     secret_store.clear()
     assert secret_store.load() == ""
 
 
-def test_키가_없으면_환경변수를_쓴다(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+def test_기본_위치는_프로그램_폴더_밖(monkeypatch):
+    monkeypatch.setenv("APPDATA", "C:/Users/me/AppData/Roaming")
+    assert "Auto-Concur" in str(secret_store.folder()) or "auto-concur" in str(secret_store.folder())
+    from src import paths
+    assert paths.base() not in secret_store.folder().parents
+
+
+@pytest.mark.skipif(not __import__("sys").platform.startswith("win"), reason="DPAPI 는 Windows 에만")
+def test_윈도우에서는_파일에_키가_그대로_남지_않는다(key_home):
+    secret_store.save("PLAINTEXT-KEY-123456")
+    assert b"PLAINTEXT-KEY" not in (key_home / "bedrock-key.bin").read_bytes()
+    assert secret_store.load() == "PLAINTEXT-KEY-123456"
+
+
+def test_키가_없으면_환경변수를_쓴다(key_home, monkeypatch):
     monkeypatch.setenv(secret_store.ENV, "from-env")
     assert secret_store.load() == "from-env"
 
