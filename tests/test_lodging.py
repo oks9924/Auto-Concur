@@ -331,6 +331,33 @@ def test_Concur가_거부하면_성공으로_세지_않는다():
     assert not REJECTED_RE.search("참석자 목록을 저장하시겠습니까?")
 
 
+def test_오류_머리글이어도_저장됐다는_안내는_거부가_아니다(monkeypatch, capsys):
+    """2026-12-09 실측: 영수증을 붙이고 저장했더니 '오류 이 경비가 저장되었지만, 필수 정보가
+    누락되었거나 …' 창이 떴다. 저장은 된 것인데 거부로 세서 '결과 확인 필요' 가 됐다."""
+    from src import fix_expenses as fx
+    from src.attach_receipts import Row
+    told = ("오류 이 경비가 저장되었지만, 필수 정보가 누락되었거나 리포트를 제출할 수 있게 "
+            "되기 전에 해결해야 하는 오류가 있습니다. 닫기")
+    monkeypatch.setattr(fx.concur_ui, 'click_target', lambda *a, **k: None)
+    monkeypatch.setattr(fx, '_dismiss_dialog', lambda page, wait_ms=0: told)
+    page = type('P', (), {'wait_for_timeout': lambda self, ms: None})()
+    fx._save_expense(page, Row(0, None, 1000, '', 'E1'), 'https://x/report', reopen=False)
+    out = capsys.readouterr().out
+    assert '저장됐습니다' in out and not out.rstrip().endswith('닫기')
+
+
+def test_진짜_거부는_닫기_버튼_이름을_빼고_알린다(monkeypatch):
+    from src import fix_expenses as fx
+    from src.attach_receipts import AttachError, Row
+    monkeypatch.setattr(fx.concur_ui, 'click_target', lambda *a, **k: None)
+    monkeypatch.setattr(fx, '_dismiss_dialog', lambda page, wait_ms=0:
+                        '오류 계속하려면 다음에 관한 유효한 정보를 제공해야 합니다. 날짜 범위 닫기')
+    page = type('P', (), {'wait_for_timeout': lambda self, ms: None})()
+    with pytest.raises(AttachError) as caught:
+        fx._save_expense(page, Row(0, None, 1000, '', 'E1'), 'https://x/report', reopen=False)
+    assert str(caught.value).endswith('날짜 범위')
+
+
 def test_빠진_날짜는_읽은_값까지_보여준다():
     """'적었는데 왜 안 넣냐'가 되면, 잘못 읽은 건지 정말 빈 건지 갈려야 한다."""
     import inspect

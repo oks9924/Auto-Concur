@@ -114,6 +114,9 @@ class Driver:
 
     def apply_edit(self, plan):
         self.guard()
+        reason = plan.hold_reason()
+        if reason:
+            raise ar.AttachError(reason)  # GraphQL 로도 화면으로도 보내지 않는다
         fields = None if gq.disabled() else self._fields_only(plan)
         if fields or (plan.attendee and not plan.lodging and not gq.disabled()):
             try:
@@ -167,6 +170,12 @@ class Driver:
                 checks.append(bool(actual and expected and expected in actual))
             finally:
                 page.keyboard.press('Escape')
+        if any(value is False for value in checks):
+            # 이미 계획과 다른 값이 있으면 결과는 '아직 안 됨' 으로 정해졌다(아래 규칙과 같다).
+            # 참석자·명세는 더 읽지 않는다. 특히 유형이 아직 바뀌지 않은 경비는 참석자 창이
+            # 없는 유형일 수 있어서, 반영 전 확인이 30초를 기다리다 실패했다
+            # (2026-12-09 실측: '유형 -> 내부 직원간 식음료' 7건이 반영 전 확인에서 보류).
+            return False
         lodging = plan.lodging
         if lodging:
             for hint, expected in ((fx.HINT_LOCATION, lodging.location), (fx.HINT_CHANNEL, lodging.channel)):

@@ -139,6 +139,17 @@ def test_finish_one_expense_before_next_and_keep_existing_receipt(monkeypatch,tm
     assert all(v['state']=='verified' for k,v in Journal(tmp_path/'concur-progress.json').data['tasks'].items() if '|expense|' in k)
 
 
+def test_lodging_type_without_dates_holds_edit_but_attaches_receipt(monkeypatch,tmp_path,capsys):
+    """2026-12-09 실측: 숙박비로 바꾸는 3건이 날짜 없이 저장을 시도해 Concur가 거부했다."""
+    s=source(tmp_path)
+    lodging=sheet.SheetRow(s.when, s.amount, s.merchant, s.approval, '숙박비', '', '출장 숙박', '')
+    run,driver=setup(monkeypatch,tmp_path,[s],[lodging],[row()])
+    result=run()
+    assert result==1 and result.stats['held']==1
+    assert ('attach','E0') in driver.actions and ('edit','E0') not in driver.actions
+    assert '입력 보류' in capsys.readouterr().out
+
+
 def test_partial_list_values_read_from_detail(monkeypatch,tmp_path):
     s=source(tmp_path)
     run,driver=setup(monkeypatch,tmp_path,[s],[entry(s)],[row(day=None,amount=None)],details=[row()])

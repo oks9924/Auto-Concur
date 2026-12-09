@@ -68,11 +68,23 @@ def test_영수증_유무도_빈_자리만_채운다(monkeypatch):
     assert rows[0].has_receipt is True
 
 
-def test_영수증_판정이_어긋나면_비운다(monkeypatch):
-    serve(monkeypatch, api_of(('E1', date(2026, 9, 7), 1, False)))
+def test_영수증은_한쪽이라도_있으면_있다(monkeypatch):
+    """2026-12-09 실측: 첨부 직후 화면 True / GraphQL False, 긴 목록에서 화면 False /
+    GraphQL True. 비우면 멀쩡한 건이 보류되고 '없음' 을 고르면 중복 첨부가 된다."""
+    for mine, theirs in ((True, False), (False, True)):
+        serve(monkeypatch, api_of(('E1', date(2026, 9, 7), 1, theirs)))
+        monkeypatch.setattr(gq, 'settling', lambda eid: False)
+        rows = rows_of(('E1', date(2026, 9, 7), 1, mine))
+        gq.fill_gaps(FakePage(), rows)
+        assert rows[0].has_receipt is True
+
+
+def test_날짜_금액이_어긋나면_여전히_비운다(monkeypatch):
+    serve(monkeypatch, api_of(('E1', date(2026, 9, 8), 2, True)))
+    monkeypatch.setattr(gq, 'settling', lambda eid: False)
     rows = rows_of(('E1', date(2026, 9, 7), 1, True))
     gq.fill_gaps(FakePage(), rows)
-    assert rows[0].has_receipt is None
+    assert rows[0].when is None and rows[0].amount is None
 
 
 def test_GraphQL이_모르는_값은_건드리지_않는다(monkeypatch):
@@ -164,17 +176,17 @@ def test_어떤_예외도_본_작업을_막지_않는다(capsys):
 def test_방금_쓴_값은_어긋남으로_안_본다(monkeypatch, capsys):
     """2026-11-06 실측: 영수증을 붙인 직후 화면 True / GraphQL False.
     전파 지연이지 모순이 아니다 - 비우면 멀쩡한 건이 보류된다."""
-    serve(monkeypatch, api_of(('E1', date(2026, 9, 7), 1, False)))
+    serve(monkeypatch, api_of(('E1', date(2026, 9, 7), 2, False)))
     gq.wrote('E1')
     rows = rows_of(('E1', date(2026, 9, 7), 1, True))
     gq.fill_gaps(FakePage(), rows)
-    assert rows[0].has_receipt is True                  # 화면 값을 둔다
+    assert rows[0].amount == 1 and rows[0].has_receipt is True   # 화면 값을 둔다
     assert '아직 못 따라왔습니다' in capsys.readouterr().out
 
 
 def test_오래된_어긋남은_그대로_비운다(monkeypatch):
-    serve(monkeypatch, api_of(('E1', date(2026, 9, 7), 1, False)))
+    serve(monkeypatch, api_of(('E1', date(2026, 9, 7), 5, True)))
     monkeypatch.setattr(gq, 'settling', lambda eid: False)
     rows = rows_of(('E1', date(2026, 9, 7), 1, True))
     gq.fill_gaps(FakePage(), rows)
-    assert rows[0].has_receipt is None
+    assert rows[0].amount is None
