@@ -57,6 +57,9 @@ DEFAULTS = {
     "attendee_default": "",
     "lodging_location_default": "국내",
     "booking_channel_default": "Others",
+    # AI 빈칸 채우기(Bedrock). 키는 여기 두지 않는다 - secret_store 가 사용자 폴더에 잠가 둔다.
+    "ai_region": "ap-northeast-2",
+    "ai_model": "anthropic.claude-opus-5-5",
 }
 
 # 작업지에서 드롭다운으로만 고르게 할 칸. {칼럼: 설정키}

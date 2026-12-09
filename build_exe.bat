@@ -45,6 +45,8 @@ rem   this only src.gui gets packed and the first button says
 rem   "No module named 'src.download_slips'".
 rem --collect-all playwright: playwright ships a Node driver next to the Python
 rem   package. Without it the exe starts and then fails to launch any browser.
+rem --collect-submodules anthropic: the AI fill-in (Bedrock) is imported only when its
+rem   button is pressed; pack the whole SDK so that first press does not fail.
 rem --noupx: UPX-compressed executables get flagged by antivirus far more often.
 rem   Size is not worth that.
 rem Console stays on: it is where a crash before the window opens shows up, and
@@ -55,6 +57,7 @@ venv\Scripts\python.exe -m PyInstaller ^
   --collect-submodules src ^
   --collect-all playwright ^
   --collect-all tksheet ^
+  --collect-submodules anthropic ^
   --noupx ^
   --clean ^
   --noconfirm ^

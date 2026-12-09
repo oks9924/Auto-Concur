@@ -1,0 +1,184 @@
+"""AI 빈칸 채우기: 보내는 것, 받은 것 확인, Bedrock 호출, 키 보관, 표에 넣기.
+
+네트워크는 쓰지 않는다. Bedrock 응답은 가짜 전송(MockTransport)으로 흉내 낸다.
+"""
+import json
+
+import pytest
+
+from src import ai_fill, organize, projects, secret_store, settings
+from src.worksheet import write_json
+
+CODES = settings.DEFAULTS["expense_type_codes"]
+TYPES = list(CODES)
+PARKING = "주차비"
+MEAL = "내부 직원간 식음료"
+
+
+def _row(**kw):
+    row = dict.fromkeys(organize.MANIFEST_COLUMNS, "")
+    row.update({"거래일": "2026-11-03", "거래시각": "12:31:05", "금액": "12000", "가맹점명": "샘플 주차장",
+                "카드번호": "1234-****-****-5678", "승인번호": "00000001", "사업자등록번호": "123-45-67890"})
+    row.update(kw)
+    return row
+
+
+def test_보내는_내용에_카드번호_승인번호가_없다():
+    rows = [_row(), _row(경비유형=PARKING, 코멘트="외근 주차")]
+    text, count = ai_fill.build_request(rows, [0, 1], TYPES, [{"name": "X", "note": "A사"}], "11/3 A사")
+    assert "1234-" not in text and "00000001" not in text and "123-45-67890" not in text
+    body = json.loads(text)
+    assert count == 2
+    assert body["채울_거래"][0]["채울_칸"] == ["경비유형", "비즈니스목적", "코멘트"]
+    assert body["채울_거래"][0]["시각"] == "12:31" and body["채울_거래"][0]["요일"] == "화"
+    assert body["이미_적은_예"] == [{"가맹점": "샘플 주차장", "경비유형": PARKING, "비즈니스목적": "", "코멘트": "외근 주차"}]
+
+
+def test_다_채운_줄은_보내지_않는다():
+    rows = [_row(경비유형=PARKING, 비즈니스목적="a", 코멘트="b")]
+    assert ai_fill.build_request(rows, [0], TYPES, [], "")[1] == 0
+
+
+def _result(**kw):
+    item = {"id": 0, "expense_type": None, "purpose": None, "comment": None, "reason": "r"}
+    item.update(kw)
+    return ai_fill.Suggestions(rows=[item])
+
+
+def test_목록에_없는_유형은_버린다():
+    values, dropped = ai_fill.check([_row()], _result(expense_type="회식비"), TYPES, CODES)
+    assert values == {} and "회식비" in dropped[0]
+
+
+def test_이미_적은_칸은_덮지_않는다():
+    rows = [_row(경비유형=PARKING, 코멘트="사람이 적음")]
+    values, _ = ai_fill.check(rows, _result(expense_type=MEAL, comment="AI"), TYPES, CODES)
+    assert values == {}
+
+
+def test_그_유형에서_안_쓰는_칸은_넣지_않는다():
+    # 주차비는 코멘트만 쓴다 - 비즈니스목적 제안은 버린다
+    values, _ = ai_fill.check([_row()], _result(expense_type=PARKING, purpose="X 프로젝트", comment="외근 주차"), TYPES, CODES)
+    assert values == {0: {"경비유형": PARKING, "코멘트": "외근 주차"}}
+
+
+def test_긴_글과_줄바꿈은_정리한다():
+    values, _ = ai_fill.check([_row(경비유형=MEAL)], _result(purpose="가\n나" + "다" * 300), TYPES, CODES)
+    assert "\n" not in values[0]["비즈니스목적"] and len(values[0]["비즈니스목적"]) == ai_fill.MAX_TEXT
+
+
+def _api(responses, seen=None):
+    import anthropic
+    import httpx2
+
+    def handler(request):
+        if seen is not None:
+            seen.append((dict(request.headers), json.loads(request.content)))
+        status, body = responses.pop(0)
+        return httpx2.Response(status, json=body)
+    return anthropic.Anthropic(base_url="https://bedrock-mantle.ap-northeast-2.api.aws/anthropic", api_key="k-test",
+                               max_retries=0, http_client=anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(handler)))
+
+
+def _message(stop="end_turn", model=ai_fill.DEFAULT_MODEL, rows=None):
+    text = json.dumps({"rows": rows or []}, ensure_ascii=False)
+    return {"id": "msg", "type": "message", "role": "assistant", "model": model, "stop_reason": stop, "stop_sequence": None,
+            "content": [{"type": "text", "text": text}] if stop != "refusal" else [],
+            "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+
+def test_bedrock_요청_모양():
+    seen = []
+    api = _api([(200, _message(rows=[{"id": 0, "expense_type": PARKING, "purpose": None, "comment": "외근", "reason": "r"}]))], seen)
+    result, used = ai_fill.ask(api, ai_fill.DEFAULT_MODEL, "{}")
+    headers, body = seen[0]
+    assert headers["authorization"] == "Bearer k-test"
+    assert body["model"] == "anthropic.claude-opus-5-5"
+    assert body["output_config"]["effort"] == "low" and body["output_config"]["format"]["type"] == "json_schema"
+    assert result.rows[0].expense_type == PARKING and used == ai_fill.DEFAULT_MODEL
+
+
+def test_거절되면_다른_모델로_한_번_더():
+    seen = []
+    api = _api([(200, _message(stop="refusal")), (200, _message(model=ai_fill.FALLBACK_MODEL))], seen)
+    _, used = ai_fill.ask(api, ai_fill.DEFAULT_MODEL, "{}")
+    assert used == ai_fill.FALLBACK_MODEL and [b["model"] for _, b in seen] == [ai_fill.DEFAULT_MODEL, ai_fill.FALLBACK_MODEL]
+
+
+def test_둘_다_거절하면_알린다():
+    api = _api([(200, _message(stop="refusal")), (200, _message(stop="refusal"))])
+    with pytest.raises(ai_fill.AIError, match="거절"):
+        ai_fill.ask(api, ai_fill.DEFAULT_MODEL, "{}")
+
+
+def test_키가_틀리면_알아들을_말로():
+    api = _api([(403, {"type": "error", "error": {"type": "permission_error", "message": "denied"}})])
+    with pytest.raises(ai_fill.AIError, match="API 키"):
+        ai_fill.ask(api, ai_fill.DEFAULT_MODEL, "{}")
+
+
+def test_키는_사용자_폴더에_저장되고_화면엔_끝_4자리만(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv(secret_store.ENV, raising=False)
+    assert secret_store.load() == ""
+    secret_store.save("  ABCDEFGH12345678  ")
+    assert secret_store.load() == "ABCDEFGH12345678"
+    assert secret_store.folder() == tmp_path / "auto-concur"
+    assert secret_store.hint(secret_store.load()) == "…5678"
+    secret_store.clear()
+    assert secret_store.load() == ""
+
+
+def test_키가_없으면_환경변수를_쓴다(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv(secret_store.ENV, "from-env")
+    assert secret_store.load() == "from-env"
+
+
+def test_프로젝트_목록(tmp_path, monkeypatch):
+    monkeypatch.setattr(projects.paths, "base", lambda: tmp_path)
+    assert projects.load() == []
+    projects.save([{"name": " X ", "note": "A사 공장"}, {"name": "", "note": "빈 이름은 버림"}])
+    assert projects.load() == [{"name": "X", "note": "A사 공장"}]
+    with pytest.raises(ValueError):
+        projects.clean([{"name": "X"}, {"name": "x"}])
+
+
+@pytest.fixture
+def editor(tmp_path, monkeypatch, tk_window):
+    import tkinter as tk
+    from src.worksheet_editor import Editor
+    tk_window.withdraw()
+    rows = [_row(가맹점명=f"가게 {i}", 승인번호=str(i), 파일명=f"{i}.pdf") for i in (1, 2)]
+    rows[1]["코멘트"] = "사람이 적음"
+    path = tmp_path / "workbook.json"
+    write_json(path, {"version": 1, "rows": rows})
+    monkeypatch.setattr(tk.Toplevel, "deiconify", lambda self: None)
+    window = Editor(tk_window, path, settings.DEFAULTS)
+    tk_window.update()
+    yield window
+    if window.pending:
+        window.after_cancel(window.pending)
+    window.destroy()
+
+
+def test_표에는_빈칸에만_넣고_한_번에_되돌린다(editor):
+    col = editor.COLUMNS.index
+    filled = editor.apply_ai({0: {"경비유형": PARKING, "코멘트": "외근 주차"}, 1: {"코멘트": "AI가 덮으면 안 됨"}})
+    assert filled == 2
+    data = editor.table.get_sheet_data()
+    assert data[0][col("경비유형")] == PARKING and data[0][col("코멘트")] == "외근 주차"
+    assert data[1][col("코멘트")] == "사람이 적음"
+    assert editor.ai_cells == {(0, "경비유형"), (0, "코멘트")}
+    assert editor.model.rows[0]["코멘트"] == "외근 주차"
+    editor.table.undo()
+    editor.update()
+    data = editor.table.get_sheet_data()
+    assert data[0][col("경비유형")] == "" and data[0][col("코멘트")] == ""
+
+
+def test_사람이_고친_칸은_보라색에서_빠진다(editor):
+    editor.apply_ai({0: {"코멘트": "AI"}})
+    editor.table.set_cell_data(0, editor.COLUMNS.index("코멘트"), "내가 고침")
+    editor.modified({"cells": {"table": {(0, editor.COLUMNS.index("코멘트")): "AI"}}})
+    assert (0, "코멘트") not in editor.ai_cells

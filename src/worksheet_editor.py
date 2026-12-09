@@ -26,6 +26,9 @@ class Editor(tk.Toplevel):
         self.cfg, self.model, self.on_run = dict(cfg), model, on_run
         self.pending = None
         self.loading = False
+        # AI가 넣은 칸 {(행, 칼럼이름)}. 사람이 고치면 빠지고, 남은 칸은 보라색으로 보인다.
+        self.ai_cells = set()
+        self.applying_ai = False
         self.attendee_picker = None
         self.title('경비 입력 · Auto-Concur')
         width, height = min(1240, self.winfo_screenwidth()-60), min(700, self.winfo_screenheight()-100)
@@ -62,6 +65,9 @@ class Editor(tk.Toplevel):
         more.grid(row=0, column=6, sticky='ew', padx=3)
         ttk.Button(tools, text='추가 참석자 선택', command=self.pick_extra_attendees).grid(row=1, column=0, sticky='ew', padx=(0, 5), pady=3)
         ttk.Button(tools, text='자주 쓰는 참석자 관리', command=lambda: show_manager(self)).grid(row=1, column=1, columnspan=2, sticky='w', pady=3)
+        ttk.Button(tools, text='AI로 빈칸 채우기', command=self.ai_fill).grid(row=1, column=3, sticky='ew', padx=(0, 5), pady=3)
+        ttk.Button(tools, text='프로젝트 관리', command=self.manage_projects).grid(row=1, column=4, sticky='ew', padx=(0, 5), pady=3)
+        ttk.Button(tools, text='AI 설정', command=self.ai_settings).grid(row=1, column=5, sticky='ew', padx=(0, 5), pady=3)
         filters = ttk.Frame(self, padding=(16, 0, 16, 5))
         filters.grid(row=2, column=0, sticky='ew')
         ttk.Label(filters, text='검색').pack(side='left')
@@ -419,13 +425,15 @@ class Editor(tk.Toplevel):
         changed_cells = (event.get('cells', {}).get('table', {})
                          if isinstance(event, dict) else {})
         changed_rows = {r for r, _ in changed_cells}
+        if not self.applying_ai:
+            self.ai_cells -= {(r, self.COLUMNS[c]) for r, c in changed_cells if 0 <= c < len(self.COLUMNS)}
         targets = changed_rows or range(len(self.model.rows))
         for row_index in targets:
             if 0 <= row_index < len(self.model.rows):
                 self.table.set_cell_data(row_index, 0, self.row_status(self.model.rows[row_index]), redraw=False)
 
         type_col = self.COLUMNS.index('경비유형')
-        if not changed_cells or any(c == type_col for _, c in changed_cells):
+        if not changed_cells or any(c == type_col for _, c in changed_cells) or self.applying_ai:
             self.highlight_inputs(redraw=False)
         self.table.refresh()
         if self.pending:
@@ -444,12 +452,73 @@ class Editor(tk.Toplevel):
             for name in fields:
                 self.table.highlight_cells(row=r, column=self.COLUMNS.index(name),
                                            bg='#d9efdc', fg='#173d22', redraw=False)
+        for r, name in self.ai_cells:
+            if r < len(self.model.rows):
+                self.table.highlight_cells(row=r, column=self.COLUMNS.index(name),
+                                           bg='#e9e3ff', fg='#3b2a7a', redraw=False)
         unregistered = sum(bool(row.get('경비유형', '').strip()) and not input_guide(
             row.get('경비유형'), self.cfg.get('expense_type_codes', {}).get(row.get('경비유형', '').strip()))[1]
             for row in self.model.rows)
         self.guide_summary.set(f'초록: 입력 안내 · 노랑: 안내 미등록 {unregistered}건 (필수 여부 미확인)')
         if redraw:
             self.table.refresh()
+
+    # --- AI 빈칸 채우기 ----------------------------------------------------
+    def ai_fill(self):
+        from .ai_ui import AIFill
+        self.table.close_text_editor(set_data=True)
+        self.sync()
+        return AIFill(self)
+
+    def ai_settings(self):
+        from .ai_ui import AISettings
+        return AISettings(self, self.cfg, self.ai_settings_saved)
+
+    def manage_projects(self):
+        from .ai_ui import ProjectManager
+        return ProjectManager(self)
+
+    def ai_settings_saved(self, values):
+        self.cfg.update(values)
+        master_cfg = getattr(self.master, 'cfg', None)
+        if isinstance(master_cfg, dict):
+            master_cfg.update(values)  # 첫 화면이 설정을 다시 쓸 때 옛 값으로 덮지 않게
+
+    def ai_target_rows(self, selected_only):
+        if not selected_only:
+            return list(range(len(self.model.rows)))
+        rows = {self.table.displayed_row_to_data(r) for r in self.table.get_selected_rows()}
+        current = self.table.get_currently_selected()
+        if current:
+            rows.add(self.table.displayed_row_to_data(current.row))
+        return sorted(rows) or None
+
+    def apply_ai(self, values, asked_rows=None):
+        """제안을 빈칸에만 넣는다. 기다리는 사이 사람이 적은 칸은 건너뛴다. 넣은 칸 수."""
+        self.table.close_text_editor(set_data=True)
+        data = deepcopy(self.table.get_sheet_data())
+        placed = []
+        for r, fields in values.items():
+            if not (0 <= r < len(data)):
+                continue
+            for name, value in fields.items():
+                c = self.COLUMNS.index(name)
+                if str(data[r][c] or '').strip():
+                    continue
+                data[r][c] = value
+                placed.append((r, name))
+        if not placed:
+            return 0
+        self.applying_ai = True
+        try:
+            self.ai_cells |= set(placed)
+            self.table.set_data(0, 0, data=data, undo=True, emit_event=True)
+        finally:
+            self.applying_ai = False
+        self.highlight_inputs()
+        self.status.configure(text=f'AI 제안 {len(placed)}칸을 넣었습니다(보라색). 확인하고 고칠 것은 고친 뒤 [작업지 저장]하세요. '
+                                   'Ctrl+Z 한 번이면 모두 되돌립니다.')
+        return len(placed)
 
     def show_help(self):
         text = (
