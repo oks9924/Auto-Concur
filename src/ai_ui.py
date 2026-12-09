@@ -325,8 +325,10 @@ class AIFill(Dialog):
                             command=self.show_preview).pack(side='left', padx=(0, 12))
         self.status = ttk.Label(box, wraplength=600)
         self.status.grid(row=11, column=0, sticky='w', pady=(10, 0))
-        foot = ttk.Frame(box)
-        foot.grid(row=12, column=0, sticky='ew', pady=(10, 0))
+        # [제안 받기]는 창 맨 아래에 붙인다. 내용 칸 안에 두면 화면 배율(125%·150%)이나
+        # 늘어난 안내 줄 때문에 창 밖으로 밀려 안 보였다(2026-12 실측).
+        foot = ttk.Frame(self, padding=(18, 0, 18, 14))
+        foot.grid(row=1, column=0, sticky='ew')
         ttk.Label(foot, foreground=self.MUTED, wraplength=380, text='제안은 보라색 칸으로 들어갑니다. '
                   '확인하고 [작업지 저장]해야 반영되고, Ctrl+Z 한 번이면 모두 되돌립니다.').pack(side='left')
         ttk.Button(foot, text='닫기', command=self.close).pack(side='right')
@@ -336,7 +338,7 @@ class AIFill(Dialog):
         self.projects_changed()
         self.refresh_key()
         self.bind('<FocusIn>', lambda e: self.refresh_key() if e.widget is self else None)
-        self.geometry('730x640')
+        self.fit_to_content()
         self.bind('<Return>', lambda e: self.run())
         self.present()
 
@@ -383,6 +385,14 @@ class AIFill(Dialog):
             when = p['start'] if p['start'] == p['end'] else f"{p['start']} ~ {p['end']}"
             self.periods.insert('', 'end', iid=str(i), values=(when, p['project']))
         self.show_preview()
+
+    def fit_to_content(self):
+        """내용이 다 보이는 크기로 연다. 화면보다 크면 화면에 맞추고, 버튼 줄은 늘 보인다."""
+        self.update_idletasks()
+        width = max(730, self.winfo_reqwidth())
+        height = min(self.winfo_reqheight() + 10, self.winfo_screenheight() - 80)
+        self.geometry(f'{width}x{height}')
+        self.minsize(600, min(height, 420))
 
     def targets(self):
         indexes = self.editor.ai_target_rows(self.scope.get() == 'selected') or []
