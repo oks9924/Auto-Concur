@@ -233,8 +233,73 @@ def test_panel_shows_list_values_without_focus(editor):
 def test_original_columns_stay_frozen(editor):
     frozen = editor.view.frozen
     shown = [c for c in range(editor.model.columnCount()) if not frozen.isColumnHidden(c)]
-    assert [editor.model.columns[c] for c in shown] == ['상태', '거래일', '거래시각', '금액', '가맹점명']
+    # 상태는 행 번호 ●로, 거래시각은 거래일 칸(11-03 19:24)으로 합쳐 보인다
+    assert [editor.model.columns[c] for c in shown] == ['거래일', '금액', '가맹점명']
     assert frozen.selectionModel() is editor.view.selectionModel()
+    assert editor.view.frozen_width() < 300
+
+
+TRANSIT = '대중교통비(지하철, 버스, 기차, 택시, 통행료 등)'
+
+
+def test_only_type_and_guide_fields_are_editable(editor):
+    from PySide6.QtCore import Qt
+    from src.qt.editor_model import CLOSED_BG
+
+    def can_edit(r, name):
+        return bool(editor.model.flags(editor.model.index(r, col(editor, name))) & Qt.ItemIsEditable)
+    # 유형이 비었으면 다 열려 있다
+    assert can_edit(0, '비즈니스목적') and can_edit(0, '입실날짜')
+    editor.set_cells([(0, '비즈니스목적', '남는 값')])
+    editor.set_cells([(0, '경비유형', TRANSIT)])
+    assert can_edit(0, '코멘트') and can_edit(0, '경비유형')
+    assert not can_edit(0, '비즈니스목적') and not can_edit(0, '참석자') and not can_edit(0, '입실날짜')
+    # 잠긴 칸의 기존 값은 지우지 않고 회색으로 보인다
+    assert value(editor, 0, '비즈니스목적') == '남는 값'
+    assert editor.model.data(editor.model.index(0, col(editor, '비즈니스목적')), Qt.BackgroundRole) == CLOSED_BG
+    # 유형을 바꾸면 열리는 칸도 바뀐다
+    editor.set_cells([(0, '경비유형', MEAL)])
+    assert can_edit(0, '비즈니스목적') and can_edit(0, '참석자') and not can_edit(0, '입실날짜')
+    editor.set_cells([(0, '경비유형', '숙박비')])
+    assert can_edit(0, '입실날짜') and can_edit(0, '숙박위치') and not can_edit(0, '참석자')
+
+
+def test_unregistered_type_keeps_everything_open(editor):
+    from PySide6.QtCore import Qt
+    editor.set_cells([(0, '경비유형', '고객 접대비')])
+    assert editor.model.flags(editor.model.index(0, col(editor, '참석자'))) & Qt.ItemIsEditable
+
+
+def test_locked_cells_are_skipped_but_type_change_in_same_paste_counts(editor, qapp):
+    editor.set_cells([(1, '경비유형', TRANSIT)])
+    qapp.clipboard().setText('목적은 잠김')
+    select(editor, [(1, '비즈니스목적')])
+    editor.paste()
+    assert value(editor, 1, '비즈니스목적') == '' and '잠긴 칸 1개' in editor.status_label.text()
+    # 유형과 목적을 한 번에: 바뀐 유형(식음료) 기준이라 목적이 들어간다
+    qapp.clipboard().setText(f'{MEAL}\t회의')
+    select(editor, [(1, '경비유형')])
+    editor.paste()
+    assert value(editor, 1, '경비유형') == MEAL and value(editor, 1, '비즈니스목적') == '회의'
+
+
+def test_panel_disables_locked_fields(editor):
+    editor.set_cells([(1, '경비유형', TRANSIT)])
+    editor.panel.load(1)
+    fields = editor.panel.fields
+    assert fields['코멘트'].isEnabled() and fields['경비유형'].isEnabled()
+    assert not fields['비즈니스목적'].isEnabled() and not fields['참석자'].isEnabled()
+    assert not editor.panel.extras[sheet.EXTRA_ATTENDEE_COLUMN].isEnabled()
+    assert '🔒' in editor.panel.labels['참석자'].text() and '🔒' in editor.panel.hint.text()
+
+
+def test_needs_check_row_is_marked_in_row_number(editor):
+    from PySide6.QtCore import Qt
+    editor.set_cells([(2, '입실날짜', '2026-11-06')])           # 퇴실이 없어 '입력 확인'
+    assert editor.model.headerData(2, Qt.Vertical) == '● 3'
+    assert '입실·퇴실' in editor.model.headerData(2, Qt.Vertical, Qt.ToolTipRole)
+    assert editor.model.headerData(0, Qt.Vertical) == '1'
+    assert editor.model.data(editor.model.index(0, col(editor, '거래일'))) == '11-03'
 
 
 def test_stay_dialog_validates_range(qapp):

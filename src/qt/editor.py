@@ -23,7 +23,7 @@ from .. import ai_plan, projects, secret_store, settings, sheet
 from ..expense_policy import input_guide
 from ..worksheet import Worksheet
 from .editor_dialogs import BulkDialog, FindReplaceDialog, StayDialog, open_favorites, pick_attendees
-from .editor_model import FILTERS, LOCKED, WIDTHS, EditCommand, ExpenseFilter, ExpenseModel, amount_text
+from .editor_model import FILTERS, HIDDEN, LOCKED, WIDTHS, EditCommand, ExpenseFilter, ExpenseModel, amount_text
 from .theme import STATUS, button, card, chip, label, set_chip
 
 FONT_SIZES = ('10', '11', '12', '14')
@@ -237,36 +237,36 @@ class ExpenseView(QTableView):
 
 
 class DetailPanel(QFrame):
-    """선택한 한 건을 세로로 편집한다. 칸을 벗어나면 표에 바로 들어가고 실행 취소할 수 있다."""
+    """선택한 한 건을 세로로 편집한다. 칸을 벗어나면 표에 바로 들어가고 실행 취소할 수 있다.
+
+    좁게 쓰려고 항목 이름을 입력칸 위에 둔다. 이 경비유형에서 잠긴 칸은 🔒 와 함께 꺼 둔다.
+    """
+    GROUPS = (('입실 ~ 퇴실', ('입실날짜', '퇴실날짜')), ('숙박위치 · Booking Channel', ('숙박위치', 'Booking Channel')))
+    WIDTH = 340
 
     def __init__(self, editor) -> None:
         super().__init__()
         self.setObjectName('detail')
+        self.setMinimumWidth(300)
         self.editor, self.row = editor, None
         self.loading = False
         box = QVBoxLayout(self)
-        box.setContentsMargins(18, 14, 18, 14)
-        box.setSpacing(6)
-        box.addWidget(label('선택한 경비', 'sub'))
+        box.setContentsMargins(16, 12, 16, 12)
+        box.setSpacing(3)
         self.title = label('', 'section', wrap=True)
         box.addWidget(self.title)
+        head = QHBoxLayout()
         self.identity = label('', 'sub', wrap=True)
-        box.addWidget(self.identity)
-        status = QHBoxLayout()
+        head.addWidget(self.identity, 1)
         self.state = chip('영수증만')
-        status.addWidget(self.state)
-        status.addStretch(1)
-        box.addLayout(status)
+        head.addWidget(self.state)
+        box.addLayout(head)
         self.problem = label('', wrap=True)
         self.problem.setStyleSheet('color:#b42318;')
         box.addWidget(self.problem)
-        self.guide = label('', 'sub', wrap=True)
-        box.addWidget(self.guide)
+        box.addSpacing(4)
 
-        form = QFormLayout()
-        form.setVerticalSpacing(8)
-        form.setLabelAlignment(Qt.AlignLeft)
-        self.labels, self.fields = {}, {}
+        self.labels, self.fields, self.extras = {}, {}, {}
         choices = editor.model.choices
         names = [*(['프로젝트'] if editor.model.ai_on else []), *sheet.EDITABLE]
         for name in names:
@@ -282,39 +282,59 @@ class DetailPanel(QFrame):
                     widget.lineEdit().editingFinished.connect(lambda n=name: self.commit(n))
             elif name == '코멘트':
                 widget = QPlainTextEdit()
-                widget.setFixedHeight(64)
+                widget.setFixedHeight(56)
                 widget.installEventFilter(self)
             elif name in sheet.DATE_COLUMNS:
                 widget = QLineEdit()
                 widget.setReadOnly(True)
-                widget.setPlaceholderText('달력에서 선택')
+                widget.setPlaceholderText('달력')
             else:
                 widget = QLineEdit()
                 widget.editingFinished.connect(lambda n=name: self.commit(n))
-            if name == sheet.EXTRA_ATTENDEE_COLUMN:
-                holder = QWidget()
-                line = QHBoxLayout(holder)
-                line.setContentsMargins(0, 0, 0, 0)
-                line.addWidget(widget, 1)
-                line.addWidget(button('선택 ▾', slot=lambda: self.editor.pick_extra_attendees(self.row)))
-                shown = holder
-            elif name == '퇴실날짜':
-                holder = QWidget()
-                line = QHBoxLayout(holder)
-                line.setContentsMargins(0, 0, 0, 0)
-                line.addWidget(widget, 1)
-                line.addWidget(button('📅 숙박 날짜', slot=lambda: self.editor.pick_stay_dates(self.row)))
-                shown = holder
-            else:
-                shown = widget
-            caption = label(name)
-            self.labels[name] = caption
             self.fields[name] = widget
-            form.addRow(caption, shown)
-        box.addLayout(form)
-        box.addWidget(label('ⓘ 빈칸은 Concur의 현재 값을 유지합니다. 칸을 벗어나면 표에 들어가며 Ctrl+Z로 되돌릴 수 있습니다.',
-                            'sub', wrap=True))
+
+        def caption(title, members):
+            text = label(title)
+            for member in members:
+                self.labels[member] = text
+            box.addWidget(text)
+            return text
+
+        for name in names:
+            group = next((g for g in self.GROUPS if name in g[1]), None)
+            if group and name != group[1][0]:
+                continue  # 묶음의 첫 칸에서 한 줄로 그린다
+            if group:
+                title, members = group
+                caption(title, members)
+                line = QHBoxLayout()
+                line.setSpacing(4)
+                for i, member in enumerate(members):
+                    if i and member in sheet.DATE_COLUMNS:
+                        line.addWidget(label('~', 'sub'))
+                    line.addWidget(self.fields[member], 1)
+                if members[0] in sheet.DATE_COLUMNS:
+                    pick = button('📅', slot=lambda: self.editor.pick_stay_dates(self.row))
+                    pick.setToolTip('입실·퇴실 달력')
+                    line.addWidget(pick)
+                    self.extras[members[0]] = pick
+                box.addLayout(line)
+            else:
+                caption(name, (name,))
+                if name == sheet.EXTRA_ATTENDEE_COLUMN:
+                    line = QHBoxLayout()
+                    line.setSpacing(4)
+                    line.addWidget(self.fields[name], 1)
+                    pick = button('선택 ▾', slot=lambda: self.editor.pick_extra_attendees(self.row))
+                    line.addWidget(pick)
+                    self.extras[name] = pick
+                    box.addLayout(line)
+                else:
+                    box.addWidget(self.fields[name])
+            box.addSpacing(5)
         box.addStretch(1)
+        self.hint = label('', 'sub', wrap=True)
+        box.addWidget(self.hint)
         self.empty = label('왼쪽 표에서 경비를 선택하세요.', 'sub', wrap=True)
         box.addWidget(self.empty)
         self.load(None)
@@ -344,19 +364,24 @@ class DetailPanel(QFrame):
         if value.strip() != self.editor.model.value(self.row, name):
             self.editor.set_cells([(self.row, name, value)], f'{name} 입력')
 
+    def _caption(self, name: str, fields: set, closed: bool) -> None:
+        group = next((g for g in self.GROUPS if name in g[1]), None)
+        text = group[0] if group else name
+        self.labels[name].setText(text + ('  · 안내' if name in fields else '') + ('  🔒' if closed else ''))
+        self.labels[name].setStyleSheet('color:#17603b; font-weight:bold;' if name in fields else
+                                        'color:#9ca3af;' if closed else 'font-weight:bold;')
+
     def load(self, row: int | None) -> None:
         self.row = row
         model = self.editor.model
         visible = row is not None and 0 <= row < model.rowCount()
-        for widget in (*self.fields.values(), *self.labels.values()):
+        for widget in (*self.fields.values(), *self.labels.values(), *self.extras.values()):
             widget.setEnabled(visible)
         self.empty.setVisible(not visible)
         if not visible:
             self.row = None
-            self.title.setText('')
-            self.identity.setText('')
-            self.problem.setText('')
-            self.guide.setText('')
+            for text in (self.title, self.identity, self.problem, self.hint):
+                text.setText('')
             self.state.hide()
             return
         self.loading = True
@@ -364,19 +389,22 @@ class DetailPanel(QFrame):
             data = model.ws.rows[row]
             self.title.setText(f"{data.get('가맹점명', '')} · {amount_text(data)}원")
             approval = data.get('승인번호', '')
-            self.identity.setText(f"원본 {row + 1}행 · {data.get('거래일', '')} {model.value(row, '거래시각')}"
-                                  + (f' · 승인번호 {approval}' if approval else ''))
+            self.identity.setText(f"{str(data.get('거래일', ''))[5:10]} {model.value(row, '거래시각')}"
+                                  + (f' · 승인 {approval}' if approval else '') + f' · 원본 {row + 1}행')
             self.state.show()
             set_chip(self.state, model.status(row))
             self.problem.setText(model.problem(row))
             fields, known = model.guide(row)
             kind = str(data.get('경비유형') or '').strip()
-            self.guide.setText('초록 항목: 유형별 입력 안내 (필수 확정 아님)' if kind and known else
-                               '안내 미등록 유형 · 필수 항목은 Concur에서 확인하세요.' if kind else '경비유형을 고르면 입력 안내가 보입니다.')
+            any_closed = False
             focused = QApplication.focusWidget()
             for name, widget in self.fields.items():
-                self.labels[name].setText(name + (' · 안내' if name in fields else ''))
-                self.labels[name].setStyleSheet('color:#17603b; font-weight:bold;' if name in fields else '')
+                closed = model.closed(row, name)
+                any_closed = any_closed or closed
+                self._caption(name, fields, closed)
+                widget.setEnabled(not closed)
+                if name in self.extras:
+                    self.extras[name].setEnabled(not closed)
                 if editing(widget, focused):
                     continue  # 입력 중인 칸은 덮지 않는다
                 value = model.value(row, name)
@@ -392,6 +420,11 @@ class DetailPanel(QFrame):
                         widget.setPlainText(value)
                 else:
                     widget.setText(value)
+            self.hint.setText(
+                ('🔒 이 경비유형에서는 Concur에 보내지 않는 칸입니다. 경비유형을 바꾸면 열립니다.\n' if any_closed else
+                 '안내 미등록 유형 · 필수 항목은 Concur에서 확인하세요.\n' if kind and not known else
+                 '경비유형을 고르면 입력할 칸이 정해집니다.\n' if not kind else '')
+                + 'ⓘ 빈칸은 Concur 값을 유지합니다. 칸을 벗어나면 표에 들어가고 Ctrl+Z로 되돌립니다.')
         finally:
             self.loading = False
 
@@ -584,6 +617,10 @@ class ExpenseEditor(QDialog):
                 ChoiceDelegate(lambda: ['', ai_plan.NONE, *[p['name'] for p in projects.load()]], False, self.view))
         self.view.selectionModel().currentRowChanged.connect(self.row_selected)
         self.view.freeze(len(LOCKED), status)
+        for name in HIDDEN:  # 상태는 행 번호 ●로, 거래시각은 거래일 칸(11-03 19:24)에 합쳐 보인다
+            column = self.model.columns.index(name)
+            self.view.setColumnHidden(column, True)
+            self.view.frozen.setColumnHidden(column, True)
         wl.addWidget(self.view, 1)
         self.count_label = label('', 'sub')
         wl.addWidget(self.count_label)
@@ -591,7 +628,8 @@ class ExpenseEditor(QDialog):
         self.panel = DetailPanel(self)
         split.addWidget(self.panel)
         split.setStretchFactor(0, 1)
-        split.setSizes([900, 380])
+        split.setStretchFactor(1, 0)
+        split.setSizes([1000, DetailPanel.WIDTH])
         self.model.dataChanged.connect(self.data_changed)
         return split
 
@@ -652,7 +690,8 @@ class ExpenseEditor(QDialog):
         self.tabs.setTabText(0, f'카드 경비  {total}')
         self.subtitle.setText(f'{self.folder.name} · 카드 전표 {total}건 · 거래일·금액·가맹점은 원본 보호로 수정할 수 없습니다')
         unregistered = self.model.unregistered()
-        self.legend.setText('초록: 입력 안내 (필수 확정 아님)' + (f' · 노랑: 안내 미등록 {unregistered}건' if unregistered else '')
+        self.legend.setText('초록: 입력 안내 (필수 확정 아님) · 회색: 이 유형에서 잠긴 칸 · ●: 입력 확인'
+                            + (f' · 노랑: 안내 미등록 {unregistered}건' if unregistered else '')
                             + (' · 보라: AI 제안' if self.model.ai_cells else '') + ' · 입력 상태 ≠ Concur 반영 결과')
 
     def set_filter(self, mode: str | None = None, query: str | None = None) -> None:
@@ -685,12 +724,17 @@ class ExpenseEditor(QDialog):
     def set_cells(self, edits, text: str = '입력', defaults: bool = True) -> int:
         """한 번의 동작 = 실행 취소 한 번. 바뀐 칸 수를 돌려준다."""
         before, after, filled = self.model.changes(edits, defaults=defaults)
+        skipped = self.model.closed_skips
         if not after:
+            if skipped:
+                self.status(f'잠긴 칸 {skipped}개는 바꾸지 않았습니다. 이 경비유형에서는 Concur에 보내지 않는 칸입니다.')
             return 0
         self.model.ai_cells -= set(after)
         self.undo.push(EditCommand(self.model, before, after, text))
         if filled:
             self.status(f'내부 직원간 식음료 {filled}건의 빈 참석자에 기본 참석자를 채웠습니다. Ctrl+Z로 함께 되돌릴 수 있습니다.')
+        elif skipped:
+            self.status(f'{len(after)}칸을 바꿨습니다. 잠긴 칸 {skipped}개는 건너뛰었습니다(이 경비유형에서는 보내지 않는 칸).')
         return len(after)
 
     def set_project(self, rows, value) -> None:
@@ -786,6 +830,9 @@ class ExpenseEditor(QDialog):
             row = self.current_row('날짜를 입력할 경비 행을 먼저 선택해 주세요.')
             if row is None:
                 return
+        if self.model.closed(row, '입실날짜'):
+            self.status('이 경비유형에서는 숙박 날짜를 보내지 않습니다. 숙박비로 바꾸면 입력할 수 있습니다.')
+            return
         data = self.ws.rows[row]
         anchor = sheet._as_date(data.get('거래일'))
         if anchor is None:
@@ -804,6 +851,9 @@ class ExpenseEditor(QDialog):
             if row is None:
                 return
         name = sheet.EXTRA_ATTENDEE_COLUMN
+        if self.model.closed(row, name):
+            self.status('이 경비유형에서는 참석자를 보내지 않습니다. 식음료 유형에서 입력할 수 있습니다.')
+            return
         original = self.model.value(row, name)
         value = pick_attendees(original, self)
         if value is None:
