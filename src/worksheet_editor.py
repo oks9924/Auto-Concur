@@ -15,7 +15,9 @@ from .attendee_picker import AttendeesEntry, show_picker, show_popover, show_man
 
 
 class Editor(tk.Toplevel):
-    COLUMNS = ['상태', '거래일', '금액', '가맹점명', *sheet.EDITABLE]
+    # 거래시각: 같은 날 같은 가맹점 건을 구분하고 식사·택시 등을 시간으로 알아보게 보여 준다 (읽기 전용).
+    COLUMNS = ['상태', '거래일', '거래시각', '금액', '가맹점명', *sheet.EDITABLE]
+    LOCKED = ['상태', '거래일', '거래시각', '금액', '가맹점명']
 
     def __init__(self, parent, source: Path, cfg: dict, on_run=None):
         model = Worksheet(source)
@@ -97,8 +99,9 @@ class Editor(tk.Toplevel):
                                    'column_width_resize', 'row_height_resize', 'double_click_column_resize',
                                    'arrowkeys', 'copy', 'cut', 'paste', 'delete', 'undo', 'edit_cell',
                                    'right_click_popup_menu', 'rc_select', 'select_all', 'ctrl_select')
-        self.table.readonly_columns([0, 1, 2, 3])
-        self.table.highlight_columns([0, 1, 2, 3], bg='#f1f4f8')
+        locked = [self.COLUMNS.index(name) for name in self.LOCKED]
+        self.table.readonly_columns(locked)
+        self.table.highlight_columns(locked, bg='#f1f4f8')
         self.attendee_defaults = AttendeeDefaults(self)
         self.table.bind('<<SheetModified>>', self.modified)
         self.table.extra_bindings('begin_edit_cell', self.begin_cell_edit)
@@ -169,7 +172,7 @@ class Editor(tk.Toplevel):
         """열은 항상 전부 표시한다."""
         names = self.COLUMNS
         self.table.display_columns('all', redraw=False)
-        widths = {'상태': 95, '거래일': 110, '금액': 100, '가맹점명': 180,
+        widths = {'상태': 95, '거래일': 110, '거래시각': 85, '금액': 100, '가맹점명': 180,
                   '경비유형': 200, '비즈니스목적': 180, '코멘트': 200, '참석자': 200, '추가 참석자': 200,
                   'Booking Channel': 170}
         for i, name in enumerate(names):
@@ -371,9 +374,15 @@ class Editor(tk.Toplevel):
             return '입력 확인'
         return '입력 있음' if any(row.get(key, '').strip() for key in sheet.EDITABLE) else '영수증만'
 
+    @staticmethod
+    def shown(row, column):
+        value = row.get(column, '')
+        # 14:32:05 -> 14:32. 초까지는 필요 없고 칸만 넓어진다.
+        return str(value)[:5] if column == '거래시각' else value
+
     def refresh(self):
         self.loading = True
-        self.table.set_sheet_data([[self.row_status(row), *[row.get(c, '') for c in self.COLUMNS[1:]]]
+        self.table.set_sheet_data([[self.row_status(row), *[self.shown(row, c) for c in self.COLUMNS[1:]]]
                                   for row in self.model.rows], redraw=False)
         for name, choices in settings.choices(self.cfg).items():
             self.table.dropdown(self.table.span(None, self.COLUMNS.index(name), None, self.COLUMNS.index(name) + 1),

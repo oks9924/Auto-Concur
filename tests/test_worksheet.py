@@ -155,7 +155,7 @@ def test_paste_does_not_change_readonly_amount(editor, monkeypatch):
     editor.table.select_cell(0, editor.COLUMNS.index('금액'))
     editor.table.paste()
     editor.update()
-    assert editor.table.get_sheet_data()[0][2] == '1000'
+    assert editor.table.get_sheet_data()[0][editor.COLUMNS.index('금액')] == '1000'
 
 
 def test_filtered_paste_updates_correct_original_row(editor, monkeypatch):
