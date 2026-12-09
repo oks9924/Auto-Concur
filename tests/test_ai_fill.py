@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from src import ai_fill, ai_plan, organize, projects, secret_store, settings
+from src import ai_fill, ai_plan, organize, projects, secret_store, settings, taxi_route
 from src.worksheet import write_json
 
 CODES = settings.DEFAULTS["expense_type_codes"]
@@ -40,7 +40,8 @@ def test_다_채운_줄은_보내지_않는다():
 
 
 def _result(**kw):
-    item = {"id": 0, "expense_type": None, "purpose": None, "comment": None, "reason": "r"}
+    item = {"id": 0, "expense_type": None, "purpose": None, "comment": None,
+            "route_from": None, "route_to": None, "reason": "r"}
     item.update(kw)
     return ai_fill.Suggestions(rows=[item])
 
@@ -89,7 +90,8 @@ def _message(stop="end_turn", model=ai_fill.DEFAULT_MODEL, rows=None):
 
 def test_bedrock_요청_모양():
     seen = []
-    api = _api([(200, _message(rows=[{"id": 0, "expense_type": PARKING, "purpose": None, "comment": "외근", "reason": "r"}]))], seen)
+    api = _api([(200, _message(rows=[{"id": 0, "expense_type": PARKING, "purpose": None, "comment": "외근",
+                                                 "route_from": None, "route_to": None, "reason": "r"}]))], seen)
     result, used = ai_fill.ask(api, ai_fill.DEFAULT_MODEL, "{}")
     headers, body = seen[0]
     assert headers["authorization"] == "Bearer k-test"
@@ -158,15 +160,15 @@ def test_프로젝트_목록(tmp_path, monkeypatch):
     monkeypatch.setattr(projects.paths, "base", lambda: tmp_path)
     assert projects.load() == []
     projects.save([{"name": " X ", "note": "A사 공장"}, {"name": "", "note": "빈 이름은 버림"}])
-    assert projects.load() == [{"name": "X", "note": "A사 공장"}]
+    assert projects.load() == [{"name": "X", "site": "", "note": "A사 공장"}]
     with pytest.raises(ValueError):
         projects.clean([{"name": "X"}, {"name": "x"}])
 
 
-@pytest.fixture
-def editor(tmp_path, monkeypatch, tk_window):
+def _open_editor(tmp_path, monkeypatch, tk_window, key):
     import tkinter as tk
     from src.worksheet_editor import Editor
+    monkeypatch.setattr(secret_store, "load", lambda: key)
     tk_window.withdraw()
     rows = [_row(가맹점명=f"가게 {i}", 승인번호=str(i), 파일명=f"{i}.pdf") for i in (1, 2)]
     rows[1]["코멘트"] = "사람이 적음"
@@ -175,10 +177,39 @@ def editor(tmp_path, monkeypatch, tk_window):
     monkeypatch.setattr(tk.Toplevel, "deiconify", lambda self: None)
     window = Editor(tk_window, path, settings.DEFAULTS)
     tk_window.update()
+    return window
+
+
+@pytest.fixture
+def editor(tmp_path, monkeypatch, tk_window):
+    window = _open_editor(tmp_path, monkeypatch, tk_window, "KEY-1234")
     yield window
     if window.pending:
         window.after_cancel(window.pending)
     window.destroy()
+
+
+def _buttons(widget):
+    from tkinter import ttk
+    for child in widget.winfo_children():
+        if isinstance(child, ttk.Button):
+            yield child.cget("text")
+        yield from _buttons(child)
+
+
+def test_키가_없으면_예전_표_그대로(tmp_path, monkeypatch, tk_window):
+    window = _open_editor(tmp_path, monkeypatch, tk_window, "")
+    try:
+        assert "프로젝트" not in window.COLUMNS and "AI로 빈칸 채우기" not in set(_buttons(window))
+        window.modified({"cells": {"table": {(0, window.COLUMNS.index("코멘트")): ""}}})  # 프로젝트 칸 없이도 돈다
+    finally:
+        if window.pending:
+            window.after_cancel(window.pending)
+        window.destroy()
+
+
+def test_키가_있으면_AI_기능이_보인다(editor):
+    assert "프로젝트" in editor.COLUMNS and "AI로 빈칸 채우기" in set(_buttons(editor))
 
 
 def test_표에는_빈칸에만_넣고_한_번에_되돌린다(editor):
@@ -302,3 +333,59 @@ def test_표의_프로젝트_칸(editor, tmp_path):
     assert editor.table.get_sheet_data()[1][col] == "A" and ai_plan.Plan.load(tmp_path).rows == {}
     # 작업지(Concur로 가는 값)에는 들어가지 않는다
     assert "프로젝트" not in editor.model.rows[1] or not editor.model.rows[1].get("프로젝트")
+
+
+# --- 택시: 프로그램이 사실을 정리하고, AI가 구간을 고르고, 프로그램이 확인한다 ----
+TRANSIT = "대중교통비(지하철, 버스, 기차, 택시, 통행료 등)"
+
+
+def _taxi_month():
+    hotel = _row(경비유형="숙박비", 가맹점명="샘플 호텔", 거래일="2026-11-03", 입실날짜="2026-11-03", 퇴실날짜="2026-11-05")
+    taxi = lambda day, clock: _row(가맹점명="카카오모빌리티", 거래일=day, 거래시각=clock)
+    return [hotel, taxi("2026-11-03", "08:10:00"), taxi("2026-11-03", "19:20:00"),
+            taxi("2026-11-04", "08:30:00"), taxi("2026-11-05", "18:00:00"), taxi("2026-11-06", "09:00:00")]
+
+
+def test_택시_규칙_구간():
+    rows = _taxi_month()
+    stayed = taxi_route.stays(rows)
+    assert [taxi_route.route(r, stayed, "평택") for r in rows[1:]] == [
+        ("집", "평택"),      # 입실날 아침: 아직 집에서
+        ("평택", "호텔"),    # 입실날 저녁: 호텔로
+        ("호텔", "평택"),    # 중간날 아침
+        ("평택", "집"),      # 퇴실날 저녁: 집으로
+        ("집", "평택"),      # 숙박 없는 날
+    ]
+    assert taxi_route.route(_row(가맹점명="카카오T", 거래시각=""), stayed) is None
+    assert not taxi_route.is_taxi(_row(가맹점명="카카오모빌리티", 경비유형=PARKING))
+
+
+def test_택시는_사실을_함께_보낸다():
+    rows = _taxi_month()
+    plan = ai_plan.Plan(default="A")
+    body = json.loads(ai_fill.build_request(rows, [1, 2, 3], TYPES, [{"name": "A", "site": "평택 공장", "note": ""}], plan)[0])
+    first, second, _ = body["채울_거래"]
+    assert first["택시"]["고를_수_있는_장소"] == ["집", "호텔", "평택 공장"]
+    assert first["택시"]["규칙대로라면"] == "집 → 평택 공장" and first["택시"]["그날_택시"] == "2번 중 1번째"
+    assert second["택시"]["오늘밤_호텔에서_잠"] is True and second["택시"]["그날_택시"] == "2번 중 2번째"
+    assert "택시" not in json.loads(ai_fill.build_request([_row()], [0], TYPES, [], plan)[0])["채울_거래"][0]
+
+
+def test_택시_코멘트는_프로그램이_쓴다():
+    rows = [_row(가맹점명="카카오모빌리티", 경비유형=TRANSIT)]
+    plan, names = ai_plan.Plan(default="A"), ["A"]
+    proj = [{"name": "A", "site": "평택 공장", "note": ""}]
+    result = _result(comment="AI가 쓴 글", route_from="호텔", route_to="평택 공장")
+    values, _ = ai_fill.check(rows, result, TYPES, CODES, plan, names, proj)
+    assert values == {0: {"코멘트": "택시 (호텔 → 평택 공장)"}}
+    # 허용된 장소가 아니면 코멘트를 넣지 않는다
+    values, dropped = ai_fill.check(rows, _result(route_from="사무실", route_to="평택 공장"), TYPES, CODES, plan, names, proj)
+    assert values == {} and "사무실" in dropped[0]
+    # 출장지를 안 적었으면 '출장지'
+    values, _ = ai_fill.check(rows, _result(route_from="출장지", route_to="집"), TYPES, CODES)
+    assert values == {0: {"코멘트": "택시 (출장지 → 집)"}}
+
+
+def test_숙박_날짜가_빈_줄을_센다():
+    rows = [_row(경비유형="숙박비"), _row(경비유형="숙박비", 입실날짜="2026-11-03", 퇴실날짜="2026-11-04")]
+    assert taxi_route.lodging_without_dates(rows) == 1

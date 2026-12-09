@@ -7,7 +7,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, simpledialog, ttk
 
-from . import ai_fill, ai_plan, projects, secret_store, settings
+from . import ai_fill, ai_plan, projects, secret_store, settings, taxi_route
 from .calendar_input import DateEntry
 from .attendee_picker import Dialog
 
@@ -40,9 +40,10 @@ def _run_in_background(widget, work, done):
 class AISettings(Dialog):
     """내 Bedrock API 키·리전·모델. 키는 이 PC의 내 Windows 계정에만 저장된다."""
 
-    def __init__(self, parent, cfg: dict, on_saved=None):
+    def __init__(self, parent, cfg: dict, on_saved=None, on_key=None):
         super().__init__(parent, 'AI 설정 · Bedrock')
-        self.cfg, self.on_saved = cfg, on_saved
+        # on_key: 키를 저장·지운 뒤 부른다 - 키가 있을 때만 AI 기능이 보이므로 화면을 다시 그린다.
+        self.cfg, self.on_saved, self.on_key = cfg, on_saved, on_key
         box = ttk.Frame(self, padding=16)
         box.grid(row=0, column=0, sticky='nsew')
         box.columnconfigure(1, weight=1)
@@ -100,12 +101,17 @@ class AISettings(Dialog):
             return
         self.key.set('')
         self.show_saved()
-        self.result.configure(text='키를 저장했습니다. [연결 테스트]로 확인해 보세요.', foreground='#14634b')
+        self.result.configure(text='키를 저장했습니다. [연결 테스트]로 확인해 보세요. '
+                                   '열려 있는 작업지 화면은 다시 열어야 AI 기능이 보입니다.', foreground='#14634b')
+        if self.on_key:
+            self.on_key()
 
     def clear_key(self):
         if messagebox.askyesno('키 지우기', '이 PC에 저장된 Bedrock API 키를 지울까요?', parent=self):
             secret_store.clear()
             self.show_saved()
+            if self.on_key:
+                self.on_key()
 
     def save_options(self):
         values = {'ai_region': self.region.get().strip() or ai_fill.DEFAULT_REGION, 'ai_model': self.model_id()}
@@ -144,53 +150,61 @@ class ProjectManager(Dialog):
         ttk.Label(self, padding=(14, 12, 14, 4), wraplength=600, text=(
             '여기 적은 프로젝트명이 AI 제안의 비즈니스목적·코멘트 문장에 들어갑니다. '
             '메모에는 고객사, 현장, 기간처럼 경비와 프로젝트를 잇는 단서를 적어 두세요.')).grid(row=0, column=0, sticky='w')
-        self.table = ttk.Treeview(self, columns=('name', 'note'), show='headings', selectmode='browse')
+        self.table = ttk.Treeview(self, columns=('name', 'site', 'note'), show='headings', selectmode='browse')
         self.table.heading('name', text='프로젝트명')
-        self.table.heading('note', text='메모 (고객사·현장·기간 등)')
-        self.table.column('name', width=200)
-        self.table.column('note', width=380)
+        self.table.heading('site', text='출장지 (택시 코멘트에 들어감)')
+        self.table.heading('note', text='메모 (고객사 등)')
+        self.table.column('name', width=170)
+        self.table.column('site', width=190)
+        self.table.column('note', width=220)
         self.table.grid(row=1, column=0, sticky='nsew', padx=14)
         self.table.bind('<<TreeviewSelect>>', self.select)
         box = ttk.Frame(self, padding=14)
         box.grid(row=2, column=0, sticky='ew')
         box.columnconfigure(1, weight=1)
-        self.name, self.note = tk.StringVar(self), tk.StringVar(self)
+        self.name, self.site, self.note = tk.StringVar(self), tk.StringVar(self), tk.StringVar(self)
         ttk.Label(box, text='프로젝트명').grid(row=0, column=0, sticky='w', padx=(0, 8))
         ttk.Entry(box, textvariable=self.name).grid(row=0, column=1, sticky='ew', pady=3)
-        ttk.Label(box, text='메모').grid(row=1, column=0, sticky='w', padx=(0, 8))
-        ttk.Entry(box, textvariable=self.note).grid(row=1, column=1, sticky='ew', pady=3)
+        ttk.Label(box, text='출장지').grid(row=1, column=0, sticky='w', padx=(0, 8))
+        ttk.Entry(box, textvariable=self.site).grid(row=1, column=1, sticky='ew', pady=3)
+        ttk.Label(box, text='메모').grid(row=2, column=0, sticky='w', padx=(0, 8))
+        ttk.Entry(box, textvariable=self.note).grid(row=2, column=1, sticky='ew', pady=3)
+        ttk.Label(box, foreground='#536273', text='출장지 예: A사 평택 공장 → 택시 코멘트가 "택시 (집 → A사 평택 공장)"처럼 됩니다.').grid(
+            row=3, column=0, columnspan=2, sticky='w')
         actions = ttk.Frame(box)
-        actions.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(8, 0))
+        actions.grid(row=4, column=0, columnspan=2, sticky='ew', pady=(8, 0))
         for text, command in [('새 프로젝트', self.new), ('추가 / 수정', self.upsert), ('선택 삭제', self.remove)]:
             ttk.Button(actions, text=text, command=command).pack(side='left', padx=(0, 4))
         ttk.Button(actions, text='닫기', command=self.close).pack(side='right')
         ttk.Button(actions, text='목록 저장', command=self.save).pack(side='right', padx=6)
         self.error = ttk.Label(box, foreground='#a52834', wraplength=600)
-        self.error.grid(row=3, column=0, columnspan=2, sticky='w')
+        self.error.grid(row=5, column=0, columnspan=2, sticky='w')
         self.render()
         self.present()
 
     def render(self):
         self.table.delete(*self.table.get_children())
         for i, row in enumerate(self.rows):
-            self.table.insert('', 'end', iid=str(i), values=(row['name'], row['note']))
+            self.table.insert('', 'end', iid=str(i), values=(row['name'], row.get('site', ''), row['note']))
 
     def select(self, event=None):
         chosen = self.table.selection()
         if chosen:
             self.editing = int(chosen[0])
             self.name.set(self.rows[self.editing]['name'])
+            self.site.set(self.rows[self.editing].get('site', ''))
             self.note.set(self.rows[self.editing]['note'])
 
     def new(self):
         self.editing = None
         self.name.set('')
+        self.site.set('')
         self.note.set('')
         self.table.selection_remove(*self.table.selection())
 
     def upsert(self):
         rows = list(self.rows)
-        value = {'name': self.name.get(), 'note': self.note.get()}
+        value = {'name': self.name.get(), 'site': self.site.get(), 'note': self.note.get()}
         if self.editing is None:
             rows.append(value)
         else:
@@ -300,6 +314,8 @@ class AIFill(Dialog):
         self.preview.pack(anchor='w')
         self.preview_project = ttk.Label(three, wraplength=600)
         self.preview_project.pack(anchor='w', pady=(2, 0))
+        self.preview_taxi = ttk.Label(three, wraplength=600)
+        self.preview_taxi.pack(anchor='w', pady=(2, 0))
         scope = ttk.Frame(three)
         scope.pack(anchor='w', pady=(8, 0))
         ttk.Label(scope, text='맡길 줄:').pack(side='left', padx=(0, 8))
@@ -381,6 +397,7 @@ class AIFill(Dialog):
                     else '채울 빈칸이 없습니다. 모든 줄이 이미 채워져 있습니다.')
             self.preview.configure(text=text, foreground=self.MUTED)
             self.preview_project.configure(text='')
+            self.preview_taxi.configure(text='')
             return
         self.preview.configure(text=f'AI가 채울 줄: {len(targets)}줄 (빈 경비유형·비즈니스목적·코멘트)',
                                foreground=self.GREEN)
@@ -393,6 +410,26 @@ class AIFill(Dialog):
             self.preview_project.configure(
                 text='들어갈 프로젝트: ' + ai_plan.describe(self.editor.model.rows, self.plan, targets),
                 foreground=self.GREEN)
+        self.show_taxi(targets)
+
+    def show_taxi(self, targets):
+        """택시 코멘트는 숙박 날짜를 보고 정하므로, 숙박 날짜가 비었으면 미리 알린다."""
+        rows = self.editor.model.rows
+        codes = self.editor.cfg.get('expense_type_codes', {}) or {}
+        taxis = sum(1 for i in targets if taxi_route.is_taxi(rows[i])
+                    and '코멘트' in ai_fill.targets_for(rows[i], codes))
+        if not taxis:
+            self.preview_taxi.configure(text='')
+            return
+        missing = taxi_route.lodging_without_dates(rows)
+        if missing:
+            self.preview_taxi.configure(foreground=self.AMBER, text=(
+                f'택시 {taxis}줄: 숙박비 {missing}줄에 입실·퇴실 날짜가 비어 있어 호텔/집 구분이 틀릴 수 있습니다. '
+                '먼저 표에서 입실·퇴실을 넣으면 더 정확합니다.'))
+        else:
+            self.preview_taxi.configure(foreground=self.GREEN, text=(
+                f'택시 {taxis}줄: 숙박 날짜와 시각을 보고 "택시 (집 → 출장지)"처럼 구간을 씁니다. '
+                '출장지 이름은 [목록 관리]에서 프로젝트마다 적어 둘 수 있습니다.'))
 
     # --- 동작 ---------------------------------------------------------------
     def set_default(self):
@@ -405,8 +442,10 @@ class AIFill(Dialog):
                                       parent=self)
         if not name or not name.strip():
             return
+        site = simpledialog.askstring('새 프로젝트', '출장지를 적어 주세요. (선택, 비워도 됩니다)\n예: A사 평택 공장 → 택시 코멘트에 들어갑니다',
+                                      parent=self) or ''
         try:
-            saved = projects.save([*projects.load(), {'name': name.strip(), 'note': ''}])
+            saved = projects.save([*projects.load(), {'name': name.strip(), 'site': site.strip(), 'note': ''}])
         except (ValueError, OSError) as exc:
             messagebox.showerror('새 프로젝트', str(exc), parent=self)
             return

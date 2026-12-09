@@ -120,9 +120,17 @@ def build_workspace(app):
     favorites = ttk.Button(extras, text='자주 쓰는 추가 참석자 관리', command=lambda: show_manager(app))
     favorites.pack(side='left')
 
+    def show_ai_buttons():
+        # AI 기능은 이 PC에 Bedrock 키가 있을 때만. 없으면 [AI 설정]만 보인다.
+        from . import secret_store
+        if secret_store.load():
+            projects_button.pack(side='left', padx=(6, 0))
+        else:
+            projects_button.pack_forget()
+
     def ai_settings():
         from .ai_ui import AISettings
-        AISettings(app, app.cfg)
+        AISettings(app, app.cfg, on_key=show_ai_buttons)
 
     def manage_projects():
         from .ai_ui import ProjectManager
@@ -130,7 +138,7 @@ def build_workspace(app):
     ai_button = ttk.Button(extras, text='AI 설정', command=ai_settings)
     ai_button.pack(side='left', padx=(6, 0))
     projects_button = ttk.Button(extras, text='프로젝트 관리', command=manage_projects)
-    projects_button.pack(side='left', padx=(6, 0))
+    show_ai_buttons()
     app.buttons.extend([ai_button, projects_button])
     app.buttons.append(favorites)
 

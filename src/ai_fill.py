@@ -8,6 +8,8 @@
   사업자번호·참석자는 보내지 않는다. 프로젝트는 AI가 정하지 않는다.
 - 받은 값은 믿지 않고 다시 확인한다: 유형은 설정의 목록에 있는 것만, 목적·
   코멘트는 그 유형에서 쓰는 칸에만, 길이도 자른다.
+- 택시 줄은 섞는다(taxi_route): 프로그램이 숙박 날짜·시각에서 사실을 정리해
+  보내고, AI는 출발·도착만 고르고, 코멘트 문구는 프로그램이 만든다.
 - 키는 사람마다 자기 것(Bedrock API 키 = bearer token)을 넣는다. AWS 서명
   도구 없이 표준 클라이언트로 bedrock-mantle 엔드포인트에 보낸다
   (Anthropic 문서의 Bedrock bearer-token 경로).
@@ -19,6 +21,7 @@ from datetime import date
 
 from pydantic import BaseModel
 
+from . import taxi_route
 from .expense_policy import input_guide
 
 TEXT_FIELDS = ("비즈니스목적", "코멘트")
@@ -46,6 +49,8 @@ class RowSuggestion(BaseModel):
     expense_type: str | None
     purpose: str | None
     comment: str | None
+    route_from: str | None
+    route_to: str | None
     reason: str
 
 
@@ -65,6 +70,11 @@ SYSTEM = """당신은 회사 경비 정산(SAP Concur) 작업지를 채우는 �
 - "프로젝트_설명"은 문장을 쓸 때 참고만 합니다(현장·고객사 등).
 - 가맹점·시각으로 알 수 없는 사실(만난 사람, 회의 내용 등)은 지어내지 않습니다. 모르면 null 이 낫습니다.
 - 사람 이름은 쓰지 않습니다.
+- "택시" 정보가 붙은 줄은 택시입니다. 코멘트는 null 로 두고 route_from·route_to 에 출발·도착을 고릅니다.
+  반드시 "고를_수_있는_장소" 중에서 글자 그대로 고릅니다(사무실 등 다른 곳은 쓰지 않습니다).
+  기본은 "규칙대로라면"을 따릅니다. 하루에 여러 번 탄 날은 순서가 이어지게 봅니다
+  (예: 첫 번째는 출장지로 가는 길, 마지막은 돌아오는 길). 판단이 안 서면 둘 다 null.
+  택시가 아닌 줄은 route_from·route_to 를 null 로 둡니다.
 - reason 에는 그렇게 판단한 근거를 한 줄로 씁니다(예: "가맹점이 주차장", "점심 시간 식당").
 모든 입력 줄에 대해 id 를 그대로 돌려줍니다."""
 
@@ -101,15 +111,25 @@ def targets_for(row: dict, codes=None) -> list[str]:
     return empty
 
 
+def site_of(row: dict, projects, plan) -> str:
+    """그 줄의 프로젝트에 적어 둔 출장지. 없으면 빈 문자열(→ '출장지')."""
+    name = plan.project_for(row)[0] if plan is not None else ""
+    return next((p.get("site", "") for p in projects if name and p["name"] == name), "")
+
+
 def build_request(rows: list[dict], indexes, types, projects, plan, codes=None) -> str:
     """plan: ai_plan.Plan - 줄마다 프로젝트를 정한다. AI는 그 이름으로 문장만 쓴다."""
     todo, used = [], set()
+    stayed = taxi_route.stays(rows)
     for i in indexes:
         targets = targets_for(rows[i], codes)
         if targets:
             project = plan.project_for(rows[i])[0] if plan is not None else ""
             used.add(project)
-            todo.append(_row_payload(i, rows[i], targets, project))
+            payload = _row_payload(i, rows[i], targets, project)
+            if "코멘트" in targets and taxi_route.is_taxi(rows[i]):
+                payload["택시"] = taxi_route.facts(rows, i, stayed, site_of(rows[i], projects, plan))
+            todo.append(payload)
     examples = [{"가맹점": r.get("가맹점명", ""), "경비유형": r.get("경비유형", ""),
                  "비즈니스목적": r.get("비즈니스목적", ""), "코멘트": r.get("코멘트", "")}
                 for r in rows if r.get("경비유형") and (r.get("비즈니스목적") or r.get("코멘트"))][:15]
@@ -122,11 +142,13 @@ def build_request(rows: list[dict], indexes, types, projects, plan, codes=None) 
     return json.dumps(body, ensure_ascii=False, indent=1), len(todo)
 
 
-def check(rows: list[dict], result: Suggestions, types, codes, plan=None, names=()) -> tuple[dict, list[str]]:
+def check(rows: list[dict], result: Suggestions, types, codes, plan=None, names=(),
+          projects=()) -> tuple[dict, list[str]]:
     """받은 제안을 확인해 {행: {칸: 값}} 과 버린 이유 목록을 낸다.
 
     names: 등록된 프로젝트명. 문장에 그 줄의 프로젝트가 아닌 다른 프로젝트명이
     들어 있으면 버린다 - 프로젝트는 AI가 바꾸지 못한다.
+    택시 줄의 코멘트는 AI 글이 아니라 고른 출발·도착으로 프로그램이 쓴다.
     """
     allowed_types = set(types)
     out, dropped = {}, []
@@ -147,7 +169,13 @@ def check(rows: list[dict], result: Suggestions, types, codes, plan=None, names=
         usable = set(fields) if known else set(TEXT_FIELDS)
         own = plan.project_for(row)[0] if plan is not None else ""
         others = [n for n in names if n and n != own and n not in own]
-        for name, value in (("비즈니스목적", item.purpose), ("코멘트", item.comment)):
+        comment = item.comment
+        if taxi_route.is_taxi({**row, "경비유형": kind}):
+            comment = taxi_route.check(item.route_from, item.route_to, site_of(row, projects, plan))
+            if comment is None and (item.route_from or item.route_to):
+                dropped.append(f"{row.get('거래일', '')} {row.get('가맹점명', '')}: "
+                               f"택시 구간 '{item.route_from} → {item.route_to}' 은 집·호텔·출장지가 아님")
+        for name, value in (("비즈니스목적", item.purpose), ("코멘트", comment)):
             value = " ".join(str(value or "").split())[:MAX_TEXT]
             if value and any(n in value for n in others):
                 dropped.append(f"{row.get('거래일', '')} {row.get('가맹점명', '')}: 다른 프로젝트명이 든 {name}")
@@ -218,7 +246,7 @@ def suggest(rows, indexes, cfg, projects, plan, key, region, model):
     if not count:
         return {}, [], model, 0
     result, used = ask(client(key, region), model, request)
-    values, dropped = check(rows, result, types, codes, plan, [p["name"] for p in projects])
+    values, dropped = check(rows, result, types, codes, plan, [p["name"] for p in projects], projects)
     return values, dropped, used, count
 
 

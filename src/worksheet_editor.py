@@ -6,7 +6,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from tksheet import Sheet
 
-from . import ai_plan, projects, sheet, settings
+from . import ai_plan, projects, secret_store, sheet, settings
 from .expense_policy import input_guide
 from .calendar_input import DateEntry
 from .worksheet import Worksheet, normalize
@@ -18,6 +18,7 @@ class Editor(tk.Toplevel):
     # 거래시각: 같은 날 같은 가맹점 건을 구분하고 식사·택시 등을 시간으로 알아보게 보여 준다 (읽기 전용).
     # 프로젝트: AI가 문장에 넣을 프로젝트. Concur로 가는 칸이 아니라 작업지에 넣지 않고
     # 그 기간 폴더의 ai-plan.json 에 둔다 (ai_plan 참고).
+    # AI 기능(프로젝트 칸·AI 버튼)은 이 PC에 Bedrock 키가 있을 때만 보인다. 없으면 예전 표 그대로.
     COLUMNS = ['상태', '거래일', '거래시각', '금액', '가맹점명', '프로젝트', *sheet.EDITABLE]
     LOCKED = ['상태', '거래일', '거래시각', '금액', '가맹점명']
 
@@ -27,6 +28,9 @@ class Editor(tk.Toplevel):
         self.withdraw()
         self.cfg, self.model, self.on_run = dict(cfg), model, on_run
         self.plan = ai_plan.Plan.load(Path(model.target).parent)
+        self.ai_on = bool(secret_store.load())
+        if not self.ai_on:
+            self.COLUMNS = [c for c in type(self).COLUMNS if c != '프로젝트']
         self.pending = None
         self.loading = False
         # AI가 넣은 칸 {(행, 칼럼이름)}. 사람이 고치면 빠지고, 남은 칸은 보라색으로 보인다.
@@ -68,7 +72,8 @@ class Editor(tk.Toplevel):
         more.grid(row=0, column=6, sticky='ew', padx=3)
         ttk.Button(tools, text='추가 참석자 선택', command=self.pick_extra_attendees).grid(row=1, column=0, sticky='ew', padx=(0, 5), pady=3)
         ttk.Button(tools, text='자주 쓰는 참석자 관리', command=lambda: show_manager(self)).grid(row=1, column=1, columnspan=2, sticky='w', pady=3)
-        ttk.Button(tools, text='AI로 빈칸 채우기', command=self.ai_fill).grid(row=1, column=3, sticky='ew', padx=(0, 5), pady=3)
+        if self.ai_on:
+            ttk.Button(tools, text='AI로 빈칸 채우기', command=self.ai_fill).grid(row=1, column=3, sticky='ew', padx=(0, 5), pady=3)
         filters = ttk.Frame(self, padding=(16, 0, 16, 5))
         filters.grid(row=2, column=0, sticky='ew')
         ttk.Label(filters, text='검색').pack(side='left')
@@ -392,10 +397,11 @@ class Editor(tk.Toplevel):
         self.loading = True
         self.table.set_sheet_data([[self.row_status(row), *[self.shown(row, c) for c in self.COLUMNS[1:]]]
                                   for row in self.model.rows], redraw=False)
-        project = self.COLUMNS.index('프로젝트')
-        self.table.dropdown(self.table.span(None, project, None, project + 1),
-                            values=['', ai_plan.NONE, *[p['name'] for p in projects.load()]],
-                            edit_data=False, state='readonly')
+        if self.ai_on:
+            project = self.COLUMNS.index('프로젝트')
+            self.table.dropdown(self.table.span(None, project, None, project + 1),
+                                values=['', ai_plan.NONE, *[p['name'] for p in projects.load()]],
+                                edit_data=False, state='readonly')
         for name, choices in settings.choices(self.cfg).items():
             self.table.dropdown(self.table.span(None, self.COLUMNS.index(name), None, self.COLUMNS.index(name) + 1),
                                 values=['', *choices], edit_data=False, state='normal', validate_input=False)
@@ -431,8 +437,8 @@ class Editor(tk.Toplevel):
         changed_cells = (event.get('cells', {}).get('table', {})
                          if isinstance(event, dict) else {})
         changed_rows = {r for r, _ in changed_cells}
-        project_col = self.COLUMNS.index('프로젝트')
-        if any(c == project_col for _, c in changed_cells):
+        project_col = self.COLUMNS.index('프로젝트') if self.ai_on else -1
+        if self.ai_on and any(c == project_col for _, c in changed_cells):
             self.project_edited([r for r, c in changed_cells if c == project_col])
         if not self.applying_ai:
             self.ai_cells -= {(r, self.COLUMNS[c]) for r, c in changed_cells if 0 <= c < len(self.COLUMNS)}
@@ -461,8 +467,8 @@ class Editor(tk.Toplevel):
             for name in fields:
                 self.table.highlight_cells(row=r, column=self.COLUMNS.index(name),
                                            bg='#d9efdc', fg='#173d22', redraw=False)
-        project_col = self.COLUMNS.index('프로젝트')
-        for r, row in enumerate(self.model.rows):
+        project_col = self.COLUMNS.index('프로젝트') if self.ai_on else None
+        for r, row in enumerate(self.model.rows if self.ai_on else ()):
             source = self.plan.project_for(row)[1]
             if source == 'row':
                 self.table.highlight_cells(row=r, column=project_col, bg='#ffe4c4', fg='#7a3e00', redraw=False)
@@ -566,9 +572,10 @@ class Editor(tk.Toplevel):
         text = (
             '작업지 사용 안내\n\n'
             '• 빈칸은 기존 Concur 값을 유지합니다.\n'
-            '• 프로젝트 칸: AI가 목적·코멘트 문장에 넣을 프로젝트입니다. Concur에는 보내지 않습니다.\n'
-            '  초록 = [AI로 빈칸 채우기]에서 정한 기본·일정 프로젝트, 주황 = 이 줄만 직접 고른 것.\n'
-            '  칸을 지우면 기본·일정 프로젝트로 돌아갑니다. (없음)을 고르면 그 줄은 프로젝트 없이 씁니다.\n'
+            + ('• 프로젝트 칸: AI가 목적·코멘트 문장에 넣을 프로젝트입니다. Concur에는 보내지 않습니다.\n'
+               '  초록 = [AI로 빈칸 채우기]에서 정한 기본·일정 프로젝트, 주황 = 이 줄만 직접 고른 것.\n'
+               '  칸을 지우면 기본·일정 프로젝트로 돌아갑니다. (없음)을 고르면 그 줄은 프로젝트 없이 씁니다.\n'
+               if self.ai_on else '') +
             '• 초록색은 입력 안내이며 Concur 필수값 확정을 뜻하지 않습니다.\n'
             f'• {self.guide_summary.get()}\n'
             '• 입실·퇴실: 셀 더블클릭/Enter → 달력\n'
