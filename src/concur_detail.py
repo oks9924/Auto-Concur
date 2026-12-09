@@ -242,12 +242,23 @@ def decode_detail(raw, seed):
                    read_problem='')
 
 
-def read_detail(page, report_url, seed, timeout_ms=12000):
-    """Navigate by ID and wait for stable detail values, not a list-wide match."""
+def _on_expense(page, report_url, expense_id):
+    expected = urlsplit(ar.expense_url(report_url, expense_id))
+    current = urlsplit(page.url)
+    return (current.netloc, current.path.rstrip('/')) == (expected.netloc, expected.path.rstrip('/'))
+
+
+def read_detail(page, report_url, seed, timeout_ms=12000, reuse=False):
+    """Navigate by ID and wait for stable detail values, not a list-wide match.
+
+    reuse: 방금 읽기만 한 같은 경비의 상세 화면에 아직 있으면 다시 열지 않는다.
+    값은 아래에서 똑같이 두 번 연속 같게 읽혀야 통과한다.
+    """
     if not seed.expense_id or not re.fullmatch(r'[A-Za-z0-9_-]+', seed.expense_id):
         raise ar.AttachError('경비 ID가 없거나 상세 주소로 사용할 수 없습니다.')
     guard_report(page, report_url)
-    page.goto(ar.expense_url(report_url, seed.expense_id), wait_until='domcontentloaded')
+    if not (reuse and _on_expense(page, report_url, seed.expense_id)):
+        page.goto(ar.expense_url(report_url, seed.expense_id), wait_until='domcontentloaded')
     deadline = time.monotonic() + timeout_ms / 1000
     previous, repeats, last = None, 0, '상세 입력칸 준비 대기'
     while time.monotonic() < deadline:
@@ -272,16 +283,49 @@ def same_identity(a, b):
             and clean(a.vendor).casefold() == clean(b.vendor).casefold())
 
 
+FRESH_SECONDS = 30  # 같은 경비에서 방금 읽은 영수증 상태를 다시 읽지 않는 시간
+
+# 영수증이 상세 화면의 뷰어에 뜨면 보이는 버튼 (2026-12-09 진단 파일의 data-nuiexp).
+RECEIPT_SHOWN = '[data-nuiexp="receipt-viewer__detach"], [data-nuiexp="receipt-viewer__open"]'
+
+
+def wait_upload_shown(page, cap_ms=3000):
+    """올린 영수증이 뷰어에 뜨면 바로 넘어간다. 안 뜨면 예전처럼 3초를 채운다.
+
+    저장 버튼은 click_target 이 눌러도 되는 상태까지 따로 기다린다. 여기는 그 전에
+    두던 고정 3초를 '뜨면 바로'로 바꾼 것뿐이라 예전보다 늦어지는 일은 없다.
+    """
+    try:
+        page.wait_for_selector(RECEIPT_SHOWN, state='visible', timeout=cap_ms)
+        page.wait_for_timeout(300)  # 뷰어가 뜬 직후 업로드 마무리
+    except Exception:
+        pass
+
+
 class DetailDriver(Driver):
     """Keep the existing field writer but verify only the current expense."""
+    _receipt_seen = None   # (경비 ID, 영수증 유무, 읽은 시각) - 목록에서 마지막으로 읽은 값
+    _read_only_on = None   # 읽기만 하고 아직 머물러 있는 상세 화면의 경비 ID
+
     def guard(self):
         guard_report(self.page, self.report_url)
 
-    def inspect(self, row):
-        return read_detail(self.page, self.report_url, row)
+    def inspect(self, row, reuse=False):
+        return read_detail(self.page, self.report_url, row, reuse=reuse)
 
-    def open_for_verification(self, row):
-        current = self.inspect(row)
+    def _fresh_receipt(self, row):
+        """방금(FRESH_SECONDS 안) 이 경비에서 읽은 영수증 유무. 없으면 None."""
+        seen = self._receipt_seen
+        if seen and seen[0] == row.expense_id and time.monotonic() - seen[2] < FRESH_SECONDS:
+            return seen[1]
+        return None
+
+    def _wrote(self):
+        """쓰기를 시작하면 앞서 읽은 값은 다시 믿지 않는다."""
+        self._receipt_seen = self._read_only_on = None
+
+    def open_for_verification(self, row, reuse=False):
+        current = self.inspect(row, reuse=reuse)
         if not same_identity(row, current):
             raise ar.AttachError('상세 날짜·금액·가맹점이 변경되어 이 경비를 보류합니다.')
         return current
@@ -304,6 +348,7 @@ class DetailDriver(Driver):
                 repeats = repeats + 1 if signature == previous else 0
                 previous = signature
                 if repeats >= 2:
+                    self._receipt_seen = (row.expense_id, found.has_receipt, time.monotonic())
                     return found
             else:
                 previous, repeats = None, 0
@@ -313,6 +358,10 @@ class DetailDriver(Driver):
     def receipt_present(self, row, slip, again=False):
         # Existing receipt means preserve, even when its filename differs.
         # This verifier is used for an upload task: post-upload still checks name.
+        if self._fresh_receipt(row) is False:
+            # 몇 초 전 이 경비의 상세(동일성)와 목록(영수증 없음)을 읽었다. 같은 두 화면을
+            # 다시 열지 않는다. '있음'·모름 이거나 첨부 뒤에는 아래처럼 새로 읽는다.
+            return False
         self.open_for_verification(row)
         found = self.receipt_row(row)
         if found.has_receipt is not True:
@@ -320,20 +369,31 @@ class DetailDriver(Driver):
         return True if found.receipt_file == slip.path.name else None
 
     def attach(self, slip, row):
-        found = self.receipt_row(row)
-        if found.has_receipt is not False:
-            raise ar.AttachError('영수증이 이미 있거나 상태가 불명확해 추가 업로드하지 않았습니다.')
+        if self._fresh_receipt(row) is not False:
+            found = self.receipt_row(row)
+            if found.has_receipt is not False:
+                raise ar.AttachError('영수증이 이미 있거나 상태가 불명확해 추가 업로드하지 않았습니다.')
+        self._wrote()
         self.open_for_verification(row)
         # Do not call the legacy helper, which navigates again after verification.
         self.page.set_input_files(ar.UPLOAD_INPUT, str(slip.path))
-        self.page.wait_for_timeout(3000)
+        wait_upload_shown(self.page)
         guard_expense(self.page, self.report_url, row.expense_id)
         fx._save_expense(self.page, row, self.report_url, reopen=False)
 
     def apply_edit(self, plan):
-        self.open_for_verification(plan.row)
+        reason = plan.hold_reason()
+        if reason:
+            raise ar.AttachError(reason)
+        reuse = self._read_only_on == plan.row.expense_id
+        self._wrote()
+        self.open_for_verification(plan.row, reuse=reuse)
         return fx.apply_plan(self.page, plan, self.report_url, opened=True)
 
     def verify_edit(self, plan):
         # The base implementation calls our identity-verifying navigation hook.
-        return super().verify_edit(plan)
+        self._read_only_on = None
+        result = super().verify_edit(plan)
+        if _on_expense(self.page, self.report_url, plan.row.expense_id):
+            self._read_only_on = plan.row.expense_id  # 읽기만 하고 이 상세 화면에 남아 있다
+        return result
