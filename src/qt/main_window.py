@@ -265,16 +265,6 @@ class MainWindow(QMainWindow):
         self.attendee.setPlaceholderText('여러 명: 쉼표로 구분')
         grid.addWidget(self.attendee, 3, 1, 1, 2)
         self.inputs.append(self.attendee)
-
-        grid.addWidget(label('앞 N건만'), 4, 0)
-        limit_row = QHBoxLayout()
-        self.limit = QLineEdit()
-        self.limit.setFixedWidth(64)
-        limit_row.addWidget(self.limit)
-        limit_row.addWidget(label('선택 · 빈칸이면 전체 처리. 작업 종류별로 앞 N건씩 적용됩니다.', 'sub'))
-        limit_row.addStretch(1)
-        grid.addLayout(limit_row, 4, 1, 1, 2)
-        self.inputs.append(self.limit)
         grid.setColumnStretch(1, 1)
         return box
 
@@ -370,10 +360,6 @@ class MainWindow(QMainWindow):
         self.cfg['period_to'] = self.to_date.text()
         settings.save(self.cfg)
 
-    def _limit(self) -> int | None:
-        text = self.limit.text().strip()
-        return int(text) if text.isdigit() else None
-
     # --- 단계 실행 ------------------------------------------------------------
     def _blocked(self) -> bool:
         if self.runner.busy:
@@ -386,10 +372,6 @@ class MainWindow(QMainWindow):
 
     def _start(self, title: str, work, note: str = '') -> None:
         if self._blocked():
-            return
-        text = self.limit.text().strip()
-        if text and (not text.isascii() or not text.isdecimal() or int(text) < 1):
-            QMessageBox.critical(self, '처리 건수 확인', '앞 N건에는 1 이상의 정수를 입력하세요. 전체 처리는 빈칸으로 두세요.')
             return
         try:
             self.save()
@@ -432,13 +414,11 @@ class MainWindow(QMainWindow):
         folder = self.work_folder()
         if folder is None:
             return
-        limit = self._limit()
-
         def work():
             print(f'작업 폴더: {folder}')
             download_slips = _module('download_slips')
             return download_slips.download(download_slips._norm_date(from_date), download_slips._norm_date(to_date),
-                                           folder, limit)
+                                           folder, None)
         self._start('전표 다운로드', work, '다음: ① 전표 준비의 [작업지 생성]을 눌러 주세요.')
 
     def step_organize(self) -> None:
@@ -459,12 +439,10 @@ class MainWindow(QMainWindow):
         folder = self.work_folder()
         if folder is None:
             return
-        limit = self._limit()
-
         def work():
             print(f'작업 폴더: {folder}')
             update_concur = _module('update_concur')
-            return update_concur.run(folder, True, int(self.cfg['date_tolerance_days']), limit,
+            return update_concur.run(folder, True, int(self.cfg['date_tolerance_days']), None,
                                      update_concur.pick_sheet(folder, None), cfg=dict(self.cfg))
         self._start('Concur 반영', work, 'Concur 화면에서 결과를 확인해 주세요. 실패한 건이 있으면 위 기록에 남아 있습니다.')
 

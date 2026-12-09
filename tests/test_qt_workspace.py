@@ -169,13 +169,8 @@ def test_failure_is_logged(window):
     assert '실패 시험 중에 멈췄습니다: 브라우저 없음' in window.log.text.toPlainText()
 
 
-def test_bad_limit_does_not_start(window, monkeypatch):
-    from src.qt import main_window
-    errors = []
-    monkeypatch.setattr(main_window.QMessageBox, 'critical', lambda *a: errors.append(a[1]))
-    window.limit.setText('0')
-    window._start('제한 시험', lambda: None)
-    assert errors == ['처리 건수 확인'] and not window.runner.busy
+def test_new_screen_always_processes_everything(window):
+    assert not hasattr(window, 'limit')  # 앞 N건 제한은 명령줄 --limit 에만 남긴다
 
 
 def test_close_is_blocked_while_busy(window, monkeypatch):
