@@ -555,13 +555,12 @@ class ExpenseEditor(QDialog):
         self.undo_button.setEnabled(False)
         self.redo_button.setEnabled(False)
         if self.ai_on:
-            tool('✨  AI로 빈칸 채우기', self.ai_fill, tip='아직 기존 편집 화면에서 동작합니다')
+            tool('✨  AI로 빈칸 채우기', self.ai_fill, tip='빈 경비유형·목적·코멘트를 AI가 제안합니다')
         more = QMenu(self)
         for text, slot in (('복사  (Ctrl+C)', self.copy), ('붙여넣기  (Ctrl+V)', self.paste), (None, None),
                            ('유형 입력 안내', self.show_input_guide), ('도움말', self.show_help), (None, None),
                            ('다시 불러오기', self.reload), ('이전 저장 복원', self.restore),
-                           ('가져오기', self.import_file), ('엑셀로 내보내기', self.export_file), (None, None),
-                           ('기존 편집 화면으로 열기', self.open_legacy_editor)):
+                           ('가져오기', self.import_file), ('엑셀로 내보내기', self.export_file)):
             if text is None:
                 more.addSeparator()
             else:
@@ -968,18 +967,57 @@ class ExpenseEditor(QDialog):
                 QMessageBox.critical(self, '마일리지 창', error or f'종료 코드 {code}')
         self.child = bridge.start(self, 'mileage', [str(self.folder)], done)
 
+    # --- AI 빈칸 채우기 (ai_ui.AIHost) ---------------------------------------
     def ai_fill(self) -> None:
-        if QMessageBox.question(self, 'AI로 빈칸 채우기', 'AI 채우기는 아직 기존 편집 화면에서 동작합니다.\n'
-                                '지금 입력을 저장하고 기존 편집 화면으로 열까요?') == QMessageBox.Yes:
-            self.open_legacy_editor(confirm=False)
+        from .ai_ui import AIFill
+        self.commit_panel()
+        dialog = getattr(self, '_ai', None)
+        if dialog is None or not dialog.isVisible():
+            dialog = self._ai = AIFill(self, self)
+        dialog.show()  # 열어 둔 채 표에서 줄을 고를 수 있게 모달로 띄우지 않는다
+        dialog.raise_()
+        dialog.activateWindow()
 
-    def open_legacy_editor(self, confirm: bool = True) -> None:
-        if confirm and QMessageBox.question(self, '기존 편집 화면', '지금 입력을 저장하고 기존 편집 화면으로 열까요?') != QMessageBox.Yes:
-            return
-        if self.ws.dirty and not self.save():
-            return
-        self.outcome = 'legacy'
-        self.accept()
+    def rows(self) -> list[dict]:
+        self.commit_panel()
+        return [dict(row) for row in self.ws.rows]
+
+    def target_rows(self, selected_only: bool) -> list[int] | None:
+        if not selected_only:
+            return list(range(self.model.rowCount()))
+        rows = set(self.selected_rows())
+        current = self.view.currentIndex()
+        if current.isValid():
+            rows.add(self.proxy.mapToSource(current).row())
+        return sorted(rows) or None
+
+    def apply_ai(self, values: dict[int, dict[str, str]]) -> int:
+        """제안을 빈칸에만 넣는다. 기다리는 사이 사람이 적은 칸은 건너뛴다. 넣은 칸 수."""
+        self.commit_panel()
+        edits = [(r, name, value) for r, fields in values.items() if 0 <= r < self.model.rowCount()
+                 for name, value in fields.items() if not self.model.value(r, name).strip()]
+        before, after, _ = self.model.changes(edits, defaults=False)
+        if not after:
+            return 0
+        self.undo.push(EditCommand(self.model, before, after, 'AI 제안'))
+        self.model.ai_cells |= set(after)  # 보라색. 사람이 고치면 빠진다
+        self.model.dataChanged.emit(self.model.index(0, 0),
+                                    self.model.index(self.model.rowCount() - 1, len(self.model.columns) - 1))
+        self.update_counts()
+        self.status(f'AI 제안 {len(after)}칸을 넣었습니다(보라색). 확인하고 고칠 것은 고친 뒤 [작업지 저장]하세요. '
+                    'Ctrl+Z 한 번이면 모두 되돌립니다.')
+        return len(after)
+
+    def refresh_projects(self) -> None:
+        """AI 창에서 기본 프로젝트·일정을 바꾸면 표의 프로젝트 칸을 다시 그린다."""
+        self.plan = self.model.plan = ai_plan.Plan.load(self.folder)
+        if self.model.rowCount():
+            self.model.dataChanged.emit(self.model.index(0, 0),
+                                        self.model.index(self.model.rowCount() - 1, len(self.model.columns) - 1))
+        self.panel.load(self.panel.row)
+
+    def settings_saved(self, values: dict) -> None:
+        self.cfg.update(values)
 
     # --- 마치기 ---------------------------------------------------------------
     def run(self) -> None:

@@ -114,9 +114,9 @@ class MainWindow(QMainWindow):
         entries = [('Concur 표시 서식', self.show_formats),
                    ('자주 쓰는 추가 참석자 관리', self.show_favorites),
                    None,
-                   ('AI 설정', lambda: self.open_legacy('ai-settings'))]
+                   ('AI 설정', self.show_ai_settings)]
         if secret_store.load():  # AI 기능은 이 PC에 Bedrock 키가 있을 때만
-            entries.append(('프로젝트 관리', lambda: self.open_legacy('projects')))
+            entries.append(('프로젝트 관리', self.show_projects))
         entries += [None, ('경비유형 코드 확인', self.step_list_types), ('숙박비 목록 확인', self.step_list_lodging)]
         for entry in entries:
             if entry is None:
@@ -485,13 +485,21 @@ class MainWindow(QMainWindow):
         outcome = editor.outcome
         editor.deleteLater()
         self.refresh()
+        self.cfg = settings.load()  # AI 설정 등 편집 중에 바뀐 설정을 다시 읽는다
         if outcome == 'run':
             self.step_update()
-        elif outcome == 'legacy':  # AI 채우기 등 아직 기존 화면에만 있는 기능
-            self.open_legacy('editor', str(source), self.attendee.text().strip())
 
     def show_formats(self) -> None:
         FormatsDialog(self.cfg, self).exec()
+
+    def show_ai_settings(self) -> None:
+        from .ai_ui import AISettings
+        AISettings(self.cfg, self).exec()
+        self.cfg = settings.load() | {'downloads_dir': self.cfg.get('downloads_dir', '')}
+
+    def show_projects(self) -> None:
+        from .ai_ui import ProjectManager
+        ProjectManager(self).exec()
 
     def show_favorites(self) -> None:
         from .editor_dialogs import open_favorites

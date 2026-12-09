@@ -122,7 +122,7 @@ class ExpenseModel(QAbstractTableModel):
             return None
         if role in (Qt.BackgroundRole, Qt.ForegroundRole):
             bg = role == Qt.BackgroundRole
-            if (r, name) in self.ai_cells:
+            if (r, name) in self.ai_cells and self.value(r, name):  # 실행 취소로 비면 보라색도 뺀다
                 return AI_BG if bg else AI_FG
             if name in LOCKED:
                 return LOCKED_BG if bg else LOCKED_FG
