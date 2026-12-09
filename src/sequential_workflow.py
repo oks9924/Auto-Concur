@@ -180,7 +180,7 @@ def _walk(page, report, folder, cfg, apply, limit, tolerance, targets, queue):
             owners[binding].add(row.expense_id)
             print(f'   ├ 작업지 일치 · {row.when} {row.amount:,}원 ({how})')
             plans = fx.plans_from_matches(cfg, [(target.entry, row, how)], [])[0] if target.entry else []
-            tasks, receipt_unclear, limited = [], False, False
+            tasks, receipt_unclear, limited, edit_held = [], False, False, False
             if target.slip:
                 receipt = driver.receipt_row(row)
                 if receipt.has_receipt is True:
@@ -205,7 +205,12 @@ def _walk(page, report, folder, cfg, apply, limit, tolerance, targets, queue):
                     scheduled['receipt'] += 1
             if plans:
                 plan = plans[0][0]
-                if limit is not None and scheduled['edit'] >= limit:
+                reason = plan.hold_reason()
+                if reason:
+                    # 쓰기 전에 거부될 것이 확실한 입력. 영수증은 그대로 붙인다.
+                    edit_held = True
+                    print(f'   ├ 입력 보류 · {reason}')
+                elif limit is not None and scheduled['edit'] >= limit:
                     limited = True
                 else:
                     intent = asdict(plan)
@@ -219,7 +224,7 @@ def _walk(page, report, folder, cfg, apply, limit, tolerance, targets, queue):
                     print(f'   ├ 미리보기 · {task.label}')
                 continue
             journal.set(visit, 'running', '원본 연결 고정 · 경비별 작업 시작')
-            failed = receipt_unclear
+            failed = receipt_unclear or edit_held
             for kind, task in tasks:
                 if unresolved_other_intent(journal, task):
                     journal.set(task, 'pending', '같은 경비의 이전 미확정 작업이 있어 자동 전송하지 않음')

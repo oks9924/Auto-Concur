@@ -223,8 +223,9 @@ def test_유형_변경도_같은_mutation_으로_간다(monkeypatch):
                         lambda *a, **k: pytest.fail('화면 경로로 갔습니다'))
     driver = Driver(Page([]), 'https://eu2.concursolutions.com/nui/expense/reports/R1', None)
     driver.guard = lambda: None
-    driver.apply_edit(plan_of(type_code='LODNG', type_label='숙박비', comment='x'))
-    assert calls == [{'expenseTypeId': 'LODNG', 'comment': 'x'}]
+    # 숙박비(LODNG)는 날짜 없이 바꾸면 쓰기 전에 보류된다 (test_concur_ui 참고)
+    driver.apply_edit(plan_of(type_code='PARKG', type_label='주차비', comment='x'))
+    assert calls == [{'expenseTypeId': 'PARKG', 'comment': 'x'}]
 
 
 def test_유형_보고는_코드가_아니라_이름으로_한다(monkeypatch):

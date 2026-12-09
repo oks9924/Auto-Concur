@@ -82,6 +82,55 @@ def test_driver_readback_checks_persisted_comment_and_does_not_write(page, monke
     assert driver.verify_edit(plan) is True
 
 
+def test_pre_check_does_not_open_attendees_when_comment_differs(page, monkeypatch, tmp_path):
+    """2026-12-09 실측: 유형이 아직 안 바뀐 경비에서 참석자 창을 30초 기다리다 반영 전 확인이
+    실패해, 식음료 7건이 아무것도 쓰지 못하고 보류됐다. 이미 다른 값이 있으면 결과는 False다."""
+    from src.concur_driver import Driver
+    row = ar.Row(0, date(2026, 8, 1), 1000, '', 'E1', '기타')
+    plan = fx.Plan(row, None, '내부 직원간 식음료', comment='팀 회의', attendee='me@x.com')
+    driver = Driver(page, 'https://eu2.concursolutions.com/nui/expense/reports/R1', tmp_path)
+    monkeypatch.setattr(driver, 'guard', lambda: None)
+    visited = []
+
+    def goto(url, **kwargs):
+        visited.append(url)
+        page.set_content('<input id="transactionAmount" value="1000"><textarea id="comment">이전</textarea>')
+    monkeypatch.setattr(page, 'goto', goto)
+    assert driver.verify_edit(plan) is False
+    assert not any('modal=attendees' in url for url in visited)
+
+
+def test_lodging_type_without_dates_is_held_before_writing(tmp_path):
+    from src.concur_driver import Driver
+    row = ar.Row(0, date(2026, 11, 26), 813930, '', 'E1', '기타')
+    plan = fx.Plan(row, 'LODNG', '숙박비', comment='출장 숙박')
+    assert '입실·퇴실 날짜' in plan.hold_reason()
+    page = Mock()
+    driver = Driver(page, 'report', tmp_path)
+    driver.guard = lambda: None
+    with pytest.raises(ar.AttachError):
+        driver.apply_edit(plan)
+    with pytest.raises(ar.AttachError):
+        fx.apply_plan(page, plan, 'report')
+    page.goto.assert_not_called()
+    # 날짜가 있거나, 이미 숙박비라 유형을 바꾸지 않으면 막지 않는다
+    dated = fx.Plan(row, 'LODNG', '숙박비', lodging=fx.Lodging(date(2026, 11, 26), date(2026, 11, 27), '', ''))
+    kept = fx.Plan(row, None, '숙박비', comment='출장 숙박')
+    assert dated.hold_reason() == '' and kept.hold_reason() == ''
+
+
+def test_lodging_purpose_is_optional_even_without_lodging_values(monkeypatch):
+    row = ar.Row(0, date(2026, 11, 12), 386683, '', 'E1', '숙박비')
+    plan = fx.Plan(row, None, '숙박비', purpose='출장')
+    seen = {}
+    monkeypatch.setattr(fx, '_wait_js', lambda *a, **k: None)
+    monkeypatch.setattr(fx, '_set_field', lambda page, sel, value, what, required=True:
+                        seen.setdefault(what, required) and None)
+    monkeypatch.setattr(fx, '_sync_attendees', lambda *a: 0)
+    fx.apply_plan(Mock(), plan, 'report', opened=True)
+    assert seen['비즈니스 목적'] is False
+
+
 def test_driver_receipt_unknown_or_wrong_name_is_not_success(tmp_path):
     from src.concur_driver import Driver
     row = ar.Row(0, date(2026, 8, 1), 1000, '', 'E1', has_receipt=True, receipt_file='wrong.pdf')

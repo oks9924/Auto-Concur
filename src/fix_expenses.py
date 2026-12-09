@@ -469,6 +469,12 @@ DUMP_BUTTONS_JS = """
 #   "오류 계속하려면 다음에 관한 유효한 정보를 제공해야 합니다. 날짜 범위"
 # 이건 저장이 안 됐다는 뜻이라 성공으로 세면 안 된다.
 REJECTED_RE = re.compile(r"오류|유효한 정보|valid information", re.I)
+# '오류' 머리글을 달고 오지만 저장은 된 경우 (2026-12-09 실측: "오류 이 경비가 저장되었지만,
+# 필수 정보가 누락되었거나 리포트를 제출할 수 있게 되기 전에 해결해야 하는 오류가 있습니다").
+# 제출 전 확인할 것이 남았다는 안내다. 거부로 세면 저장된 영수증이 '결과 확인 필요' 가 된다.
+SAVED_ANYWAY_RE = re.compile(r"저장되었지만|저장되었으나|was saved|has been saved", re.I)
+# 창 글자 끝에 붙어 오는 닫기 버튼 이름. "날짜 범위 닫기" 의 '닫기' 는 칸 이름이 아니다.
+_CLOSE_TAIL_RE = re.compile(r"\s*(닫기|Close)\s*$", re.I)
 
 SAVE_DETAIL = "경비 저장,Save Expense,저장,Save"
 # 명세 화면에서 상세를 저장해야 할 때. 탭을 눌러 상세로 돌아갈 수 없는 화면이
@@ -541,6 +547,22 @@ class Plan:
     @property
     def fill_meal(self) -> bool:
         return bool(self.purpose or self.comment or self.attendee)
+
+    @property
+    def is_lodging(self) -> bool:
+        return LABEL_LODGING in (self.type_label or "")
+
+    def hold_reason(self) -> str:
+        """쓰기 전에 이 입력을 멈출 이유. 비어 있으면 진행한다.
+
+        유형을 숙박비로 바꾸면 Concur가 날짜 범위를 필수로 요구한다. 날짜 없이 보내면
+        '유효한 정보를 제공해야 합니다. 날짜 범위' 로 저장이 거부된다(2026-12-09 실측
+        3건). 거부될 것을 알고 화면을 바꾸지 않는다.
+        """
+        if self.type_code and self.is_lodging and not (self.lodging and self.lodging.nights):
+            return ("숙박비로 바꾸려면 입실·퇴실 날짜가 필요합니다 (Concur가 날짜 없이는 저장을 거부합니다). "
+                    "작업지에 숙박 날짜를 넣고 다시 반영해 주세요")
+        return ""
 
     def summary(self) -> str:
         what = []
@@ -789,6 +811,10 @@ def _save_expense(page, row: Row, report_url: str, labels: str = SAVE_DETAIL,
     # 넣을 것을 다 넣고 저장하므로 확인창은 안 뜨는 것이 정상이다. 뜰 때만
     # 짧게 잡는다 - 매번 오래 기다리면 건마다 그만큼 늦어진다.
     told = _dismiss_dialog(page, wait_ms=1500)
+    told = _CLOSE_TAIL_RE.sub("", told) if told else told
+    if told and SAVED_ANYWAY_RE.search(told):
+        print(f"     (저장됐습니다 · Concur 안내: {told})")
+        told = ""
     if told and REJECTED_RE.search(told):
         # Concur가 저장을 받아주지 않았다. 이걸 안내문으로 넘기면 화면에는
         # 빨간 오류가 남았는데 로그에는 '처리했습니다' 로 찍힌다 (실측
@@ -1195,6 +1221,9 @@ def _sync_attendees(page, report_url: str, row: Row, queries: list[str]) -> int:
 
 def apply_plan(page, plan: Plan, report_url: str, *, opened: bool = False) -> str:
     row = plan.row
+    reason = plan.hold_reason()
+    if reason:
+        raise AttachError(reason)  # 화면을 건드리기 전에 멈춘다
     if not opened:
         page.goto(expense_url(report_url, row.expense_id), wait_until="domcontentloaded")
 
@@ -1211,8 +1240,10 @@ def apply_plan(page, plan: Plan, report_url: str, *, opened: bool = False) -> st
     # 숙박비 상세에는 비즈니스 목적 칸이 아예 없다(실측). 없는 칸을 못 찾았다고
     # 건 전체를 실패시키면 안 된다.
     if plan.purpose:
+        # 숙박 날짜·위치가 비어 plan.lodging 이 없어도 유형은 숙박비다 (2026-12-09 실측:
+        # 숙박비 + 목적만 적은 건이 '비즈니스 목적 입력칸을 찾지 못했습니다' 로 실패).
         wrote = _set_field(page, PURPOSE_FIELD, plan.purpose, "비즈니스 목적",
-                           required=plan.lodging is None)
+                           required=not plan.is_lodging)
         if wrote:
             done.append("목적")
             fields_changed = True

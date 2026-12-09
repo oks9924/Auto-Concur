@@ -26,6 +26,7 @@ LODGING_COLUMNS = ["입실날짜", "퇴실날짜", "숙박위치", "Booking Chan
 # 수식이 든 칸을 고쳐 쓰게 하면 통째로 지우고 다시 쳐야 해서 칸을 나눴다.
 ATTENDEE_COLUMN = "참석자"
 EXTRA_ATTENDEE_COLUMN = "추가 참석자"
+_TOLD_LODGING: set[tuple[str, str]] = set()  # 숙박 날짜 안내를 이미 찍은 (파일, 문구)
 EDITABLE = ["경비유형", "비즈니스목적", "코멘트",
             ATTENDEE_COLUMN, EXTRA_ATTENDEE_COLUMN, *LODGING_COLUMNS]
 
@@ -347,8 +348,18 @@ def load(path: Path, *, validate_lodging: bool = True) -> list[SheetRow]:
             # 칸에 실제로 무엇이 들어 있었는지 그대로 보여준다. 비어 있으면
             # 그 파일에 값이 없는 것이고, 뭔가 찍히는데 못 읽었으면 우리가
             # 못 읽는 형식이다. 이 구분이 안 돼서 여러 번 돌았다 (2026-09-09).
-            print(f"  ({i}행 숙박비: 입실 {r.get('입실날짜')!r} / "
-                  f"퇴실 {r.get('퇴실날짜')!r} -> 날짜로 읽지 못했습니다)")
+            raw_in, raw_out = str(r.get('입실날짜') or '').strip(), str(r.get('퇴실날짜') or '').strip()
+            if raw_in or raw_out:
+                note = (f"  ({i}행 숙박비: 입실 {r.get('입실날짜')!r} / "
+                        f"퇴실 {r.get('퇴실날짜')!r} -> 날짜로 읽지 못했습니다)")
+            else:
+                # 빈칸은 오류가 아니다(Concur 값 유지). 다만 유형을 숙박비로 '바꾸는' 경비는
+                # Concur가 날짜를 요구하므로 그 입력은 반영 때 보류된다.
+                note = (f"  ({i}행 숙박비: 입실·퇴실 날짜가 비어 있습니다. 유형을 숙박비로 바꾸는 경비라면 "
+                        "날짜를 넣어야 반영됩니다)")
+            if (str(path), note) not in _TOLD_LODGING:  # 같은 실행에서 여러 번 읽어도 한 번만
+                _TOLD_LODGING.add((str(path), note))
+                print(note)
         if validate_lodging:
             for key, parsed in (("입실날짜", checkin), ("퇴실날짜", checkout)):
                 if str(r.get(key) or "").strip() and parsed is None:

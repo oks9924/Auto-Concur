@@ -325,7 +325,7 @@ def _fill(page, rows: list) -> list:
     if not found:
         return rows
     by_id = {e.expense_id: e for e in found if e.expense_id}
-    filled, clashed, settled = [], [], []
+    filled, clashed, settled, either = [], [], [], []
     for row in rows:
         api = by_id.get(row.expense_id or '')
         if api is None:
@@ -338,6 +338,17 @@ def _fill(page, rows: list) -> list:
                 setattr(row, attribute, theirs)
                 filled.append(f'{row.expense_id[:8]} {what}')
             elif mine != theirs:
+                if attribute == 'has_receipt':
+                    # 영수증은 한쪽이라도 '있다' 면 있는 것으로 본다 (2026-12-09 실측).
+                    # 첨부 직후에는 GraphQL 이 늦고(화면 True / GraphQL False), 목록이
+                    # 길어지면 화면이 이미 붙은 영수증의 썸네일을 못 그린다(화면 False /
+                    # GraphQL True, 한 번에 30건). 두 경우 모두 '있다' 쪽이 맞았다.
+                    # 비우면 멀쩡히 붙은 건이 전부 보류되고, '없다' 를 고르면 중복 첨부가
+                    # 된다. '있다' 를 고르는 쪽의 최악은 첨부 누락이고, 다음 실행에서
+                    # 사람이 볼 수 있는 상태로 남는다.
+                    row.has_receipt = True
+                    either.append(f'{row.expense_id[:8]}')
+                    continue
                 if settling(row.expense_id):
                     # 방금 쓴 경비다. 두 계층이 다른 것은 전파 지연이지 모순이
                     # 아니다. 화면이 더 최신이므로 화면 값을 둔다.
@@ -352,6 +363,9 @@ def _fill(page, rows: list) -> list:
     if settled:
         _say_once('settling', '  (방금 쓴 값이라 GraphQL이 아직 못 따라왔습니다 — 화면 값을 씁니다: '
                   + ', '.join(sorted(set(settled))[:4]) + ')')
+    if either:
+        _say_once('receipt-either', '  (영수증 유무를 화면과 GraphQL 중 한쪽이라도 \'있음\'이면 있음으로 봅니다 — '
+                  '중복 첨부를 막기 위해서입니다)')
     if clashed:
         print(f'  (두 경로가 어긋난 {len(clashed)}건은 값을 비웠습니다 — 해당 거래만 보류됩니다)')
         for line in clashed[:6]:
