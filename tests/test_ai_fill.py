@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from src import ai_fill, organize, projects, secret_store, settings
+from src import ai_fill, ai_plan, organize, projects, secret_store, settings
 from src.worksheet import write_json
 
 CODES = settings.DEFAULTS["expense_type_codes"]
@@ -25,7 +25,7 @@ def _row(**kw):
 
 def test_보내는_내용에_카드번호_승인번호가_없다():
     rows = [_row(), _row(경비유형=PARKING, 코멘트="외근 주차")]
-    text, count = ai_fill.build_request(rows, [0, 1], TYPES, [{"name": "X", "note": "A사"}], "11/3 A사")
+    text, count = ai_fill.build_request(rows, [0, 1], TYPES, [{"name": "X", "note": "A사"}], ai_plan.Plan(default="X"))
     assert "1234-" not in text and "00000001" not in text and "123-45-67890" not in text
     body = json.loads(text)
     assert count == 2
@@ -36,7 +36,7 @@ def test_보내는_내용에_카드번호_승인번호가_없다():
 
 def test_다_채운_줄은_보내지_않는다():
     rows = [_row(경비유형=PARKING, 비즈니스목적="a", 코멘트="b")]
-    assert ai_fill.build_request(rows, [0], TYPES, [], "")[1] == 0
+    assert ai_fill.build_request(rows, [0], TYPES, [], ai_plan.Plan())[1] == 0
 
 
 def _result(**kw):
@@ -201,3 +201,104 @@ def test_사람이_고친_칸은_보라색에서_빠진다(editor):
     editor.table.set_cell_data(0, editor.COLUMNS.index("코멘트"), "내가 고침")
     editor.modified({"cells": {"table": {(0, editor.COLUMNS.index("코멘트")): "AI"}}})
     assert (0, "코멘트") not in editor.ai_cells
+
+
+# --- 프로젝트는 프로그램이 정한다 (ai_plan) -----------------------------------
+def _dated(day, name="1.pdf"):
+    return _row(거래일=day, 파일명=name)
+
+
+def test_날짜_없이_하나만_넣으면_전체가_그_프로젝트():
+    plan = ai_plan.Plan(default="A")
+    assert plan.project_for(_dated("2026-11-03")) == ("A", "default")
+    assert plan.project_for(_dated("2026-11-30")) == ("A", "default")
+
+
+def test_날짜_일정이_기본보다_먼저_직접_지정이_가장_먼저():
+    plan = ai_plan.Plan(default="A")
+    plan.add_period("2026-11-17", "2026-11-20", "B")
+    assert plan.project_for(_dated("2026-11-18")) == ("B", "period")
+    assert plan.project_for(_dated("2026-11-21")) == ("A", "default")
+    plan.set_row("1.pdf", "C")
+    assert plan.project_for(_dated("2026-11-18")) == ("C", "row")
+    plan.set_row("1.pdf", ai_plan.NONE)
+    assert plan.project_for(_dated("2026-11-18")) == ("", "row")
+    plan.set_row("1.pdf", "")  # 지우면 일정으로 돌아간다
+    assert plan.project_for(_dated("2026-11-18")) == ("B", "period")
+
+
+def test_아무것도_없으면_프로젝트_없음():
+    assert ai_plan.Plan().project_for(_dated("2026-11-03")) == ("", "none")
+
+
+def test_겹치는_일정과_잘못된_날짜는_받지_않는다():
+    plan = ai_plan.Plan()
+    plan.add_period("2026-11-03", "2026-11-05", "A")
+    with pytest.raises(ValueError, match="겹칩니다"):
+        plan.add_period("2026-11-05", "2026-11-07", "B")
+    with pytest.raises(ValueError, match="종료일"):
+        plan.add_period("2026-11-09", "2026-11-08", "B")
+    with pytest.raises(ValueError, match="프로젝트"):
+        plan.add_period("2026-11-09", "2026-11-09", "")
+
+
+def test_일정은_그_기간_폴더에_남는다(tmp_path):
+    plan = ai_plan.Plan(default="A", rows={"1.pdf": "B"})
+    plan.add_period("2026-11-17", "2026-11-20", "C")
+    plan.save(tmp_path)
+    again = ai_plan.Plan.load(tmp_path)
+    assert (again.default, again.periods, again.rows) == (plan.default, plan.periods, plan.rows)
+
+
+def test_들어갈_프로젝트를_말로():
+    rows = [_dated("2026-11-03"), _dated("2026-11-18"), _dated("2026-11-19")]
+    plan = ai_plan.Plan(default="A")
+    assert ai_plan.describe(rows, plan) == "모두 'A'"
+    plan.add_period("2026-11-18", "2026-11-19", "B")
+    assert ai_plan.describe(rows, plan) == "'B' 2줄 · 'A' 1줄"
+    assert ai_plan.describe(rows, ai_plan.Plan()) == "모두 없음"
+    assert ai_plan.counts(rows, ai_plan.Plan()) == {"": 3}
+
+
+def test_그_유형에서_안_쓰는_빈칸은_채울_칸으로_세지_않는다():
+    parking = _row(경비유형=PARKING)           # 주차비: 코멘트만 쓴다
+    assert ai_fill.targets_for(parking, CODES) == ["코멘트"]
+    assert ai_fill.targets_for(_row(경비유형=PARKING, 코멘트="외근"), CODES) == []
+    assert ai_fill.targets_for(_row(), CODES) == ["경비유형", "비즈니스목적", "코멘트"]
+
+
+def test_줄마다_정해진_프로젝트를_보낸다():
+    rows = [_dated("2026-11-03", "1.pdf"), _dated("2026-11-18", "2.pdf")]
+    plan = ai_plan.Plan(default="A")
+    plan.add_period("2026-11-18", "2026-11-18", "B")
+    body = json.loads(ai_fill.build_request(rows, [0, 1], TYPES, [{"name": "A", "note": "평택"}, {"name": "B", "note": "울산"}, {"name": "C", "note": ""}], plan)[0])
+    assert [t["프로젝트"] for t in body["채울_거래"]] == ["A", "B"]
+    assert {p["이름"] for p in body["프로젝트_설명"]} == {"A", "B"}
+
+
+def test_다른_프로젝트명을_쓴_문장은_버린다():
+    rows = [_row(경비유형=MEAL)]
+    plan = ai_plan.Plan(default="A사 공장 자동화")
+    result = _result(purpose="B사 설비 진단 회의", comment="A사 공장 자동화 출장 식사")
+    values, dropped = ai_fill.check(rows, result, TYPES, CODES, plan, ["A사 공장 자동화", "B사 설비 진단"])
+    assert values == {0: {"코멘트": "A사 공장 자동화 출장 식사"}}
+    assert "다른 프로젝트명" in dropped[0]
+
+
+def test_표의_프로젝트_칸(editor, tmp_path):
+    col = editor.COLUMNS.index("프로젝트")
+    plan = ai_plan.Plan(default="A")
+    plan.save(tmp_path)
+    editor.refresh_projects()
+    assert [r[col] for r in editor.table.get_sheet_data()] == ["A", "A"]
+    # 한 줄만 직접 고른다
+    editor.table.set_cell_data(1, col, "B")
+    editor.modified({"cells": {"table": {(1, col): "A"}}})
+    assert [r[col] for r in editor.table.get_sheet_data()] == ["A", "B"]
+    assert ai_plan.Plan.load(tmp_path).rows == {"2.pdf": "B"}
+    # 지우면 기본으로 돌아간다
+    editor.table.set_cell_data(1, col, "")
+    editor.modified({"cells": {"table": {(1, col): "B"}}})
+    assert editor.table.get_sheet_data()[1][col] == "A" and ai_plan.Plan.load(tmp_path).rows == {}
+    # 작업지(Concur로 가는 값)에는 들어가지 않는다
+    assert "프로젝트" not in editor.model.rows[1] or not editor.model.rows[1].get("프로젝트")

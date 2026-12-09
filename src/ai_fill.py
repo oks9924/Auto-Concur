@@ -4,7 +4,8 @@
 - 제안만 한다. 사람이 이미 적은 칸은 절대 덮지 않고, 표에 넣은 뒤에도 사람이
   보고 저장해야 Concur로 간다. Ctrl+Z 한 번으로 통째로 되돌릴 수 있다.
 - 보내는 것: 거래일·시각·금액·가맹점명·매장명, 이미 적힌 유형·목적·코멘트,
-  프로젝트 목록과 이번 달 메모. 카드번호·승인번호·사업자번호·참석자는 보내지 않는다.
+  줄마다 정해진 프로젝트명(ai_plan)과 그 프로젝트 메모. 카드번호·승인번호·
+  사업자번호·참석자는 보내지 않는다. 프로젝트는 AI가 정하지 않는다.
 - 받은 값은 믿지 않고 다시 확인한다: 유형은 설정의 목록에 있는 것만, 목적·
   코멘트는 그 유형에서 쓰는 칸에만, 길이도 자른다.
 - 키는 사람마다 자기 것(Bedrock API 키 = bearer token)을 넣는다. AWS 서명
@@ -59,14 +60,16 @@ SYSTEM = """당신은 회사 경비 정산(SAP Concur) 작업지를 채우는 �
 - "채울_칸"에 있는 칸만 제안합니다. 나머지는 null 로 둡니다.
 - 경비유형은 반드시 "경비유형_목록"에 있는 문자열을 그대로 씁니다. 목록에 맞는 것이 없거나 확신이 없으면 null.
 - 비즈니스목적·코멘트는 한국어로 짧게(한 줄, 40자 안팎) 씁니다. "이미_적은_예"가 있으면 그 말투와 길이를 따릅니다.
-- 날짜가 "이번_달_메모"의 일정과 맞으면 그 프로젝트명을 목적·코멘트 문장 안에 넣습니다. 프로젝트 목록에 없는 이름을 지어내지 않습니다.
-- 메모나 가맹점으로 알 수 없는 사실(만난 사람, 회의 내용 등)은 지어내지 않습니다. 모르면 null 이 낫습니다.
+- 각 줄의 "프로젝트"는 이미 정해진 값입니다. 값이 있으면 그 이름을 글자 그대로 비즈니스목적·코멘트 문장 안에 넣습니다.
+  비어 있으면 프로젝트명을 쓰지 않습니다. 프로젝트를 바꾸거나 다른 프로젝트명을 쓰지 않습니다.
+- "프로젝트_설명"은 문장을 쓸 때 참고만 합니다(현장·고객사 등).
+- 가맹점·시각으로 알 수 없는 사실(만난 사람, 회의 내용 등)은 지어내지 않습니다. 모르면 null 이 낫습니다.
 - 사람 이름은 쓰지 않습니다.
-- reason 에는 그렇게 판단한 근거를 한 줄로 씁니다(예: "가맹점이 주차장", "11/3~5 A사 출장 메모").
+- reason 에는 그렇게 판단한 근거를 한 줄로 씁니다(예: "가맹점이 주차장", "점심 시간 식당").
 모든 입력 줄에 대해 id 를 그대로 돌려줍니다."""
 
 
-def _row_payload(index, row, targets):
+def _row_payload(index, row, targets, project=""):
     when = str(row.get("거래일", ""))[:10]
     try:
         weekday = WEEKDAYS[date.fromisoformat(when).weekday()]
@@ -78,36 +81,53 @@ def _row_payload(index, row, targets):
         "금액": row.get("금액") or row.get("합계") or "",
         "가맹점": row.get("가맹점명", ""), "매장명": row.get("매장명", ""),
         "현재_경비유형": row.get("경비유형", ""),
+        "프로젝트": project,
         "채울_칸": targets,
     }
 
 
-def targets_for(row: dict) -> list[str]:
-    """그 줄에서 비어 있어 AI가 채워도 되는 칸."""
-    return [f for f in FIELDS if not str(row.get(f, "")).strip()]
+def targets_for(row: dict, codes=None) -> list[str]:
+    """그 줄에서 비어 있어 AI가 채워도 되는 칸.
+
+    codes(설정의 경비유형 목록)를 주면, 유형이 이미 정해진 줄은 그 유형에서 쓰는
+    칸만 센다 - 주차비의 빈 비즈니스목적은 채울 칸이 아니다.
+    """
+    empty = [f for f in FIELDS if not str(row.get(f, "")).strip()]
+    kind = str(row.get("경비유형", "")).strip()
+    if kind and codes is not None:
+        fields, known = input_guide(kind, codes.get(kind))
+        if known:
+            empty = [f for f in empty if f in fields]
+    return empty
 
 
-def build_request(rows: list[dict], indexes, types, projects, memo) -> str:
-    todo = []
+def build_request(rows: list[dict], indexes, types, projects, plan, codes=None) -> str:
+    """plan: ai_plan.Plan - 줄마다 프로젝트를 정한다. AI는 그 이름으로 문장만 쓴다."""
+    todo, used = [], set()
     for i in indexes:
-        targets = targets_for(rows[i])
+        targets = targets_for(rows[i], codes)
         if targets:
-            todo.append(_row_payload(i, rows[i], targets))
+            project = plan.project_for(rows[i])[0] if plan is not None else ""
+            used.add(project)
+            todo.append(_row_payload(i, rows[i], targets, project))
     examples = [{"가맹점": r.get("가맹점명", ""), "경비유형": r.get("경비유형", ""),
                  "비즈니스목적": r.get("비즈니스목적", ""), "코멘트": r.get("코멘트", "")}
                 for r in rows if r.get("경비유형") and (r.get("비즈니스목적") or r.get("코멘트"))][:15]
     body = {
         "경비유형_목록": list(types),
-        "프로젝트": [{"이름": p["name"], "메모": p.get("note", "")} for p in projects],
-        "이번_달_메모": memo.strip(),
+        "프로젝트_설명": [{"이름": p["name"], "메모": p.get("note", "")} for p in projects if p["name"] in used],
         "이미_적은_예": examples,
         "채울_거래": todo,
     }
     return json.dumps(body, ensure_ascii=False, indent=1), len(todo)
 
 
-def check(rows: list[dict], result: Suggestions, types, codes) -> tuple[dict, list[str]]:
-    """받은 제안을 확인해 {행: {칸: 값}} 과 버린 이유 목록을 낸다."""
+def check(rows: list[dict], result: Suggestions, types, codes, plan=None, names=()) -> tuple[dict, list[str]]:
+    """받은 제안을 확인해 {행: {칸: 값}} 과 버린 이유 목록을 낸다.
+
+    names: 등록된 프로젝트명. 문장에 그 줄의 프로젝트가 아닌 다른 프로젝트명이
+    들어 있으면 버린다 - 프로젝트는 AI가 바꾸지 못한다.
+    """
     allowed_types = set(types)
     out, dropped = {}, []
     for item in result.rows:
@@ -125,8 +145,13 @@ def check(rows: list[dict], result: Suggestions, types, codes) -> tuple[dict, li
                 dropped.append(f"{row.get('거래일', '')} {row.get('가맹점명', '')}: 목록에 없는 유형 '{item.expense_type}'")
         fields, known = input_guide(kind, codes.get(kind)) if kind else ([], False)
         usable = set(fields) if known else set(TEXT_FIELDS)
+        own = plan.project_for(row)[0] if plan is not None else ""
+        others = [n for n in names if n and n != own and n not in own]
         for name, value in (("비즈니스목적", item.purpose), ("코멘트", item.comment)):
             value = " ".join(str(value or "").split())[:MAX_TEXT]
+            if value and any(n in value for n in others):
+                dropped.append(f"{row.get('거래일', '')} {row.get('가맹점명', '')}: 다른 프로젝트명이 든 {name}")
+                continue
             if value and name in empty and name in usable:
                 values[name] = value
         if values:
@@ -185,15 +210,15 @@ def ask(api, model: str, request: str) -> tuple[Suggestions, str]:
     raise AIError("AI가 이 요청을 거절했습니다. 메모에 민감한 내용이 있으면 빼고 다시 해 주세요.")
 
 
-def suggest(rows, indexes, cfg, projects, memo, key, region, model):
+def suggest(rows, indexes, cfg, projects, plan, key, region, model):
     """{행: {칸: 값}}, 버린 제안 설명, 실제로 답한 모델, 보낸 줄 수."""
     codes = cfg.get("expense_type_codes", {}) or {}
     types = list(codes)
-    request, count = build_request(rows, indexes, types, projects, memo)
+    request, count = build_request(rows, indexes, types, projects, plan, codes)
     if not count:
         return {}, [], model, 0
     result, used = ask(client(key, region), model, request)
-    values, dropped = check(rows, result, types, codes)
+    values, dropped = check(rows, result, types, codes, plan, [p["name"] for p in projects])
     return values, dropped, used, count
 
 

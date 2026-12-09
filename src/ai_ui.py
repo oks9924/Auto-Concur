@@ -5,13 +5,13 @@ import queue
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
-from . import ai_fill, projects, secret_store, settings
+from . import ai_fill, ai_plan, projects, secret_store, settings
+from .calendar_input import DateEntry
 from .attendee_picker import Dialog
 
 REGIONS = ["ap-northeast-2", "ap-northeast-1", "us-east-1", "us-west-2", "eu-central-1", "eu-west-1"]
-MEMO_NAME = "ai-memo.txt"
 
 
 def _run_in_background(widget, work, done):
@@ -225,71 +225,224 @@ class ProjectManager(Dialog):
 
 
 class AIFill(Dialog):
-    """이번 달 메모를 받고, 빈칸 제안을 받아 작업지 표에 넣는다."""
+    """AI로 빈칸 채우기. 처음 보는 사람도 위에서 아래로 ①②③만 따라 하면 되게 만든다.
+
+    ① 이 기간의 프로젝트 하나 (대부분 여기서 끝)
+    ② 날짜마다 다르면 일정 추가 (선택)
+    ③ 몇 줄이 어느 프로젝트로 들어가는지 보고 제안 받기
+    """
+
+    MUTED, GREEN, AMBER, RED = '#536273', '#14634b', '#8a5a00', '#a52834'
 
     def __init__(self, editor):
         super().__init__(editor, 'AI로 빈칸 채우기')
         self.editor = editor
-        self.memo_path = Path(editor.model.target).parent / MEMO_NAME
-        self.rowconfigure(2, weight=1)
-        head = ttk.Frame(self, padding=(16, 14, 16, 4))
-        head.grid(row=0, column=0, sticky='ew')
-        ttk.Label(head, wraplength=600, text=(
-            '비어 있는 경비유형·비즈니스목적·코멘트만 제안합니다. 이미 적은 칸은 건드리지 않습니다.\n'
-            '제안은 보라색 칸으로 표에 들어가며, 확인하고 [작업지 저장]해야 반영됩니다. Ctrl+Z 한 번이면 모두 되돌립니다.')).pack(anchor='w')
-        ttk.Label(self, padding=(16, 8, 16, 2), text='이번 달 메모 — 일정과 프로젝트 (예: 11/3~5 A사 공장 점검 출장 = 프로젝트 X)').grid(
-            row=1, column=0, sticky='w')
-        self.memo = tk.Text(self, height=7, wrap='word')
-        self.memo.grid(row=2, column=0, sticky='nsew', padx=16)
-        try:
-            self.memo.insert('1.0', self.memo_path.read_text(encoding='utf-8'))
-        except OSError:
-            pass
-        mid = ttk.Frame(self, padding=(16, 8))
-        mid.grid(row=3, column=0, sticky='ew')
-        self.project_label = ttk.Label(mid, wraplength=470)
-        self.project_label.pack(side='left')
-        ttk.Button(mid, text='프로젝트 관리', command=lambda: ProjectManager(self, self.show_projects)).pack(side='right')
-        scope = ttk.Frame(self, padding=(16, 0))
-        scope.grid(row=4, column=0, sticky='ew')
+        self.folder = Path(editor.model.target).parent
+        self.plan = ai_plan.Plan.load(self.folder)
+        box = ttk.Frame(self, padding=(18, 14, 18, 14))
+        box.grid(row=0, column=0, sticky='nsew')
+        box.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+
+        # 키가 없으면 맨 위에서 바로 알려 준다
+        self.banner = ttk.Frame(box)
+        self.banner.grid(row=0, column=0, sticky='ew', pady=(0, 10))
+        self.banner_text = ttk.Label(self.banner, foreground=self.AMBER, wraplength=470,
+                                     text='AI 키가 아직 없습니다. 먼저 내 Bedrock API 키를 넣어 주세요.')
+        self.banner_text.pack(side='left')
+        ttk.Button(self.banner, text='AI 설정 열기', command=self.open_settings).pack(side='right')
+
+        ttk.Label(box, wraplength=600, text='비어 있는 경비유형·비즈니스목적·코멘트를 AI가 채워 줍니다. '
+                  '이미 적은 칸은 그대로 둡니다.').grid(row=1, column=0, sticky='w')
+
+        # ① ---------------------------------------------------------------
+        self.step(box, 2, '①', '이 기간의 프로젝트')
+        one = ttk.Frame(box)
+        one.grid(row=3, column=0, sticky='w', padx=(26, 0), pady=(4, 0))
+        self.default = tk.StringVar(self)
+        self.default_box = ttk.Combobox(one, textvariable=self.default, state='readonly', width=30)
+        self.default_box.pack(side='left')
+        self.default_box.bind('<<ComboboxSelected>>', lambda e: self.set_default())
+        ttk.Button(one, text='새 프로젝트…', command=self.new_project).pack(side='left', padx=(6, 0))
+        ttk.Button(one, text='목록 관리', command=lambda: ProjectManager(self, self.projects_changed)).pack(side='left', padx=(6, 0))
+        self.hint(box, 4, '날짜를 따로 넣지 않은 경비는 모두 이 프로젝트로 씁니다. 프로젝트가 하나뿐이면 여기서 끝입니다.')
+
+        # ② ---------------------------------------------------------------
+        self.step(box, 5, '②', '날짜마다 프로젝트가 다르면 (아니면 건너뛰세요)')
+        two = ttk.Frame(box)
+        two.grid(row=6, column=0, sticky='w', padx=(26, 0), pady=(4, 0))
+        first_day = self.first_day()
+        self.start, self.end = tk.StringVar(self, first_day), tk.StringVar(self, first_day)
+        DateEntry(two, self.start, '일정 시작일', separator='-').pack(side='left')
+        ttk.Label(two, text='~').pack(side='left', padx=4)
+        DateEntry(two, self.end, '일정 종료일', separator='-').pack(side='left')
+        self.period_project = tk.StringVar(self)
+        self.period_box = ttk.Combobox(two, textvariable=self.period_project, state='readonly', width=18)
+        self.period_box.pack(side='left', padx=(8, 0))
+        ttk.Button(two, text='일정 추가', command=self.add_period).pack(side='left', padx=(6, 0))
+        lst = ttk.Frame(box)
+        lst.grid(row=7, column=0, sticky='ew', padx=(26, 0), pady=(6, 0))
+        lst.columnconfigure(0, weight=1)
+        self.periods = ttk.Treeview(lst, columns=('when', 'project'), show='headings', height=3, selectmode='browse')
+        self.periods.heading('when', text='날짜')
+        self.periods.heading('project', text='프로젝트')
+        self.periods.column('when', width=210)
+        self.periods.column('project', width=260)
+        self.periods.grid(row=0, column=0, sticky='ew')
+        ttk.Button(lst, text='선택 삭제', command=self.remove_period).grid(row=0, column=1, sticky='n', padx=(6, 0))
+        self.hint(box, 8, '한두 줄만 다르면 경비 입력 표의 [프로젝트] 칸에서 바로 고르는 것이 더 쉽습니다.')
+
+        # ③ ---------------------------------------------------------------
+        self.step(box, 9, '③', 'AI가 채울 줄 확인')
+        three = ttk.Frame(box)
+        three.grid(row=10, column=0, sticky='ew', padx=(26, 0), pady=(4, 0))
+        self.preview = ttk.Label(three, wraplength=600, font=('맑은 고딕', 10, 'bold'))
+        self.preview.pack(anchor='w')
+        self.preview_project = ttk.Label(three, wraplength=600)
+        self.preview_project.pack(anchor='w', pady=(2, 0))
+        scope = ttk.Frame(three)
+        scope.pack(anchor='w', pady=(8, 0))
+        ttk.Label(scope, text='맡길 줄:').pack(side='left', padx=(0, 8))
         self.scope = tk.StringVar(self, 'all')
-        ttk.Radiobutton(scope, text='빈칸이 있는 모든 줄', value='all', variable=self.scope).pack(side='left')
-        ttk.Radiobutton(scope, text='표에서 고른 줄만', value='selected', variable=self.scope).pack(side='left', padx=12)
-        ttk.Label(self, padding=(16, 6), foreground='#536273', wraplength=600, text=(
-            '보내는 정보: 거래일·시각·금액·가맹점명, 이미 적은 유형·목적·코멘트, 프로젝트 목록, 위 메모. '
-            '카드번호·승인번호·참석자는 보내지 않습니다. 내 Bedrock 키로 회사 AWS 안에서 처리됩니다.')).grid(row=5, column=0, sticky='w')
-        self.status = ttk.Label(self, padding=(16, 4), wraplength=600)
-        self.status.grid(row=6, column=0, sticky='w')
-        foot = ttk.Frame(self, padding=(16, 8, 16, 14))
-        foot.grid(row=7, column=0, sticky='ew')
-        ttk.Button(foot, text='AI 설정', command=lambda: AISettings(self, editor.cfg, editor.ai_settings_saved)).pack(side='left')
+        for text, value in (('빈칸이 남은 줄 전부', 'all'), ('표에서 골라 둔 줄만', 'selected')):
+            ttk.Radiobutton(scope, text=text, value=value, variable=self.scope,
+                            command=self.show_preview).pack(side='left', padx=(0, 12))
+        self.status = ttk.Label(box, wraplength=600)
+        self.status.grid(row=11, column=0, sticky='w', pady=(10, 0))
+        foot = ttk.Frame(box)
+        foot.grid(row=12, column=0, sticky='ew', pady=(10, 0))
+        ttk.Label(foot, foreground=self.MUTED, wraplength=380, text='제안은 보라색 칸으로 들어갑니다. '
+                  '확인하고 [작업지 저장]해야 반영되고, Ctrl+Z 한 번이면 모두 되돌립니다.').pack(side='left')
         ttk.Button(foot, text='닫기', command=self.close).pack(side='right')
-        self.run_button = ttk.Button(foot, text='제안 받기', command=self.run)
+        self.run_button = ttk.Button(foot, text='제안 받기', command=self.run, default='active')
         self.run_button.pack(side='right', padx=6)
-        self.show_projects()
-        self.geometry('660x560')
+
+        self.projects_changed()
+        self.refresh_key()
+        self.bind('<FocusIn>', lambda e: self.refresh_key() if e.widget is self else None)
+        self.geometry('730x640')
+        self.bind('<Return>', lambda e: self.run())
         self.present()
 
-    def show_projects(self):
+    # --- 모양 ---------------------------------------------------------------
+    def step(self, box, row, number, text):
+        ttk.Label(box, text=f'{number}  {text}', font=('맑은 고딕', 11, 'bold')).grid(
+            row=row, column=0, sticky='w', pady=(16, 0))
+
+    def hint(self, box, row, text):
+        ttk.Label(box, text=text, foreground=self.MUTED, wraplength=570).grid(
+            row=row, column=0, sticky='w', padx=(26, 0), pady=(3, 0))
+
+    def first_day(self):
+        days = sorted(str(r.get('거래일', ''))[:10] for r in self.editor.model.rows if r.get('거래일'))
+        return days[0] if days else ''
+
+    # --- 상태 ---------------------------------------------------------------
+    def refresh_key(self):
+        if secret_store.load():
+            self.banner.grid_remove()
+        else:
+            self.banner.grid()
+
+    def open_settings(self):
+        AISettings(self, self.editor.cfg, self.editor.ai_settings_saved)
+
+    def projects_changed(self):
         names = [p['name'] for p in projects.load()]
-        self.project_label.configure(text=('프로젝트: ' + ', '.join(names)) if names
-                                     else '프로젝트가 없습니다. 등록하면 목적·코멘트에 프로젝트명이 들어갑니다.')
+        self.default_box.configure(values=['(프로젝트 없음)', *names])
+        self.period_box.configure(values=names)
+        self.default.set(self.plan.default or '(프로젝트 없음)')
+        if not self.period_project.get() and names:
+            self.period_project.set(names[0])
+        self.render_periods()
+
+    def changed(self):
+        self.plan.save(self.folder)
+        self.editor.refresh_projects()
+        self.show_preview()
+
+    def render_periods(self):
+        self.periods.delete(*self.periods.get_children())
+        for i, p in enumerate(self.plan.periods):
+            when = p['start'] if p['start'] == p['end'] else f"{p['start']} ~ {p['end']}"
+            self.periods.insert('', 'end', iid=str(i), values=(when, p['project']))
+        self.show_preview()
+
+    def targets(self):
+        indexes = self.editor.ai_target_rows(self.scope.get() == 'selected') or []
+        codes = self.editor.cfg.get('expense_type_codes', {}) or {}
+        return [i for i in indexes if ai_fill.targets_for(self.editor.model.rows[i], codes)]
+
+    def show_preview(self):
+        """보내기 전에 '몇 줄을, 어느 프로젝트로' 채울지 말로 보여 준다."""
+        targets = self.targets()
+        if not targets:
+            text = ('표에서 맡길 줄을 먼저 골라 주세요.' if self.scope.get() == 'selected'
+                    else '채울 빈칸이 없습니다. 모든 줄이 이미 채워져 있습니다.')
+            self.preview.configure(text=text, foreground=self.MUTED)
+            self.preview_project.configure(text='')
+            return
+        self.preview.configure(text=f'AI가 채울 줄: {len(targets)}줄 (빈 경비유형·비즈니스목적·코멘트)',
+                               foreground=self.GREEN)
+        found = ai_plan.counts(self.editor.model.rows, self.plan, targets)
+        if list(found) == ['']:
+            self.preview_project.configure(
+                text='들어갈 프로젝트: 없음 — 목적·코멘트에 프로젝트명이 들어가지 않습니다. 넣으려면 ①에서 고르세요.',
+                foreground=self.AMBER)
+        else:
+            self.preview_project.configure(
+                text='들어갈 프로젝트: ' + ai_plan.describe(self.editor.model.rows, self.plan, targets),
+                foreground=self.GREEN)
+
+    # --- 동작 ---------------------------------------------------------------
+    def set_default(self):
+        value = self.default.get()
+        self.plan.default = '' if value == '(프로젝트 없음)' else value
+        self.changed()
+
+    def new_project(self):
+        name = simpledialog.askstring('새 프로젝트', '프로젝트명을 적어 주세요.\n(목적·코멘트 문장에 이 이름 그대로 들어갑니다)',
+                                      parent=self)
+        if not name or not name.strip():
+            return
+        try:
+            saved = projects.save([*projects.load(), {'name': name.strip(), 'note': ''}])
+        except (ValueError, OSError) as exc:
+            messagebox.showerror('새 프로젝트', str(exc), parent=self)
+            return
+        self.plan.default = self.plan.default or saved[-1]['name']
+        self.projects_changed()
+        self.changed()
+
+    def add_period(self):
+        try:
+            self.plan.add_period(self.start.get().replace('.', '-'), self.end.get().replace('.', '-'),
+                                 self.period_project.get())
+        except ValueError as exc:
+            self.status.configure(text=str(exc), foreground=self.RED)
+            return
+        self.status.configure(text='')
+        self.render_periods()
+        self.changed()
+
+    def remove_period(self):
+        chosen = self.periods.selection()
+        if chosen:
+            self.plan.remove_period(int(chosen[0]))
+            self.render_periods()
+            self.changed()
 
     def run(self):
         key = secret_store.load()
         if not key:
-            messagebox.showinfo('API 키 필요', '먼저 [AI 설정]에서 내 Bedrock API 키를 넣어 주세요.', parent=self)
+            self.refresh_key()
+            self.status.configure(text='먼저 위의 [AI 설정 열기]에서 키를 넣어 주세요.', foreground=self.AMBER)
             return
         editor = self.editor
-        indexes = editor.ai_target_rows(self.scope.get() == 'selected')
-        if indexes is None:
-            messagebox.showinfo('행 선택', '표에서 제안받을 줄을 먼저 골라 주세요.', parent=self)
+        indexes = self.targets()
+        if not indexes:
+            self.show_preview()
             return
-        memo = self.memo.get('1.0', 'end').strip()
-        try:
-            self.memo_path.write_text(memo, encoding='utf-8')
-        except OSError:
-            pass
         rows = [dict(r) for r in editor.model.rows]
         cfg = dict(editor.cfg)
         try:  # 첫 화면 [AI 설정]에서 바꾼 리전·모델이 열려 있는 창에도 먹게
@@ -298,25 +451,24 @@ class AIFill(Dialog):
         except (OSError, ValueError, SystemExit):
             pass
         listed = projects.load()
+        plan = ai_plan.Plan(self.plan.default, self.plan.periods, self.plan.rows)
         region = cfg.get('ai_region') or ai_fill.DEFAULT_REGION
         model = cfg.get('ai_model') or ai_fill.DEFAULT_MODEL
         self.run_button.state(['disabled'])
-        self.status.configure(text='AI에게 묻는 중… 보통 10~60초 걸립니다. 이 창을 닫지 마세요.', foreground='#536273')
+        self.status.configure(text='AI에게 묻는 중… 보통 10~60초 걸립니다. 이 창을 닫지 마세요.', foreground=self.MUTED)
 
         def done(result, error):
             self.run_button.state(['!disabled'])
             if error:
-                self.status.configure(text=f'실패: {error}', foreground='#a52834')
+                self.status.configure(text=f'실패: {error}', foreground=self.RED)
                 return
             values, dropped, used, count = result
-            if not count:
-                self.status.configure(text='채울 빈칸이 없습니다.', foreground='#536273')
-                return
             filled = editor.apply_ai(values, rows)
             note = f' · 다른 모델({used})로 답을 받았습니다' if used != model else ''
             extra = f' · 버린 제안 {len(dropped)}건' if dropped else ''
-            self.status.configure(text=f'{count}줄을 보내 {filled}칸을 제안받아 넣었습니다{note}{extra}. 보라색 칸을 확인하세요.',
-                                  foreground='#14634b')
+            self.status.configure(text=f'{count}줄을 보내 {filled}칸을 넣었습니다{note}{extra}. 표의 보라색 칸을 확인하세요.',
+                                  foreground=self.GREEN)
+            self.show_preview()
             for line in dropped:
                 print('AI 제안 버림:', line)
-        _run_in_background(self, lambda: ai_fill.suggest(rows, indexes, cfg, listed, memo, key, region, model), done)
+        _run_in_background(self, lambda: ai_fill.suggest(rows, indexes, cfg, listed, plan, key, region, model), done)
