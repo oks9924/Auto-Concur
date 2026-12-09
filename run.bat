@@ -7,7 +7,8 @@ if not exist venv\Scripts\python.exe goto notyet
 rem Keep everything the program prints in a file. When the window closes on an
 rem error there is nothing left to read otherwise, and a company network breaks
 rem things in ways only the traceback explains.
-venv\Scripts\python.exe -m src.gui > run-log.txt 2>&1
+rem The PySide6 screens. The old Tk screens are still there: run_old.bat
+venv\Scripts\python.exe -m src.qt > run-log.txt 2>&1
 if errorlevel 1 goto crashed
 exit /b 0
 

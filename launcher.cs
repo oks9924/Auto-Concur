@@ -35,7 +35,8 @@ class Launcher
 
         // 시작 위치를 여기로 못 박는다. DuoNX는 시작 위치를 주지 못하고,
         // 그러면 settings.json 이 엉뚱한 폴더에 생긴다.
-        ProcessStartInfo run = new ProcessStartInfo(python, "-m src.gui");
+        // PySide6 화면. 기존 Tk 화면은 "-m src.gui" (run_old.bat).
+        ProcessStartInfo run = new ProcessStartInfo(python, "-m src.qt");
         run.WorkingDirectory = here;
         run.UseShellExecute = false;
 

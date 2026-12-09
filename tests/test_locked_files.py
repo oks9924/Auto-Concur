@@ -120,7 +120,7 @@ def test_exe_진입점이_인수를_요구하지_않는다():
     from pathlib import Path
 
     text = Path("launcher.py").read_text(encoding="utf-8")
-    assert "from src.gui import main" in text
+    assert "from src.qt.main_window import main" in text
     assert "argv" not in text and "argparse" not in text
 
 
@@ -231,7 +231,7 @@ def test_껍데기_exe는_venv를_인수와_함께_부른다():
     저장소 = Path(__file__).resolve().parent.parent
     소스 = (저장소 / "launcher.cs").read_text(encoding="utf-8")
     assert '"venv", "Scripts", "python.exe"' in 소스
-    assert '"-m src.gui"' in 소스
+    assert '"-m src.qt"' in 소스
     # 시작 위치를 못 박아야 settings.json 이 엉뚱한 데 생기지 않는다
     assert "WorkingDirectory = here" in 소스
 

@@ -14,7 +14,14 @@ BATS = sorted(Path(__file__).resolve().parent.parent.glob("*.bat"))
 
 
 def test_배치_파일이_있다():
-    assert {p.name for p in BATS} == {"setup.bat", "run.bat", "build_exe.bat", "make_exe.bat"}
+    assert {p.name for p in BATS} == {"setup.bat", "run.bat", "run_old.bat", "build_exe.bat", "make_exe.bat"}
+
+
+def test_새_화면으로_실행하고_예전_화면도_남긴다():
+    run = Path("run.bat").read_text(encoding="ascii")
+    old = Path("run_old.bat").read_text(encoding="ascii")
+    assert "-m src.qt " in run and "-m src.gui" not in run
+    assert "-m src.gui " in old
 
 
 @pytest.mark.parametrize("path", BATS, ids=lambda p: p.name)

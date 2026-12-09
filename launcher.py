@@ -7,7 +7,7 @@
 여기서 상대 임포트를 못 쓴다 - 이 파일은 패키지 밖이다.
 """
 
-from src.gui import main
+from src.qt.main_window import main  # 기존 Tk 화면은 src.gui (run_old.bat)
 
 if __name__ == "__main__":
     raise SystemExit(main())

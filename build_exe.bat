@@ -47,6 +47,8 @@ rem --collect-all playwright: playwright ships a Node driver next to the Python
 rem   package. Without it the exe starts and then fails to launch any browser.
 rem --collect-submodules anthropic: the AI fill-in (Bedrock) is imported only when its
 rem   button is pressed; pack the whole SDK so that first press does not fail.
+rem The screens are PySide6 (src.qt). PyInstaller's own PySide6 hook packs the Qt
+rem   libraries and platform plugins; tksheet stays for the old Tk screens.
 rem --noupx: UPX-compressed executables get flagged by antivirus far more often.
 rem   Size is not worth that.
 rem Console stays on: it is where a crash before the window opens shows up, and
