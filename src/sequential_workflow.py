@@ -132,7 +132,9 @@ def run(page, report, folder, cfg, sheet_path, apply, limit=None, again=False, c
 
 
 def _walk(page, report, folder, cfg, apply, limit, tolerance, targets, queue):
-    driver = DetailDriver(page, report.url, folder)
+    from .timing import RunClock, TimedDriver
+    driver = TimedDriver(DetailDriver(page, report.url, folder))
+    clock = RunClock(driver)
     journal = Journal(folder / 'concur-progress.json') if apply else None
     owners = binding_owners(journal, report.url)
     ids = Counter(r.expense_id for r in queue if r.expense_id)
@@ -150,6 +152,7 @@ def _walk(page, report, folder, cfg, apply, limit, tolerance, targets, queue):
         if seed.expense_id in visited:
             continue
         visited.add(seed.expense_id)
+        clock.begin()  # 앞 경비의 소요 시간을 찍고 이 경비를 잰다
         print(f'\n{prefix} {seed.expense_id}')
         visit = Task(task_key(report.url, seed.expense_id, 'inspection', 'detail-v1'),
                      f'상세 확인 {seed.expense_id}', None, None)
@@ -254,6 +257,7 @@ def _walk(page, report, folder, cfg, apply, limit, tolerance, targets, queue):
             if journal:
                 journal.set(visit, 'needs_review' if journal.state(visit.key) in ('running', 'needs_review', 'verified') else 'pending', str(exc))
 
+    clock.finish()
     missing = len(targets) - len(matched)
     for i, target in enumerate(targets):
         if i not in matched:
