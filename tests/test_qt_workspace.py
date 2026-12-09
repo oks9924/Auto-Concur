@@ -10,7 +10,7 @@ pytest.importorskip('PySide6')
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from src import console, organize, settings  # noqa: E402
-from src.qt import legacy, overview  # noqa: E402
+from src.qt import overview  # noqa: E402
 from src.worksheet import write_json  # noqa: E402
 
 
@@ -93,7 +93,6 @@ def window(tmp_path, monkeypatch):
     win = main_window.MainWindow()
     yield win
     win.runner.busy = False
-    win.child = None
     win.close()
     from PySide6.QtCore import QCoreApplication, QEvent
     win.deleteLater()
@@ -186,14 +185,29 @@ def test_close_is_blocked_while_busy(window, monkeypatch):
 
 
 def test_editor_run_request_starts_concur_apply(window, monkeypatch):
+    """경비 입력 창에서 [저장 후 반영 대상 확인]을 누르면 첫 화면이 Concur 반영을 잇는다."""
+    from src.qt import editor
+    window.from_date.set_text('2026.11.01')
+    window.to_date.set_text('2026.11.30')
+    folder = window.work_folder(quiet=True)
+    folder.mkdir(parents=True)
+    write_json(folder / 'workbook.json', {'version': 1, 'rows': rows('a')})
+
+    class Fake:
+        def __init__(self, source, cfg, parent):
+            assert source == folder / 'workbook.json'
+            self.outcome = 'run'
+
+        def exec(self):
+            return 1
+
+        def deleteLater(self):
+            pass
+    monkeypatch.setattr(editor, 'ExpenseEditor', Fake)
     started = []
     monkeypatch.setattr(window, 'step_update', lambda: started.append(True))
-    window._legacy_closed('editor', legacy.RUN_REQUESTED)
-    assert started == [True] and window.next_button.isEnabled()
-
-
-def test_unknown_legacy_window_fails():
-    assert legacy.run('nothing', []) == legacy.FAILED
+    window.edit_worksheet()
+    assert started == [True]
 
 
 def test_formats_dialog_saves_codes(window, monkeypatch):

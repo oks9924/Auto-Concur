@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
 from .. import ai_plan, projects, secret_store, settings, sheet
 from ..expense_policy import input_guide
 from ..worksheet import Worksheet
-from . import bridge
 from .editor_dialogs import BulkDialog, FindReplaceDialog, StayDialog, open_favorites, pick_attendees
 from .editor_model import FILTERS, LOCKED, WIDTHS, EditCommand, ExpenseFilter, ExpenseModel, amount_text
 from .theme import STATUS, button, card, chip, label, set_chip
@@ -398,55 +397,36 @@ class DetailPanel(QFrame):
 
 
 class MileageTab(QWidget):
-    """저장된 차량 마일리지를 보여 준다. 편집은 아직 기존 창에서 한다."""
-    COLUMNS = (('date', '거래 날짜'), ('origin', '출발지'), ('destination', '도착지'), ('vehicle', '차량 ID'),
-               ('distance', '거리(km)'), ('description', '설명'), ('concur_state', 'Concur'))
-    STATES = {'verified': '생성 확인', 'needs_review': '확인 필요'}
+    """차량 마일리지 표(mileage_ui.MileagePanel). 카드 경비와 별도 파일이고 저장도 따로 한다."""
 
     def __init__(self, editor) -> None:
         super().__init__()
-        self.editor = editor
-        self.rows: list[dict] = []
+        self.panel = None
         box = QVBoxLayout(self)
         box.setContentsMargins(24, 10, 24, 12)
-        top = QHBoxLayout()
-        top.addWidget(label('카드 경비와 별도 표입니다. 저장 후 반영 대상 확인 시 카드 경비 다음에 같은 Concur 세션에서 '
-                            '새로 만듭니다. 생성 확인·확인 필요 행은 다시 만들지 않습니다.', 'sub', wrap=True), 1)
-        self.edit_button = button('마일리지 편집 (기존 창)', slot=editor.edit_mileage)
-        top.addWidget(self.edit_button)
-        box.addLayout(top)
-        self.table = QTableWidget(0, len(self.COLUMNS))
-        self.table.setHorizontalHeaderLabels([title for _, title in self.COLUMNS])
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
-        box.addWidget(self.table, 1)
-        self.note = label('', 'sub', wrap=True)
-        box.addWidget(self.note)
-
-    def reload(self) -> int:
-        from ..mileage import MileageBook
         try:
-            self.rows = MileageBook(self.editor.folder).rows
-            self.note.setText('')
+            from .mileage_ui import MileagePanel
+            self.panel = MileagePanel(editor.folder, self)
         except (OSError, ValueError) as exc:
-            self.rows = []
-            self.note.setText(f'마일리지 데이터를 읽지 못했습니다: {exc}')
-        self.table.setRowCount(len(self.rows))
-        for r, row in enumerate(self.rows):
-            for c, (key, _) in enumerate(self.COLUMNS):
-                value = row.get(key, '')
-                if key == 'concur_state':
-                    value = self.STATES.get(value, '생성 대상')
-                self.table.setItem(r, c, QTableWidgetItem(str(value if value is not None else '')))
-        if not self.rows and not self.note.text():
-            self.note.setText('저장된 차량 마일리지가 없습니다. [마일리지 편집]에서 추가할 수 있습니다.')
-        return len(self.rows)
+            box.addWidget(label(f'마일리지 데이터를 읽지 못했습니다: {exc}\n원본 파일은 바꾸지 않았습니다.', wrap=True))
+            box.addStretch(1)
+            return
+        self.panel.changed.connect(editor.mileage_changed)
+        box.addWidget(self.panel)
 
+    @property
+    def rows(self) -> list[dict]:
+        return self.panel.book.rows if self.panel else []
+
+    def add(self) -> None:
+        if self.panel:
+            self.panel.add()
+
+    def confirm_close(self) -> bool:
+        return self.panel.confirm_close() if self.panel else True
 
 class ExpenseEditor(QDialog):
-    """outcome: None(닫기) · 'run'(저장 후 Concur 반영) · 'legacy'(기존 편집 화면으로 이어서)."""
+    """outcome: None(닫기) · 'run'(저장 후 Concur 반영)."""
 
     def __init__(self, source: Path, cfg: dict, parent=None) -> None:
         super().__init__(parent)
@@ -454,7 +434,6 @@ class ExpenseEditor(QDialog):
         self.cfg = dict(cfg)
         self.folder = Path(self.ws.target).parent
         self.outcome: str | None = None
-        self.child = None
         self.ai_on = bool(secret_store.load())
         self.plan = ai_plan.Plan.load(self.folder) if self.ai_on else None
         self.setWindowTitle('경비 입력 · Auto-Concur')
@@ -495,7 +474,7 @@ class ExpenseEditor(QDialog):
         self.apply_widths()
         self.set_font_size('11')
         self.update_counts()
-        self.tabs.setTabText(1, f'차량 마일리지  {self.mileage.reload()}')
+        self.mileage_changed()
         self.status(warning or ('임시 저장 내용을 복원했습니다. 확인 후 저장하세요.' if recovered
                                 else '거래일·금액·가맹점은 원본 보호를 위해 수정할 수 없습니다.'))
         if self.model.rowCount():
@@ -548,6 +527,7 @@ class ExpenseEditor(QDialog):
         people.addAction('자주 쓰는 참석자 관리', lambda: open_favorites(self))
         tool('👥  참석자', menu=people)
         tool('⇄  찾기·바꾸기', self.find_replace, tip='Ctrl+H')
+        tool('🚗  마일리지 추가', self.add_mileage, tip='차량 마일리지 탭에 새 행 추가')
         self.undo_button = tool('↶  실행 취소', self.undo.undo, tip='Ctrl+Z')
         self.redo_button = tool('↷  다시 실행', self.undo.redo, tip='Ctrl+Y')
         self.undo.canUndoChanged.connect(self.undo_button.setEnabled)
@@ -951,21 +931,15 @@ class ExpenseEditor(QDialog):
             'Concur 반영은 저장된 전체 작업지를 기준으로 합니다.\n'
             '현재 필터나 선택 행은 실행 범위를 제한하지 않습니다.'))
 
-    # --- 기존 창 ---------------------------------------------------------------
-    def edit_mileage(self) -> None:
-        if self.child is not None:
-            return
-        self.setEnabled(False)
-        self.status('차량 마일리지 창에서 편집 중입니다. 그 창을 닫으면 이어서 진행합니다.')
+    # --- 차량 마일리지 ------------------------------------------------------------
+    def mileage_changed(self) -> None:
+        mileage = getattr(self, 'mileage', None)
+        if mileage is not None and hasattr(self, 'tabs'):
+            self.tabs.setTabText(1, f'차량 마일리지  {len(mileage.rows)}')
 
-        def done(code, error):
-            self.child = None
-            self.setEnabled(True)
-            self.tabs.setTabText(1, f'차량 마일리지  {self.mileage.reload()}')
-            self.status('차량 마일리지를 다시 읽었습니다.')
-            if code not in (0,):
-                QMessageBox.critical(self, '마일리지 창', error or f'종료 코드 {code}')
-        self.child = bridge.start(self, 'mileage', [str(self.folder)], done)
+    def add_mileage(self) -> None:
+        self.tabs.setCurrentWidget(self.mileage)
+        self.mileage.add()
 
     # --- AI 빈칸 채우기 (ai_ui.AIHost) ---------------------------------------
     def ai_fill(self) -> None:
@@ -1040,6 +1014,8 @@ class ExpenseEditor(QDialog):
         box.setDefaultButton(QMessageBox.Cancel)
         if box.exec() != QMessageBox.Ok:
             return
+        if not self.mileage.confirm_close():  # 마일리지 변경도 저장할지 묻는다 (별도 파일)
+            return
         if self.save():
             self.outcome = 'run'
             self.accept()
@@ -1048,8 +1024,7 @@ class ExpenseEditor(QDialog):
         self.reject()
 
     def reject(self) -> None:
-        if self.child is not None:
-            QMessageBox.information(self, '다른 창이 열려 있습니다', '차량 마일리지 창을 먼저 닫아 주세요.')
+        if not self.mileage.confirm_close():  # 기존 화면과 같이 마일리지 변경부터 묻는다
             return
         self.commit_panel()
         if self.ws.dirty:

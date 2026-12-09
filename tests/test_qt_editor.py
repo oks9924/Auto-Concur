@@ -45,7 +45,6 @@ def editor(qapp, source, cfg, monkeypatch):
     win = module.ExpenseEditor(source, cfg)
     yield win
     win.ws.dirty = False
-    win.child = None
     dispose(win)
 
 
@@ -294,6 +293,41 @@ def test_close_without_saving_drops_draft(editor, monkeypatch, source):
     editor.reject()
     assert not editor.ws.draft_path.exists()
     assert json.loads(source.read_text(encoding='utf-8'))['rows'][0].get('코멘트', '') == ''
+
+
+def test_ai_suggestions_fill_only_blanks_in_one_undo(editor):
+    editor.set_cells([(0, '코멘트', '사람이 쓴 값')])
+    placed = editor.apply_ai({0: {'코멘트': 'AI', '비즈니스목적': '목적'}, 1: {'코멘트': 'AI 2'}, 9: {'코멘트': 'x'}})
+    assert placed == 2
+    assert value(editor, 0, '코멘트') == '사람이 쓴 값' and value(editor, 0, '비즈니스목적') == '목적'
+    from PySide6.QtCore import Qt
+    from src.qt.editor_model import AI_BG
+    index = editor.model.index(1, col(editor, '코멘트'))
+    assert editor.model.data(index, Qt.BackgroundRole) == AI_BG
+    editor.undo.undo()
+    assert value(editor, 1, '코멘트') == '' and value(editor, 0, '비즈니스목적') == ''
+    assert editor.model.data(index, Qt.BackgroundRole) != AI_BG    # 되돌리면 보라색도 빠진다
+
+
+def test_ai_target_rows(editor):
+    assert editor.target_rows(False) == [0, 1, 2]
+    editor.view.selectionModel().clear()
+    editor.view.setCurrentIndex(editor.proxy.index(2, col(editor, '코멘트')))
+    assert editor.target_rows(True) == [2]
+
+
+def test_mileage_tab_is_editable_panel(editor, monkeypatch):
+    from src.qt import editor as module
+    from src.qt.mileage_ui import MileagePanel
+    assert isinstance(editor.mileage.panel, MileagePanel)
+    assert editor.tabs.tabText(1).startswith('차량 마일리지')
+    asked = []
+    monkeypatch.setattr(editor.mileage.panel, 'confirm_close', lambda: asked.append(1) or False)
+    monkeypatch.setattr(module.QMessageBox, 'exec', lambda self: module.QMessageBox.Ok)
+    editor.run()                      # 마일리지 저장 여부에서 취소하면 반영하지 않는다
+    assert asked and editor.outcome is None
+    editor.reject()                   # 닫기도 마일리지부터 묻고, 취소하면 닫지 않는다
+    assert len(asked) == 2 and editor.result() == 0
 
 
 def test_extra_attendee_column_opens_picker(editor, monkeypatch):

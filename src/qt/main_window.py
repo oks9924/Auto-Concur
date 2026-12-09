@@ -1,8 +1,8 @@
 """첫 화면: 왼쪽 단계 표시줄 + 작업 공간 / 결과 기록 / 상세 로그.
 
 단계를 돌리는 방법과 문구는 src.gui 와 같다. 바뀐 것은 화면뿐이다.
-작업지 편집은 editor.py (Qt). 아직 옮기지 않은 창(AI 설정·프로젝트, 마일리지 편집, AI 채우기)은
-legacy.py 로 기존 Tk 창을 띄운다.
+모든 창이 PySide6다: 경비 입력(editor.py), 차량 마일리지(mileage_ui.py), AI(ai_ui.py),
+참석자(editor_dialogs.py). 기존 Tk 화면은 src.gui(run_old.bat)로만 남는다.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from .. import paths, settings
 from ..calendar_input import checked_period, initial_period
 from ..calendar_widgets import date_text, period_preset
 from ..date_input import parse_date
-from . import bridge, legacy, overview
+from . import overview
 from .runner import StepRunner
 from .theme import DOT, QSS, FONT, button, card, chip, label, set_chip
 from .widgets import ConfirmDialog, DateField, FormatsDialog, LogView, ResultsPage
@@ -36,7 +36,6 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f'Auto-Concur · 코드 {paths.stamp()}')
         self.cfg = settings.load()
-        self.child: QProcess | None = None
         self.runner = StepRunner(self)
         self.runner.log.connect(lambda text: self.log.append(text))
         self.runner.note.connect(lambda text: self.log.append(text, emphasis=True))
@@ -363,9 +362,6 @@ class MainWindow(QMainWindow):
         if self.runner.busy:
             QMessageBox.information(self, '잠깐만요', '앞 단계가 아직 돌고 있습니다.')
             return True
-        if self.child is not None:
-            QMessageBox.information(self, '다른 창이 열려 있습니다', '열려 있는 편집·설정 창을 먼저 닫아 주세요.')
-            return True
         return False
 
     def _start(self, title: str, work, note: str = '') -> None:
@@ -505,36 +501,9 @@ class MainWindow(QMainWindow):
         from .editor_dialogs import open_favorites
         open_favorites(self)
 
-    def open_legacy(self, kind: str, *args: str) -> None:
-        if self._blocked():
-            return
-        try:
-            self.save()
-        except OSError:
-            pass  # 창의 값은 넘기는 인자로 전달된다
-        self.set_busy(True, '다른 창에서 작업 중입니다 · 그 창을 닫으면 이어서 진행합니다.')
-        self.progress.hide()
-        self.pages.setCurrentIndex(0)
-        self.nav.button(0).setChecked(True)
-        self.child = bridge.start(self, kind, list(args), lambda code, error, k=kind: self._legacy_closed(k, code, error))
-
-    def _legacy_closed(self, kind: str, code: int, error: str = '') -> None:
-        self.child = None
-        self.cfg = settings.load()  # AI 설정 등 다른 창이 바꾼 설정을 다시 읽는다
-        self.set_busy(False, '')
-        self.refresh()
-        if code == legacy.FAILED or (code not in (0, legacy.RUN_REQUESTED)):
-            QMessageBox.critical(self, '창을 열지 못했습니다', error or f'종료 코드 {code}')
-        elif code == legacy.RUN_REQUESTED and kind == 'editor':
-            self.step_update()
-
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt 이름
         if self.runner.busy:
             QMessageBox.information(self, '작업 진행 중', '반영 중 강제 종료하면 저장 결과를 확정할 수 없습니다. 현재 작업이 끝난 뒤 닫아 주세요.')
-            event.ignore()
-            return
-        if self.child is not None:
-            QMessageBox.information(self, '다른 창이 열려 있습니다', '열려 있는 편집·설정 창을 먼저 닫아 주세요.')
             event.ignore()
             return
         event.accept()
@@ -552,8 +521,6 @@ def create_app(argv: list[str]) -> QApplication:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
-    if len(argv) > 2 and argv[1] == '--legacy':
-        return legacy.run(argv[2], argv[3:])
     from .. import console
     console.setup()
     app = create_app(argv)
