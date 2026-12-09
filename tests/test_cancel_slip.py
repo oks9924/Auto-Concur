@@ -62,6 +62,29 @@ def test_취소가_확실하지_않으면_시각_없이_읽지_않는다(fake_pd
         sp.parse_slip("x.pdf")
 
 
+OVERSEAS = {"거래일시": "2026/11/14", "승인번호": "654448", "가맹점명": "SAMPLE* SUBSCRIPTION",
+            "가맹점주소": "UnitedStates"}
+
+
+def test_해외_결제는_날짜만으로_읽는다(fake_pdf):
+    """2026-12-09 실측: 해외 결제 전표는 시각 없이 날짜만 있고 사업자등록번호가 없다."""
+    fake_pdf(OVERSEAS, ["30,151", "0", "0", "30,151"])
+    slip = sp.parse_slip("x.pdf")
+    assert slip.transacted_at == datetime(2026, 11, 14) and not slip.has_time
+    assert slip.cancelled_from is None and slip.key == "654448" and slip.total == 30151
+    assert slip.filename() == "20261114_30151_654448.pdf"
+
+
+@pytest.mark.parametrize("cells, amounts", [
+    ({**OVERSEAS, "사업자등록번호": "123-45-67890"}, ["30,151", "0", "0", "30,151"]),  # 국내 가맹점
+    (OVERSEAS, ["-30,151", "0", "0", "-30,151"]),                                   # 당초거래일 없는 음수
+])
+def test_해외_결제가_확실하지_않으면_읽지_않는다(fake_pdf, cells, amounts):
+    fake_pdf(cells, amounts)
+    with pytest.raises(sp.SlipParseError, match="거래일시"):
+        sp.parse_slip("x.pdf")
+
+
 def test_작업지에는_시각_없이_취소로_들어간다(fake_pdf):
     from src import organize
     fake_pdf(CANCEL, ["-158,560", "0", "0", "-158,560"])

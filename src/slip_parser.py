@@ -71,7 +71,7 @@ class Slip:
     service_charge: int
     total: int
     cancelled_from: date | None = None   # 취소 전표면 당초 거래일
-    has_time: bool = True                # 취소 전표에는 시각이 없다
+    has_time: bool = True                # 취소·해외 전표에는 시각이 없다
 
     @property
     def key(self) -> str:
@@ -174,7 +174,12 @@ def parse_slip(path: Path) -> Slip:
         transacted_at = datetime(y, mo, d, h, mi, s)
     else:
         day = DATE_ONLY.match(raw_dt.strip())
-        if not (day and original and total < 0):
+        cancelled = bool(original) and total < 0
+        # 해외 결제도 거래일시에 날짜만 있다 (2026-12-09 실측: ANTHROPIC* CLAUDESUB,
+        # 가맹점주소 'UnitedStates'). 국내 가맹점이면 반드시 있는 사업자등록번호가 없고,
+        # 취소 전표가 아닌 양수 금액일 때만 받는다. 셋 중 하나라도 어긋나면 그대로 멈춘다.
+        overseas = not original and total > 0 and not cells.get("사업자등록번호", "").strip()
+        if not (day and (cancelled or overseas)):
             raise SlipParseError(f"거래일시를 읽지 못했습니다: {raw_dt!r}")
         transacted_at = datetime(*(int(g) for g in day.groups()))
     if original and total < 0:
