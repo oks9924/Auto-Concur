@@ -4,4 +4,5 @@ pytest>=8.0
 playwright>=1.45
 openpyxl>=3.1
 tksheet==7.6.0
+PySide6>=6.8,<7
 anthropic>=2.18,<3

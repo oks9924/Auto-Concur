@@ -52,6 +52,15 @@ def normalize(row: dict, cfg: dict | None = None) -> dict:
     return result
 
 
+def row_status(row: dict, cfg: dict | None = None) -> str:
+    """표와 첫 화면이 같이 쓰는 입력 상태. Concur 반영 결과가 아니다."""
+    try:
+        normalize(row, cfg)
+    except (ValueError, sheet.SheetError):
+        return '입력 확인'
+    return '입력 있음' if any(str(row.get(key) or '').strip() for key in sheet.EDITABLE) else '영수증만'
+
+
 class Worksheet:
     def __init__(self, source: Path, target: Path | None = None):
         self.source = source

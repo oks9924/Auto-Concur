@@ -6,7 +6,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from tksheet import Sheet
 
-from . import ai_plan, projects, secret_store, sheet, settings
+from . import ai_plan, projects, secret_store, sheet, settings, worksheet
 from .expense_policy import input_guide
 from .calendar_input import DateEntry
 from .worksheet import Worksheet, normalize
@@ -380,11 +380,7 @@ class Editor(tk.Toplevel):
         dialog.grab_set()
 
     def row_status(self, row):
-        try:
-            normalize(row, self.cfg)
-        except (ValueError, sheet.SheetError):
-            return '입력 확인'
-        return '입력 있음' if any(row.get(key, '').strip() for key in sheet.EDITABLE) else '영수증만'
+        return worksheet.row_status(row, self.cfg)
 
     def shown(self, row, column):
         if column == '프로젝트':
