@@ -129,12 +129,12 @@ def _row(slip: Slip, filename: str) -> dict[str, str]:
     return {
         "파일명": filename,
         "거래일": slip.transacted_at.strftime("%Y-%m-%d"),
-        "거래시각": slip.transacted_at.strftime("%H:%M:%S"),
+        "거래시각": slip.transacted_at.strftime("%H:%M:%S") if slip.has_time else "",
         "금액": str(slip.total),
-        "승인번호": slip.approval_no,
+        "승인번호": slip.key,
         "가맹점명": slip.merchant_name,
         "매장명": slip.store_name,
-        "거래유형": slip.tx_type,
+        "거래유형": slip.tx_type or (f"취소 (당초 {slip.cancelled_from:%Y-%m-%d})" if slip.cancelled_from else ""),
         "카드번호": slip.card_no,
         "사업자등록번호": slip.merchant_biz_no,
         "전표번호": slip.slip_no,
@@ -210,7 +210,7 @@ def organize(folder: Path, apply: bool) -> int:
 
         row = _row(slip, target.name)
         # 사람이 엑셀에 적어둔 값이 있으면 그것이 우선이다. 없으면 빈 칸이다.
-        row.update(kept.get(slip.approval_no) or dict.fromkeys(EDITABLE, ""))
+        row.update(kept.get(slip.key) or dict.fromkeys(EDITABLE, ""))
         rows.append(row)
 
     rows.sort(key=lambda r: (r["거래일"], r["거래시각"], r["승인번호"]))

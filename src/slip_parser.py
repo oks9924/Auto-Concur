@@ -4,6 +4,10 @@
 그래서 '거래일시:' 같은 라벨 문자열로는 값을 찾을 수 없다. 대신 고정 그리드
 좌표로 셀을 읽는다. 좌표는 596x843pt 페이지 기준이고 행 간격은 27.68pt로 일정하다.
 
+취소 전표는 거래일시에 날짜만 있고(시각 없음) '취소시당초거래일'이 채워져 있고
+금액이 음수다. 이 셋이 다 맞을 때만 날짜만으로 읽는다(2026-12 실측, 호텔 예약 취소).
+같은 승인번호를 원거래와 함께 쓰므로 작업지 열쇠는 '승인번호-취소'로 따로 둔다.
+
 값이 확실하지 않으면 추측하지 않고 SlipParseError를 던진다. 잘못 읽은 전표가
 엉뚱한 경비에 첨부되는 것이 파싱 실패보다 훨씬 나쁘기 때문이다.
 """
@@ -12,7 +16,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import pdfplumber
@@ -42,6 +46,8 @@ ROWS: list[tuple[str, str | None]] = [
 AMOUNT_BAND = (470.0, 620.0)
 NUMERIC = re.compile(r"^-?[\d,]+$")
 DATETIME = re.compile(r"(\d{4})/(\d{2})/(\d{2})\s*(\d{2}):(\d{2}):(\d{2})")
+DATE_ONLY = re.compile(r"^(\d{4})/(\d{2})/(\d{2})$")
+CANCEL_SUFFIX = "-취소"
 
 
 class SlipParseError(Exception):
@@ -64,6 +70,13 @@ class Slip:
     vat: int
     service_charge: int
     total: int
+    cancelled_from: date | None = None   # 취소 전표면 당초 거래일
+    has_time: bool = True                # 취소 전표에는 시각이 없다
+
+    @property
+    def key(self) -> str:
+        """작업지에서 이 전표를 가리키는 열쇠. 취소 전표는 원거래와 승인번호가 같아 따로 둔다."""
+        return self.approval_no + (CANCEL_SUFFIX if self.cancelled_from else "")
 
     @property
     def date(self) -> str:
@@ -146,18 +159,26 @@ def parse_slip(path: Path) -> Slip:
 
     cells = _read_cells(words)
 
-    raw_dt = cells.get("거래일시", "")
-    m = DATETIME.search(raw_dt)
-    if not m:
-        raise SlipParseError(f"거래일시를 읽지 못했습니다: {raw_dt!r}")
-    y, mo, d, h, mi, s = (int(g) for g in m.groups())
-    transacted_at = datetime(y, mo, d, h, mi, s)
-
     approval_no = cells.get("승인번호", "")
     if not approval_no:
         raise SlipParseError("승인번호가 비어 있습니다")
 
     amount, vat, service_charge, total = _read_amounts(words)
+
+    raw_dt = cells.get("거래일시", "")
+    original = DATE_ONLY.match(cells.get("취소시당초거래일", "").strip())
+    cancelled_from = None
+    m = DATETIME.search(raw_dt)
+    if m:
+        y, mo, d, h, mi, s = (int(g) for g in m.groups())
+        transacted_at = datetime(y, mo, d, h, mi, s)
+    else:
+        day = DATE_ONLY.match(raw_dt.strip())
+        if not (day and original and total < 0):
+            raise SlipParseError(f"거래일시를 읽지 못했습니다: {raw_dt!r}")
+        transacted_at = datetime(*(int(g) for g in day.groups()))
+    if original and total < 0:
+        cancelled_from = date(*(int(g) for g in original.groups()))
 
     return Slip(
         source=str(path),
@@ -174,4 +195,6 @@ def parse_slip(path: Path) -> Slip:
         vat=vat,
         service_charge=service_charge,
         total=total,
+        cancelled_from=cancelled_from,
+        has_time=bool(m),
     )
