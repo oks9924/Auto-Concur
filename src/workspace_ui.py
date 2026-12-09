@@ -103,17 +103,11 @@ def build_workspace(app):
                 pass
     period_box = ttk.Frame(config)
     period_box.grid(row=2, column=1, columnspan=2, sticky='w')
-    quick = ttk.Frame(period_box)
-    quick.pack(anchor='w')
     app.work_label = ttk.Label(period_box, style='UX.Subtitle.TLabel', wraplength=820)
-    app.work_label.pack(anchor='w', pady=(6, 0))
+    app.work_label.pack(anchor='w')
     for variable in (app.folder, app.from_date, app.to_date):
         variable.trace_add('write', show_work_folder)
     app.after_idle(show_work_folder)
-    for name, cmd in [('기간 선택', app.pick_period), *[(n, lambda n=n: app.set_period(n)) for n in ('오늘', '최근 7일', '이번 달', '지난달')]]:
-        button = ttk.Button(quick, text=name, command=cmd)
-        button.pack(side='left', padx=(0, 4))
-        app.buttons.append(button)
     app.attendee = tk.StringVar(value=str(app.cfg.get('attendee_default', '')))
     ttk.Label(config, text='기본 참석자').grid(row=3, column=0, sticky='w', pady=(8, 0))
     who = ttk.Entry(config, textvariable=app.attendee)

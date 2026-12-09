@@ -24,8 +24,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from . import console, paths, retry, settings
 from .concur_formats import show_settings as show_concur_formats
-from .calendar_input import DateEntry, RangePicker, initial_period, checked_period
-from .calendar_widgets import date_text, period_preset
+from .calendar_input import DateEntry, initial_period, checked_period
 from .date_input import parse_date
 
 
@@ -115,18 +114,6 @@ class App(tk.Tk):
             messagebox.showinfo('작업 진행 중', '반영 중 강제 종료하면 저장 결과를 확정할 수 없습니다. 현재 작업이 끝난 뒤 닫아 주세요.', parent=self)
             return
         self.destroy()
-
-    def set_period(self, name):
-        first, last = period_preset(name)
-        self.from_date.set(date_text(first, '.'))
-        self.to_date.set(date_text(last, '.'))
-
-    def pick_period(self):
-        def apply(first, last):
-            self.from_date.set(first.replace('-', '.'))
-            self.to_date.set(last.replace('-', '.'))
-        RangePicker(self, parse_date(self.from_date.get()), parse_date(self.from_date.get()),
-                    parse_date(self.to_date.get()), apply)
 
     def pick_folder(self) -> None:
         # 프로그램이 있는 폴더에서 시작한다. 적혀 있는 폴더가 실제로 있으면
