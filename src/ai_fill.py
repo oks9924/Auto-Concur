@@ -11,8 +11,10 @@
 - 택시 줄은 섞는다(taxi_route): 프로그램이 숙박 날짜·시각에서 사실을 정리해
   보내고, AI는 출발·도착만 고르고, 코멘트 문구는 프로그램이 만든다.
 - 키는 사람마다 자기 것(Bedrock API 키 = bearer token)을 넣는다. AWS 서명
-  도구 없이 표준 클라이언트로 bedrock-mantle 엔드포인트에 보낸다
-  (Anthropic 문서의 Bedrock bearer-token 경로).
+  도구 없이 bedrock-mantle 엔드포인트(Messages API)에 먼저 보내고, 거기서 모델을
+  못 찾으면(404) bedrock-runtime(InvokeModel, 'global.' 모델 ID)으로 한 번 더 보낸다.
+  같은 키라도 계정·권한에 따라 한쪽만 되는 경우가 있다(2026-12 실측: 다른 사람 키가
+  mantle 에서 404, 다른 도구에서는 동작).
 """
 from __future__ import annotations
 
@@ -187,14 +189,41 @@ def check(rows: list[dict], result: Suggestions, types, codes, plan=None, names=
     return out, dropped
 
 
-def client(key: str, region: str):
+ENDPOINTS = ("mantle", "runtime")
+
+
+def client(key: str, region: str, endpoint: str = "mantle"):
     import anthropic
     if not key:
         raise AIError("Bedrock API 키가 없습니다. [AI 설정]에서 넣어 주세요.")
+    if endpoint == "runtime":
+        return anthropic.AnthropicBedrock(api_key=key, aws_region=region, timeout=180.0, max_retries=2)
     return anthropic.Anthropic(
         base_url=f"https://bedrock-mantle.{region}.api.aws/anthropic",
         api_key=key, timeout=180.0, max_retries=2,
     )
+
+
+def model_prefix(endpoint: str) -> str:
+    """bedrock-runtime 은 추론 프로필 ID(접두사.모델)가 필요하다. 서울은 global 만 된다."""
+    return "global." if endpoint == "runtime" else ""
+
+
+def on_any_endpoint(key, region, model, call):
+    """mantle 에서 모델을 못 찾으면 runtime 으로. 둘 다 못 찾으면 Bedrock 의 말을 그대로 보여 준다.
+
+    call(api, prefix) -> 결과. NotFoundError 만 다음 엔드포인트로 넘기고, 나머지 오류는 그대로 낸다.
+    """
+    import anthropic
+    said = []
+    for endpoint in ENDPOINTS:
+        try:
+            return call(client(key, region, endpoint), model_prefix(endpoint))
+        except anthropic.NotFoundError as exc:
+            said.append(f"{endpoint}: {exc.message}")
+    raise AIError("이 리전에서 고른 모델을 쓸 수 없습니다. [AI 설정]에서 모델이나 리전을 바꿔 보세요. "
+                  "다른 곳에서 이 키로 쓰는 모델·리전이 있으면 그것과 맞춰 주세요.\n"
+                  "Bedrock 응답 - " + " / ".join(said))
 
 
 def _friendly(exc) -> AIError:
@@ -216,18 +245,22 @@ def _friendly(exc) -> AIError:
     return AIError(str(exc))
 
 
-def ask(api, model: str, request: str) -> tuple[Suggestions, str]:
-    """한 번 묻는다. 거절되면 FALLBACK_MODEL 로 한 번만 다시 묻는다."""
+def ask(api, model: str, request: str, prefix: str = "") -> tuple[Suggestions, str]:
+    """한 번 묻는다. 거절되면 FALLBACK_MODEL 로 한 번만 다시 묻는다. 모델을 못 찾으면 NotFoundError 그대로."""
     import anthropic
     for name in dict.fromkeys([model, FALLBACK_MODEL]):
         try:
             response = api.messages.parse(
-                model=name, max_tokens=16000,
+                model=prefix + name, max_tokens=16000,
                 system=SYSTEM,
                 messages=[{"role": "user", "content": request}],
                 output_config={"effort": "low"},
                 output_format=Suggestions,
             )
+        except anthropic.NotFoundError:
+            if name == model:
+                raise                 # 다른 엔드포인트에서 다시 (on_any_endpoint)
+            break                     # 대체 모델만 없으면 거절로 본다
         except anthropic.APIError as exc:
             raise _friendly(exc) from exc
         if response.stop_reason == "refusal":
@@ -245,7 +278,7 @@ def suggest(rows, indexes, cfg, projects, plan, key, region, model):
     request, count = build_request(rows, indexes, types, projects, plan, codes)
     if not count:
         return {}, [], model, 0
-    result, used = ask(client(key, region), model, request)
+    result, used = on_any_endpoint(key, region, model, lambda api, prefix: ask(api, model, request, prefix))
     values, dropped = check(rows, result, types, codes, plan, [p["name"] for p in projects], projects)
     return values, dropped, used, count
 
@@ -253,10 +286,15 @@ def suggest(rows, indexes, cfg, projects, plan, key, region, model):
 def test(key, region, model) -> str:
     """연결 확인. 짧게 한 번 부른다."""
     import anthropic
-    try:
-        response = client(key, region).messages.create(
-            model=model, max_tokens=64, output_config={"effort": "low"},
-            messages=[{"role": "user", "content": "연결 확인입니다. OK 라고만 답하세요."}])
-    except anthropic.APIError as exc:
-        raise _friendly(exc) from exc
-    return response.model
+
+    def call(api, prefix):
+        try:
+            response = api.messages.create(
+                model=prefix + model, max_tokens=64, output_config={"effort": "low"},
+                messages=[{"role": "user", "content": "연결 확인입니다. OK 라고만 답하세요."}])
+        except anthropic.NotFoundError:
+            raise
+        except anthropic.APIError as exc:
+            raise _friendly(exc) from exc
+        return response.model + (" (bedrock-runtime)" if prefix else "")
+    return on_any_endpoint(key, region, model, call)

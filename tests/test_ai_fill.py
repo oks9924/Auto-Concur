@@ -100,6 +100,43 @@ def test_bedrock_요청_모양():
     assert result.rows[0].expense_type == PARKING and used == ai_fill.DEFAULT_MODEL
 
 
+def _runtime_api(responses, seen):
+    import anthropic
+    import httpx2
+
+    def handler(request):
+        seen.append((request.url.path, request.headers.get("authorization"), json.loads(request.content)))
+        status, body = responses.pop(0)
+        return httpx2.Response(status, json=body)
+    return anthropic.AnthropicBedrock(api_key="k-test", aws_region="ap-northeast-2", max_retries=0,
+                                      http_client=anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(handler)))
+
+
+NOT_FOUND = (404, {"type": "error", "error": {"type": "not_found_error", "message": "model not found for account"}})
+
+
+def test_mantle_에서_모델을_못_찾으면_runtime_으로(monkeypatch):
+    runtime_seen = []
+    rows = [{"id": 0, "expense_type": PARKING, "purpose": None, "comment": "외근",
+             "route_from": None, "route_to": None, "reason": "r"}]
+    apis = {"mantle": _api([NOT_FOUND]),
+            "runtime": _runtime_api([(200, _message(rows=rows))], runtime_seen)}
+    monkeypatch.setattr(ai_fill, "client", lambda key, region, endpoint="mantle": apis[endpoint])
+    result, used = ai_fill.on_any_endpoint("k-test", "ap-northeast-2", ai_fill.DEFAULT_MODEL,
+                                           lambda api, prefix: ai_fill.ask(api, ai_fill.DEFAULT_MODEL, "{}", prefix))
+    path, auth, body = runtime_seen[0]
+    assert path == "/model/global.anthropic.claude-opus-5-5/invoke" and auth == "Bearer k-test"
+    assert body["output_config"]["format"]["type"] == "json_schema"
+    assert result.rows[0].expense_type == PARKING and used == ai_fill.DEFAULT_MODEL
+
+
+def test_둘_다_못_찾으면_bedrock_의_말을_보여_준다(monkeypatch):
+    apis = {"mantle": _api([NOT_FOUND]), "runtime": _runtime_api([NOT_FOUND], [])}
+    monkeypatch.setattr(ai_fill, "client", lambda key, region, endpoint="mantle": apis[endpoint])
+    with pytest.raises(ai_fill.AIError, match="mantle: .*model not found.* / runtime: "):
+        ai_fill.test("k-test", "ap-northeast-2", ai_fill.DEFAULT_MODEL)
+
+
 def test_거절되면_다른_모델로_한_번_더():
     seen = []
     api = _api([(200, _message(stop="refusal")), (200, _message(model=ai_fill.FALLBACK_MODEL))], seen)
