@@ -22,14 +22,15 @@ class DateField(QWidget):
     """직접 입력과 달력 선택을 둘 다 받는다. 읽을 수 없는 값은 바꾸지 않고 빨갛게 표시한다."""
     changed = Signal()
 
-    def __init__(self, text: str = '', parent=None) -> None:
+    def __init__(self, text: str = '', parent=None, separator: str = '.') -> None:
         super().__init__(parent)
+        self.separator = separator
         box = QHBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(4)
         self.edit = QLineEdit(text)
         self.edit.setFixedWidth(112)
-        self.edit.setPlaceholderText('YYYY.MM.DD')
+        self.edit.setPlaceholderText(f'YYYY{separator}MM{separator}DD')
         self.edit.editingFinished.connect(self.normalize)
         self.edit.textChanged.connect(self._typed)
         box.addWidget(self.edit)
@@ -63,8 +64,8 @@ class DateField(QWidget):
         text, value = self.text(), self.value()
         if text and value is None:
             self._mark(True)
-        elif value is not None and date_text(value, '.') != text:
-            self.edit.setText(date_text(value, '.'))
+        elif value is not None and date_text(value, self.separator) != text:
+            self.edit.setText(date_text(value, self.separator))
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt 이름
         if event.key() in (Qt.Key_F4,) or (event.key() == Qt.Key_Down and event.modifiers() & Qt.AltModifier):
@@ -80,7 +81,7 @@ class DateField(QWidget):
         calendar.setSelectedDate(QDate(current.year, current.month, current.day))
 
         def chosen(qdate: QDate) -> None:
-            self.edit.setText(date_text(date(qdate.year(), qdate.month(), qdate.day()), '.'))
+            self.edit.setText(date_text(date(qdate.year(), qdate.month(), qdate.day()), self.separator))
             menu.close()
         calendar.clicked.connect(chosen)
         calendar.activated.connect(chosen)

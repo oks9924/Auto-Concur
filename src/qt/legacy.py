@@ -13,7 +13,26 @@ from pathlib import Path
 
 RUN_REQUESTED = 10  # 작업지 편집창에서 [저장 후 반영 대상 확인]을 눌렀다
 FAILED = 2
-KINDS = ('editor', 'favorites', 'ai-settings', 'projects')
+KINDS = ('editor', 'favorites', 'ai-settings', 'projects', 'mileage')
+
+
+def _mileage_window(root, folder: Path):
+    """차량 마일리지 표만 따로 연다. 닫을 때 저장하지 않은 변경을 묻는다."""
+    import tkinter as tk
+    from tkinter import ttk
+    from ..mileage_ui import MileagePanel
+    window = tk.Toplevel(root)
+    window.title('차량 마일리지 · Auto-Concur')
+    window.geometry(f'{min(1180, window.winfo_screenwidth() - 60)}x{min(560, window.winfo_screenheight() - 100)}')
+    panel = MileagePanel(window, folder)
+    panel.pack(fill='both', expand=True, padx=10, pady=(10, 0))
+
+    def close():
+        if panel.confirm_close():
+            window.destroy()
+    ttk.Button(window, text='닫기', command=close).pack(anchor='e', padx=10, pady=10)
+    window.protocol('WM_DELETE_WINDOW', close)
+    return window
 
 
 def _dpi() -> None:
@@ -58,6 +77,8 @@ def run(kind: str, args: list[str]) -> int:
         elif kind == 'ai-settings':
             from ..ai_ui import AISettings
             window = AISettings(root, root.cfg)
+        elif kind == 'mileage':
+            window = _mileage_window(root, Path(args[0]))
         else:
             from ..ai_ui import ProjectManager
             window = ProjectManager(root)
@@ -68,7 +89,7 @@ def run(kind: str, args: list[str]) -> int:
     if window is None:  # 열지 못했고 이유는 이미 안내창으로 보였다
         root.destroy()
         return 0
-    if kind != 'editor':
+    if kind not in ('editor', 'mileage'):
         _detach(window)
     root.wait_window(window)
     root.update()  # 편집창은 닫힌 뒤 after_idle 로 반영 요청을 넘긴다

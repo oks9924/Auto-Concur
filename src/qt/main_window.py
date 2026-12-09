@@ -1,14 +1,15 @@
 """첫 화면: 왼쪽 단계 표시줄 + 작업 공간 / 결과 기록 / 상세 로그.
 
 단계를 돌리는 방법과 문구는 src.gui 와 같다. 바뀐 것은 화면뿐이다.
-아직 옮기지 않은 창(작업지 편집, 참석자 관리, AI)은 legacy.py 로 기존 Tk 창을 띄운다.
+작업지 편집은 editor.py (Qt). 아직 옮기지 않은 창(AI 설정·프로젝트, 마일리지 편집, AI 채우기)은
+legacy.py 로 기존 Tk 창을 띄운다.
 """
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QFont
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLineEdit,
@@ -20,13 +21,10 @@ from .. import paths, settings
 from ..calendar_input import checked_period, initial_period
 from ..calendar_widgets import date_text, period_preset
 from ..date_input import parse_date
-from . import legacy, overview
+from . import bridge, legacy, overview
 from .runner import StepRunner
 from .theme import DOT, QSS, FONT, button, card, chip, label, set_chip
 from .widgets import ConfirmDialog, DateField, FormatsDialog, LogView, ResultsPage
-
-ROOT = Path(__file__).resolve().parents[2]
-
 
 def _module(name: str, quiet: bool = False):
     from ..gui import _module as load  # 파일 잠김 재시도를 같이 쓴다
@@ -114,7 +112,7 @@ class MainWindow(QMainWindow):
         menu = self.tools_menu
         menu.clear()
         entries = [('Concur 표시 서식', self.show_formats),
-                   ('자주 쓰는 추가 참석자 관리', lambda: self.open_legacy('favorites')),
+                   ('자주 쓰는 추가 참석자 관리', self.show_favorites),
                    None,
                    ('AI 설정', lambda: self.open_legacy('ai-settings'))]
         if secret_store.load():  # AI 기능은 이 PC에 Bedrock 키가 있을 때만
@@ -470,10 +468,34 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, '작업지 없음', f'이 달의 작업 폴더에 작업지가 없습니다.\n{folder}\n\n'
                                     '조회 기간이 맞는지 보고, 맞으면 ① 전표 준비의 [전표 다운로드] → [작업지 생성]부터 해 주세요.')
             return
-        self.open_legacy('editor', str(source), self.attendee.text().strip())
+        if self._blocked():
+            return
+        from .editor import ExpenseEditor
+        try:
+            self.save()
+        except OSError:
+            pass
+        cfg = {**self.cfg, 'attendee_default': self.attendee.text().strip()}
+        try:
+            editor = ExpenseEditor(source, cfg, self)
+        except Exception as exc:
+            QMessageBox.critical(self, '작업지를 열지 못했습니다', str(exc))
+            return
+        editor.exec()
+        outcome = editor.outcome
+        editor.deleteLater()
+        self.refresh()
+        if outcome == 'run':
+            self.step_update()
+        elif outcome == 'legacy':  # AI 채우기 등 아직 기존 화면에만 있는 기능
+            self.open_legacy('editor', str(source), self.attendee.text().strip())
 
     def show_formats(self) -> None:
         FormatsDialog(self.cfg, self).exec()
+
+    def show_favorites(self) -> None:
+        from .editor_dialogs import open_favorites
+        open_favorites(self)
 
     def open_legacy(self, kind: str, *args: str) -> None:
         if self._blocked():
@@ -482,30 +504,14 @@ class MainWindow(QMainWindow):
             self.save()
         except OSError:
             pass  # 창의 값은 넘기는 인자로 전달된다
-        process = QProcess(self)
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert('PYTHONUTF8', '1')
-        process.setProcessEnvironment(env)
-        process.setWorkingDirectory(str(ROOT))
-        if getattr(sys, 'frozen', False):
-            process.setProgram(sys.executable)
-            process.setArguments(['--legacy', kind, *args])
-        else:
-            process.setProgram(sys.executable)
-            process.setArguments(['-m', 'src.qt', '--legacy', kind, *args])
-        process.finished.connect(lambda code, _status, k=kind: self._legacy_closed(k, code))
-        self.child = process
         self.set_busy(True, '다른 창에서 작업 중입니다 · 그 창을 닫으면 이어서 진행합니다.')
         self.progress.hide()
         self.pages.setCurrentIndex(0)
         self.nav.button(0).setChecked(True)
-        process.start()
+        self.child = bridge.start(self, kind, list(args), lambda code, error, k=kind: self._legacy_closed(k, code, error))
 
-    def _legacy_closed(self, kind: str, code: int) -> None:
-        process, self.child = self.child, None
-        error = bytes(process.readAllStandardError()).decode('utf-8', 'replace').strip() if process else ''
-        if process is not None:
-            process.deleteLater()
+    def _legacy_closed(self, kind: str, code: int, error: str = '') -> None:
+        self.child = None
         self.cfg = settings.load()  # AI 설정 등 다른 창이 바꾼 설정을 다시 읽는다
         self.set_busy(False, '')
         self.refresh()
@@ -527,6 +533,8 @@ class MainWindow(QMainWindow):
 
 
 def create_app(argv: list[str]) -> QApplication:
+    from PySide6.QtCore import QLocale
+    QLocale.setDefault(QLocale(QLocale.Korean, QLocale.SouthKorea))  # 달력·요일 표기
     app = QApplication.instance() or QApplication(argv)
     app.setStyle('Fusion')
     app.setFont(QFont(FONT, 10))

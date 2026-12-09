@@ -95,7 +95,9 @@ def window(tmp_path, monkeypatch):
     win.runner.busy = False
     win.child = None
     win.close()
+    from PySide6.QtCore import QCoreApplication, QEvent
     win.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
 def wait_until(condition, timeout=10):

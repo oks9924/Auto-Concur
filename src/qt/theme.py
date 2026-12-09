@@ -38,6 +38,24 @@ QTableWidget {{ background: white; border: 1px solid #e5e7eb; border-radius: 8px
                selection-background-color: #dbe7ff; selection-color: #111827; }}
 QHeaderView::section {{ background: #f9fafb; border: none; border-bottom: 1px solid #e5e7eb;
                        padding: 7px 8px; font-weight: bold; color: #4b5563; }}
+QTableView {{ background: white; border: 1px solid #e5e7eb; gridline-color: #eef0f3;
+              selection-background-color: #dbe7ff; selection-color: #111827; }}
+QTableView::item:focus {{ border: 2px solid #2563eb; }}
+QTableCornerButton::section {{ background: #f9fafb; border: none; }}
+QFrame#detail {{ background: white; border-left: 1px solid #e5e7eb; }}
+QFrame#detail QLabel {{ background: transparent; }}
+QFrame#footer {{ background: white; border-top: 1px solid #e5e7eb; }}
+QFrame#footer QLabel {{ background: transparent; }}
+QFrame#segment QPushButton {{ border-radius: 0; padding: 5px 10px; margin-left: -1px; }}
+QFrame#segment QPushButton:checked {{ background: #2563eb; color: white; border-color: #2563eb; }}
+QToolButton {{ background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 5px 9px; }}
+QToolButton:hover {{ background: #eef0f3; border-color: #e5e7eb; }}
+QToolButton:disabled {{ color: #9ca3af; }}
+QToolButton::menu-indicator {{ image: none; }}
+QTabBar::tab {{ background: transparent; padding: 8px 16px; color: #6b7280; border: none; border-bottom: 2px solid transparent; }}
+QTabBar::tab:selected {{ color: #2563eb; border-bottom: 2px solid #2563eb; font-weight: bold; }}
+QTabWidget::pane {{ border: none; }}
+QDialog {{ background: #f5f6f8; }}
 QProgressBar {{ border: none; background: #e5e7eb; border-radius: 3px; max-height: 6px; }}
 QProgressBar::chunk {{ background: #2563eb; border-radius: 3px; }}
 QMenu {{ background: white; border: 1px solid #e5e7eb; padding: 4px; }}
