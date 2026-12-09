@@ -139,16 +139,16 @@ class App(tk.Tk):
             self.folder.set(chosen)
 
     def work_folder(self, quiet: bool = False) -> Path | None:
-        """조회 기간 종료일이 속한 달의 작업 폴더. 기간이 잘못됐으면 None."""
+        """조회 기간(시작일_종료일)의 작업 폴더. 기간이 잘못됐으면 None."""
         from .work_folder import resolve
         base = paths.folder(self.folder.get().strip())
         try:
-            _, last = checked_period(self.from_date.get(), self.to_date.get())
+            first, last = checked_period(self.from_date.get(), self.to_date.get())
         except ValueError as exc:
             if not quiet:
                 messagebox.showerror("조회 기간 확인", str(exc), parent=self)
             return None
-        return resolve(base, parse_date(last))
+        return resolve(base, parse_date(first), parse_date(last))
 
     def edit_worksheet(self) -> None:
         from .worksheet_editor import Editor

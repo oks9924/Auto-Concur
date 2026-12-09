@@ -66,8 +66,6 @@ class Editor(tk.Toplevel):
         ttk.Button(tools, text='추가 참석자 선택', command=self.pick_extra_attendees).grid(row=1, column=0, sticky='ew', padx=(0, 5), pady=3)
         ttk.Button(tools, text='자주 쓰는 참석자 관리', command=lambda: show_manager(self)).grid(row=1, column=1, columnspan=2, sticky='w', pady=3)
         ttk.Button(tools, text='AI로 빈칸 채우기', command=self.ai_fill).grid(row=1, column=3, sticky='ew', padx=(0, 5), pady=3)
-        ttk.Button(tools, text='프로젝트 관리', command=self.manage_projects).grid(row=1, column=4, sticky='ew', padx=(0, 5), pady=3)
-        ttk.Button(tools, text='AI 설정', command=self.ai_settings).grid(row=1, column=5, sticky='ew', padx=(0, 5), pady=3)
         filters = ttk.Frame(self, padding=(16, 0, 16, 5))
         filters.grid(row=2, column=0, sticky='ew')
         ttk.Label(filters, text='검색').pack(side='left')

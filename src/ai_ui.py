@@ -292,6 +292,11 @@ class AIFill(Dialog):
             pass
         rows = [dict(r) for r in editor.model.rows]
         cfg = dict(editor.cfg)
+        try:  # 첫 화면 [AI 설정]에서 바꾼 리전·모델이 열려 있는 창에도 먹게
+            saved = settings.load()
+            cfg.update({k: saved[k] for k in ('ai_region', 'ai_model') if saved.get(k)})
+        except (OSError, ValueError, SystemExit):
+            pass
         listed = projects.load()
         region = cfg.get('ai_region') or ai_fill.DEFAULT_REGION
         model = cfg.get('ai_model') or ai_fill.DEFAULT_MODEL

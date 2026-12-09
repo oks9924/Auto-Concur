@@ -249,10 +249,12 @@ class RangePicker(CalendarDialog):
 
 
 def initial_period(cfg, today=None):
-    today = today or date.today()
-    start, end = parse_date(cfg.get('period_from')), parse_date(cfg.get('period_to'))
-    if not start or not end or start > end:
-        start, end = today.replace(day=1), today
+    """프로그램을 열 때의 조회 기간: 오늘 기준 지난달 1일~말일.
+
+    경비는 지난달 것을 이번 달 초에 올리므로 늘 지난달로 시작한다 (2026-12 사용자 요청).
+    전에는 마지막에 쓴 기간을 되살려서, 달이 바뀌어도 지난 기간이 그대로 떴다.
+    """
+    start, end = period_preset('지난달', today or date.today())
     return date_text(start, '.'), date_text(end, '.')
 
 

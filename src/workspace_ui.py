@@ -87,8 +87,13 @@ def build_workspace(app):
 
     def show_work_folder(*_):
         folder = app.work_folder(quiet=True)
-        app.work_label.configure(text=f'이번 작업 폴더: {folder}  (조회 기간 종료일의 달)' if folder
-                                 else '이번 작업 폴더: 조회 기간을 확인해 주세요')
+        if folder is None:
+            text = '이번 작업 폴더: 조회 기간을 확인해 주세요'
+        elif folder.is_dir():
+            text = f'이번 작업 폴더 (있음 · 이어서 작업): {folder}'
+        else:
+            text = f'이번 작업 폴더 (없음 · 전표 다운로드 때 새로 만듭니다): {folder}'
+        app.work_label.configure(text=text)
         reload = getattr(getattr(app, 'result_tab', None), 'reload', None)
         if reload and folder is not None and getattr(app, '_shown_work_folder', None) != folder:
             app._shown_work_folder = folder
@@ -100,7 +105,7 @@ def build_workspace(app):
     period_box.grid(row=2, column=1, columnspan=2, sticky='w')
     quick = ttk.Frame(period_box)
     quick.pack(anchor='w')
-    app.work_label = ttk.Label(period_box, style='UX.Subtitle.TLabel')
+    app.work_label = ttk.Label(period_box, style='UX.Subtitle.TLabel', wraplength=820)
     app.work_label.pack(anchor='w', pady=(6, 0))
     for variable in (app.folder, app.from_date, app.to_date):
         variable.trace_add('write', show_work_folder)
@@ -116,8 +121,23 @@ def build_workspace(app):
     app.inputs.append(who)
     ttk.Label(config, text='여러 명: 쉼표로 구분', style='UX.Subtitle.TLabel').grid(row=3, column=2, padx=6, pady=(8, 0))
 
-    favorites = ttk.Button(config, text='자주 쓰는 추가 참석자 관리', command=lambda: show_manager(app))
-    favorites.grid(row=4, column=1, sticky='w', pady=(8, 0))
+    extras = ttk.Frame(config)
+    extras.grid(row=4, column=1, columnspan=2, sticky='w', pady=(8, 0))
+    favorites = ttk.Button(extras, text='자주 쓰는 추가 참석자 관리', command=lambda: show_manager(app))
+    favorites.pack(side='left')
+
+    def ai_settings():
+        from .ai_ui import AISettings
+        AISettings(app, app.cfg)
+
+    def manage_projects():
+        from .ai_ui import ProjectManager
+        ProjectManager(app)
+    ai_button = ttk.Button(extras, text='AI 설정', command=ai_settings)
+    ai_button.pack(side='left', padx=(6, 0))
+    projects_button = ttk.Button(extras, text='프로젝트 관리', command=manage_projects)
+    projects_button.pack(side='left', padx=(6, 0))
+    app.buttons.extend([ai_button, projects_button])
     app.buttons.append(favorites)
 
     cards = ttk.Frame(home)

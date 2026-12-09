@@ -125,8 +125,9 @@ def test_delayed_rows_wait_without_partial_matching(page):
 
 
 def test_period_defaults_and_saved_range():
-    assert initial_period({}, date(2026,9,17)) == ('2026.09.01','2026.09.17')
-    assert initial_period({'period_from':'2026.08.01','period_to':'2026.08.31'}) == ('2026.08.01','2026.08.31')
+    # 2026-12 사용자 요청: 열 때는 늘 지난달 (마지막 기간을 되살리지 않는다)
+    assert initial_period({}, date(2026,9,17)) == ('2026.08.01','2026.08.31')
+    assert initial_period({'period_from':'2026.07.01','period_to':'2026.07.31'}, date(2026,9,17)) == ('2026.08.01','2026.08.31')
     assert checked_period('2026.09.17','2026.09.17') == ('2026.09.17','2026.09.17')
     with pytest.raises(ValueError):
         checked_period('2026.09.18','2026.09.17')
