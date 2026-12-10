@@ -37,6 +37,16 @@ def test_invalid_row(field,value,tmp_path):
     with pytest.raises(ValueError): checked_row(row)
 
 
+def test_new_row_defaults_to_one_passenger_and_saved_zero_is_kept(tmp_path):
+    assert new_row()['passengers']=='1'
+    book=MileageBook(tmp_path);row={**ready(book,tmp_path),'passengers':'0'}
+    book.commit_rows([row]);book.save()
+    assert MileageBook(tmp_path).rows[0]['passengers']=='0'  # 저장된 0은 1로 바꾸지 않는다
+    # 빈 값·누락은 다른 숫자 칸과 같이 거부한다(조용히 1로 채우지 않는다)
+    for bad in ({**row,'passengers':''},{k:v for k,v in row.items() if k!='passengers'}):
+        with pytest.raises(ValueError): checked_row(bad)
+
+
 def test_independent_storage_restore_undo(tmp_path):
     card=tmp_path/'workbook.json';card.write_text('original card data')
     book=MileageBook(tmp_path);row=ready(book,tmp_path)
@@ -107,7 +117,9 @@ def fill(form,folder):
 def test_add_panel_form_separate_rows_and_image(editor):
     original=deepcopy(editor.model.rows);original_disk=editor.model.target.read_bytes()
     assert editor.mileage_panel is None
-    form=editor.add_mileage();fill(form,editor.model.target.parent)
+    form=editor.add_mileage()
+    assert form.vars['passengers'].get()=='1'  # 새 행 기본값
+    fill(form,editor.model.target.parent)
     assert form.apply()
     panel=editor.mileage_panel
     assert len(panel.book.rows)==1 and len(editor.tables.panes())==2

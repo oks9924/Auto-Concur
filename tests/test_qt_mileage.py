@@ -105,6 +105,7 @@ def test_add_via_form_adds_row_and_is_dirty(panel, folder):
     panel.changed.connect(lambda: seen.append(True))
     form = panel.add()
     assert form.windowTitle() == '차량 마일리지 추가'
+    assert form.fields['passengers'].text() == '1'  # 새 행 기본값
     fill(form, folder)
     assert '4,935' in form.estimate.text() and 'long · 470원/km' in form.estimate.text()
     assert form.apply()

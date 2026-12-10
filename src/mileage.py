@@ -223,7 +223,8 @@ class MileageBook(LocalRows):
 
 
 def new_row():
-    return {'id': uuid4().hex, 'passengers': '0'}
+    # 새 행의 탑승자 수 기본값은 1(운전자 본인). 저장된 행의 값(0 포함)은 그대로 둔다.
+    return {'id': uuid4().hex, 'passengers': '1'}
 
 
 def trip_key(row):
