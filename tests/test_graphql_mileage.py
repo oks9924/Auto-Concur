@@ -20,6 +20,7 @@ from src import concur_new_entry_document as new_doc
 def clean(monkeypatch):
     gq.forget()
     gq._TOLD.clear()
+    monkeypatch.setitem(gq._POSTED, 'ok', None)   # 목록 질의 판 선택이 다른 테스트로 새지 않게
     monkeypatch.delenv('AUTO_CONCUR_NO_GRAPHQL', raising=False)
 
 
@@ -174,6 +175,19 @@ def stored(expense_id='NEW1', **change):
         'existingExpenseForm': {'expenseId': expense_id, 'mainForm': {'fields': fields}}}})
 
 
+def listing(*ids):
+    return Res({'data': {'reportEntriesDetails': {'reportId': 'R1', 'entries': [
+        {'expenseId': i, 'summary': {'id': i, 'transactionDate': '2026-09-01',
+                                     'transactionAmount': {'value': 1000, 'currencyCode': 'KRW'}}}
+        for i in ids]}}})
+
+
+def listings(*answers):
+    """경비 목록 질의가 부를 때마다 차례로 답한다(저장 전, 저장 실패 뒤)."""
+    queue = list(answers)
+    return lambda variables: queue.pop(0) if len(queue) > 1 else queue[0]
+
+
 def wire(monkeypatch):
     monkeypatch.setattr(gq, 'ids', lambda page: ('R1', 'U1', 'TRAVELER'))
     monkeypatch.setattr(gq, 'expense_type_id', lambda *a: 'MILEG')
@@ -181,7 +195,7 @@ def wire(monkeypatch):
 
 def replies(**change):
     base = {'GetNewExpenseEntry': new_form(), 'SaveNewExpenseEntry': created(),
-            'GetExistingExpenseEntry': stored()}
+            'GetExistingExpenseEntry': stored(), 'GetExistingExpenseEntries': listing('OLD1', 'OLD2')}
     base.update(change)
     return base
 
@@ -272,7 +286,8 @@ def test_화면이_저장_뒤에_보내는_호출은_보내지_않는다(monkeyp
     wire(monkeypatch)
     page = Page(replies())
     run(page)
-    assert page.names() == ['GetNewExpenseEntry', 'SaveNewExpenseEntry', 'GetExistingExpenseEntry']
+    assert page.names() == ['GetNewExpenseEntry', 'GetExistingExpenseEntries', 'SaveNewExpenseEntry',
+                            'GetExistingExpenseEntry']
 
 
 def test_다시_읽기는_고정한_문서로_폼까지_읽는다(monkeypatch):
@@ -443,6 +458,94 @@ def test_저장이_HTTP_오류면_MaybeSent(monkeypatch):
         run(page)
 
 
+def test_저장_전_목록을_못_읽으면_안_보낸다(monkeypatch):
+    """검증 거절을 확인할 기준이 없다. 아직 안 보냈으니 화면으로 간다."""
+    wire(monkeypatch)
+    page = Page(replies(GetExistingExpenseEntries=Res({}, status=500)))
+    with pytest.raises(gq.NotSent, match='경비 목록'):
+        run(page)
+    no_write(page)
+
+
+def refused(**body):
+    return Res(body, status=400)
+
+
+VALIDATION = {'message': 'Variable "$fields" got invalid value 1; Expected type "String".',
+              'extensions': {'code': 'BAD_USER_INPUT'}}
+
+
+def test_HTTP_400_검증_거절이고_목록이_그대로면_NotSent(monkeypatch):
+    wire(monkeypatch)
+    page = Page(replies(SaveNewExpenseEntry=refused(errors=[VALIDATION])))
+    with pytest.raises(gq.NotSent, match='실행 전에 거절'):
+        run(page)
+    assert page.names().count('GetExistingExpenseEntries') == 2   # 저장 전·실패 뒤
+
+
+def test_HTTP_400_은_본문을_못_읽어도_검증_거절이다(monkeypatch):
+    wire(monkeypatch)
+    page = Page(replies(SaveNewExpenseEntry=Res(None, status=400)))
+    with pytest.raises(gq.NotSent):
+        run(page)
+
+
+@pytest.mark.parametrize('data', [None, {'createExpense': None}, {}])
+def test_errors_와_빈_createExpense_검증_코드면_NotSent(monkeypatch, data):
+    wire(monkeypatch)
+    page = Page(replies(SaveNewExpenseEntry=Res({'errors': [
+        {'message': 'x', 'extensions': {'code': 'GRAPHQL_VALIDATION_FAILED'}}], 'data': data})))
+    with pytest.raises(gq.NotSent, match='실행 전에 거절'):
+        run(page)
+
+
+def test_HTTP_400_이어도_목록이_바뀌었으면_MaybeSent(monkeypatch):
+    wire(monkeypatch)
+    page = Page(replies(SaveNewExpenseEntry=refused(errors=[VALIDATION]),
+                        GetExistingExpenseEntries=listings(listing('OLD1', 'OLD2'),
+                                                           listing('OLD1', 'OLD2', 'NEW9'))))
+    with pytest.raises(gq.MaybeSent, match='2건 -> 3건') as caught:
+        run(page)
+    assert not isinstance(caught.value, gq.NotSent)
+
+
+def test_HTTP_400_이어도_목록을_다시_못_읽으면_MaybeSent(monkeypatch):
+    wire(monkeypatch)
+    page = Page(replies(SaveNewExpenseEntry=refused(errors=[VALIDATION]),
+                        GetExistingExpenseEntries=listings(listing('OLD1'), Res({}, status=500))))
+    with pytest.raises(gq.MaybeSent, match='다시 읽지 못했습니다'):
+        run(page)
+
+
+@pytest.mark.parametrize('reply', [
+    Res({}, status=500),
+    Res({}, status=504),
+    Res({'errors': [{'message': 'Internal error', 'extensions': {'code': 'INTERNAL_SERVER_ERROR'}}], 'data': None}),
+    Res({'errors': [{'message': 'x', 'extensions': {'code': 'GRAPHQL_VALIDATION_FAILED'}},
+                    {'message': 'Downstream timeout'}], 'data': None}),          # 애매한 오류가 섞였다
+    Res({'errors': [{'message': 'x', 'extensions': {'code': 'BAD_USER_INPUT'}}],
+         'data': {'createExpense': {'id': 'NEW1'}}}),                            # id 가 왔다
+    Res({'errors': [{'message': 'y'}],
+         'data': {'createExpense': {'id': 'NEW1'}}}, status=400),                # 400 이어도 id 가 왔다
+])
+def test_검증_거절이_아니면_MaybeSent(monkeypatch, reply):
+    wire(monkeypatch)
+    page = Page(replies(SaveNewExpenseEntry=reply))
+    with pytest.raises(gq.MaybeSent) as caught:
+        run(page)
+    assert not isinstance(caught.value, gq.NotSent)
+
+
+def test_네트워크_오류는_MaybeSent(monkeypatch):
+    wire(monkeypatch)
+
+    def boom(variables):
+        raise TimeoutError('timeout')
+    page = Page(replies(SaveNewExpenseEntry=boom))
+    with pytest.raises(gq.MaybeSent, match='TimeoutError'):
+        run(page)
+
+
 def test_생성_응답에_id_가_없으면_성공으로_치지_않는다(monkeypatch):
     wire(monkeypatch)
     page = Page(replies(SaveNewExpenseEntry=Res({'data': {'createExpense': {}}})))
@@ -581,6 +684,29 @@ def test_흐름_다시_읽은_값이_다르면_보류하고_화면으로_안_만
     assert caught.value.expense_id == 'NEW1'
     assert went == []
     assert gq.HOLD_MESSAGE in capsys.readouterr().out
+
+
+def test_흐름_검증_거절이면_화면으로_만든다(monkeypatch):
+    from src import mileage_concur as mc
+    wire(monkeypatch)
+    monkeypatch.setattr(mc, 'check_context', lambda *a: None)
+    went = screen_spy(monkeypatch, mc)
+    page = FlowPage(replies(SaveNewExpenseEntry=refused(errors=[VALIDATION])))
+    with pytest.raises(RuntimeError, match='화면 경로'):
+        mc.create_one(page, URL, dict(ROW), None)
+    assert went == ['click']
+
+
+def test_흐름_검증_거절인데_목록이_바뀌면_보류한다(monkeypatch):
+    from src import mileage_concur as mc
+    wire(monkeypatch)
+    monkeypatch.setattr(mc, 'check_context', lambda *a: None)
+    went = screen_spy(monkeypatch, mc)
+    page = FlowPage(replies(SaveNewExpenseEntry=refused(errors=[VALIDATION]),
+                            GetExistingExpenseEntries=listings(listing('OLD1'), listing('OLD1', 'NEW9'))))
+    with pytest.raises(mc.UncertainMileageCreate):
+        mc.create_one(page, URL, dict(ROW), None)
+    assert went == []
 
 
 def test_흐름_보낸_뒤_모르면_화면으로_또_만들지_않는다(monkeypatch):

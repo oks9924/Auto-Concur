@@ -471,6 +471,8 @@ class NotSent(GraphQLError):
 class MaybeSent(GraphQLError):
     """보냈는데 결과를 확신할 수 없다. 재시도도 폴백도 하지 않는다 - 이중 저장이 된다."""
 
+    body = None  # 서버가 돌려준 JSON 본문(읽었을 때만). 검증 거절인지 가리는 데 쓴다
+
 
 @dataclass
 class Saved:
@@ -517,7 +519,13 @@ def _write(ctx, name: str, query: str, variables: dict, *, verbatim: bool = Fals
         raise kind(f'{name} 호출 실패: {type(exc).__name__}: {exc}') from exc
     if not res.ok:
         kind = NotSent if dry else MaybeSent
-        raise kind(f'{name} 이(가) HTTP {res.status} 를 받았습니다' + _why(res))
+        refused = kind(f'{name} 이(가) HTTP {res.status} 를 받았습니다' + _why(res))
+        refused.status = res.status
+        try:
+            refused.body = res.json()
+        except Exception:
+            refused.body = None
+        raise refused
     try:
         body = res.json()
     except Exception as exc:
@@ -527,7 +535,10 @@ def _write(ctx, name: str, query: str, variables: dict, *, verbatim: bool = Fals
     if errors:
         first = errors[0].get('message') if isinstance(errors[0], dict) else str(errors[0])
         kind = NotSent if dry else MaybeSent
-        raise kind(f'{name} 이(가) 오류를 돌려줬습니다: {first}')
+        refused = kind(f'{name} 이(가) 오류를 돌려줬습니다: {first}')
+        refused.status = res.status
+        refused.body = body
+        raise refused
     data = (body or {}).get('data')
     if not isinstance(data, dict):
         kind = NotSent if dry else MaybeSent
@@ -1548,6 +1559,66 @@ def _readback(page, expense_id: str, report_id: str, user_id: str, role: str) ->
             'amount': amount}
 
 
+# 서버가 문서·변수를 실행 전에 거절했다는 표시(Apollo 계열). 이때는 mutation 이 실행되지 않는다.
+VALIDATION_CODES = frozenset({'GRAPHQL_VALIDATION_FAILED', 'GRAPHQL_PARSE_FAILED', 'BAD_USER_INPUT'})
+VALIDATION_MESSAGES = ('got invalid value', 'Syntax Error', 'Cannot query field', 'Unknown argument',
+                       'Unknown type', 'was not provided', 'is never used', 'is not defined by operation')
+
+
+def _validation_error(error) -> bool:
+    if not isinstance(error, dict):
+        return False
+    code = str(((error.get('extensions') or {}) if isinstance(error.get('extensions'), dict) else {})
+               .get('code') or '')
+    if code in VALIDATION_CODES:
+        return True
+    message = str(error.get('message') or '')
+    return any(m in message for m in VALIDATION_MESSAGES)
+
+
+def is_validation_refusal(exc: MaybeSent) -> bool:
+    """저장 호출의 실패가 '실행 전 검증 거절' 인가. **확실할 때만** True.
+
+    - HTTP 400 이고 본문에 createExpense id 가 없다 (본문을 못 읽어도 400 이면 실행 전 거절이다)
+    - 또는 errors 가 있고, data(또는 data.createExpense)가 비었고, 오류가 **전부** 검증·파싱 오류다
+    타임아웃·네트워크·5xx·id 가 온 응답·애매한 오류는 False(MaybeSent 그대로)다.
+    """
+    body = exc.body if isinstance(exc.body, dict) else {}
+    data = body.get('data')
+    made = data.get('createExpense') if isinstance(data, dict) else None
+    if isinstance(made, dict) and made.get('id'):
+        return False
+    status = exc.status
+    if status == 400:
+        return True
+    if status is None or not (200 <= status < 300):
+        return False
+    errors = body.get('errors')
+    return isinstance(errors, list) and bool(errors) and all(_validation_error(e) for e in errors)
+
+
+def _entry_ids(page, report_id: str, user_id: str, role: str) -> frozenset:
+    return frozenset(e.expense_id for e in entries(page.context, report_id, user_id, role))
+
+
+def _judge_refusal(page, exc: MaybeSent, before: frozenset, report_id: str,
+                   user_id: str, role: str) -> GraphQLError:
+    """저장 실패를 NotSent(화면으로 가도 됨) 또는 MaybeSent(멈춤)로 가른다.
+
+    검증 거절로 보여도 경비 목록을 다시 읽어 저장 전과 **똑같을 때만** NotSent 다.
+    """
+    if not is_validation_refusal(exc):
+        return exc
+    try:
+        forget(report_id)
+        after = _entry_ids(page, report_id, user_id, role)
+    except GraphQLError as again:
+        return MaybeSent(f'{exc} (검증 거절로 보이지만 경비 목록을 다시 읽지 못했습니다: {again})')
+    if after != before:
+        return MaybeSent(f'{exc} (검증 거절로 보이지만 경비 목록이 {len(before)}건 -> {len(after)}건으로 바뀌었습니다)')
+    return NotSent(f'저장 문서·변수를 Concur 가 실행 전에 거절했습니다 - 경비 목록 변화 없음 ({exc})')
+
+
 LABELS = {'date': '날짜', 'origin': '출발지', 'destination': '도착지', 'vehicle': '차량',
           'distance': '거리', 'passengers': '탑승자 수', 'amount': '금액'}
 
@@ -1585,7 +1656,15 @@ def create_mileage(page, type_name, vehicle: str, when, origin: str,
         # 아직 아무것도 보내지 않았다. 무엇이 터졌든 화면 경로로 넘어가도 안전하다.
         raise NotSent(f'마일리지 값을 준비하지 못했습니다: {type(exc).__name__}: {exc}') from exc
 
-    data = _write(page.context, 'SaveNewExpenseEntry', MILEAGE_SAVE_DOCUMENT, args, verbatim=True, dry=False)
+    try:
+        before = _entry_ids(page, report_id, user_id, role)
+    except GraphQLError as exc:
+        # 보낸 뒤 '검증 거절' 을 확인할 기준이 없으면 그 판정을 못 한다. 아직 안 보냈으니 화면으로 간다.
+        raise NotSent(f'저장 전에 경비 목록을 읽지 못했습니다: {exc}') from exc
+    try:
+        data = _write(page.context, 'SaveNewExpenseEntry', MILEAGE_SAVE_DOCUMENT, args, verbatim=True, dry=False)
+    except MaybeSent as exc:
+        raise _judge_refusal(page, exc, before, report_id, user_id, role) from exc
     try:
         made = data.get('createExpense')
         expense_id = str(made.get('id') or '') if isinstance(made, dict) else ''
