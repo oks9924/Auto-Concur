@@ -705,3 +705,16 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
     화면 문서로는 2박 = 자식 2줄, 합 = 원래 금액, 자식 유형 Hotel 로 읽혔다.
     → 조사의 `lodging` 절이 화면 문서의 그 부분만 남긴 질의로 읽는다. 실제 경로의 숙박 확인
     (`verify_edit` 은 아직 목록의 `hasItemizations` 만 본다)을 이 길로 바꾸는 일은 따로 진행한다.
+
+- **2026-12-10 화면이 `GetAttendeeTypes` 를 부르는 실제 순서**(`inspect-out/survey5-documents.json`).
+  - 화면은 먼저 GraphQL `GetExpenseProviderData` 를 부른다. 최상위 `empKey`(`data.empKey`, 긴 문자열)가
+    구형 라우터의 `forEmpKey` 다. **userId 와 다른 값이다** - `forEmpKey=userId` 가 null 이던 이유다.
+  - 그 다음 `Attendee.GetAttendeeTypes` 를 `data={forEmpKey: <empKey>}`, 헤더 `camelcase=Y`,
+    `fixjson=Y`, `content-type: application/json`, **`x-nui` 없이** 부른다 → records 10건.
+  - `gq.emp_key(page)` 가 `query GetExpenseProviderData { empKey }` 로 먼저 묻고, 거절되면 화면 문서를
+    그대로(`includeCXP=false`, `includeAttendeeTypes=false`) 보낸다. 세션마다 한 번만 묻는다.
+    짧은 문서가 실제로 받아들여지는지는 아직 실전에서 확인하지 않았다.
+  - `attendee_type_keys` 는 이 모양을 먼저 시도하고(`gq.legacy(..., nui=False)`), empKey 를 못 읽거나
+    비면 전의 순서(`{}` → `{forEmpKey: null}` → `{forEmpKey: userId}`, `x-nui` 있음)로 물러선다.
+  - 같은 문서에 `attendeeTypes @include(if: $includeAttendeeTypes)` 가 있다. 유형 목록을 GraphQL 만으로
+    받을 수 있을지도 모른다 - 아직 켜서 불러 보지 않았다.

@@ -26,6 +26,7 @@ ALLOWED = {
     'GetNewExpenseEntry',              # 읽기: 새 경비 폼 (기본값·차량 옵션)
     'GetExistingExpenseEntry',         # 읽기: 기존 경비 폼 (숙박위치·채널 옵션)
     'SaveNewExpenseEntry',             # 쓰기: 마일리지 경비 생성 (유일한 생성)
+    'GetExpenseProviderData',          # 읽기: empKey (참석자 유형 목록의 forEmpKey)
 }
 
 # 돌이킬 수 없거나 승인 흐름을 움직이는 것들. 실수로도 들어오면 안 된다.

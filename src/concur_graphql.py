@@ -760,17 +760,139 @@ SAVE_ATTENDEES = '''mutation SaveExpenseAttendees($userId: String!, $contextRole
 }'''
 
 
-def legacy(page, action: str, method: str, data) -> dict:
-    """구형 .NET 라우터를 부른다. 읽기 전용으로만 쓴다."""
+# 화면이 `GetAttendeeTypes` 앞에 부르는 질의(2026-12-10 실측, inspect-out/survey5-documents.json).
+# 최상위 `empKey` 가 구형 라우터의 `forEmpKey` 로 간다. 먼저 `empKey` 만 묻고, 그 짧은 문서가
+# 거절되면 화면이 보낸 문서를 그대로 보낸다(includeCXP·includeAttendeeTypes 는 끈다).
+EMP_KEY = '''query GetExpenseProviderData {
+  empKey
+}'''
+
+EXPENSE_PROVIDER_DATA = '''query GetExpenseProviderData($reportId: String!, $userId: String!, $contextRole: ContextRoleType!, $includeCXP: Boolean!, $includeAttendeeTypes: Boolean!) {
+  empKey
+  attendeeSettings {
+    enableMyTeamFeature
+    useAtnRequiredFieldCheck
+    useSystemEmployeeAttendee
+    showUserRating
+    __typename
+  }
+  employee(userId: $userId, contextRole: $contextRole) {
+    userId
+    contextRole
+    expenseReport(reportId: $reportId) {
+      reportId
+      rptKey
+      reportDetails {
+        id
+        currencyCode
+        policyId
+        meta {
+          isSubmitted
+          __typename
+        }
+        expenseTypes {
+          id
+          name
+          itemizationType
+          text
+          header
+          parentName
+          code
+          visibilityCode
+          itemizeStyle
+          shouldAddUserAsDefaultAttendee
+          allowEditAttendeeAmount
+          allowEditAttendeeCount
+          shouldDisplayAttendeeAmounts
+          itemizationWizardId
+          meta {
+            isTravelAllowanceExpense
+            canCombineExpense
+            isItemizationAllowed
+            isItemizationRequired
+            hasItemizationWizard
+            isJapanPublicTransportation
+            __typename
+          }
+          __typename
+        }
+        __typename
+      }
+      legacyReportDetails {
+        policyKey
+        currencyKey
+        employeeKey
+        policyExpenseTypes {
+          expenseTypesList {
+            access
+            allowEditAtnAmt
+            allowEditAtnCount
+            allowNoShows
+            defaultAtnTypeKey
+            displayAtnAmounts
+            expCode
+            expKey
+            hasPostAmtCalc
+            isCategoryHeader
+            isMRU
+            itcKey
+            itemizationUnallowExpKeys
+            itemizeFormKey
+            itemizeStyle
+            itemizeType
+            name
+            parentExpKey
+            parentName
+            unallowAtnTypeKeys
+            vendorListKey
+            visibilityCode
+            __typename
+          }
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    __typename
+  }
+  cxpEnabledStatus @include(if: $includeCXP) {
+    showCXPBanner
+    isCXPEnabled
+    app
+    appCenterUrl
+    __typename
+  }
+  attendeeTypes @include(if: $includeAttendeeTypes) {
+    atnTypeKey
+    atnTypeCode
+    name
+    isDeleted
+    isPublic
+    permitAdds
+    allowEditAtnCount
+    isTravelingEditable
+    systemRecord
+    __typename
+  }
+}'''
+
+
+def legacy(page, action: str, method: str, data, *, nui: bool = True) -> dict:
+    """구형 .NET 라우터를 부른다. 읽기 전용으로만 쓴다.
+
+    `nui=False` 면 `x-nui` 헤더를 뺀다 - 화면이 `GetAttendeeTypes` 를 그렇게 부른다(2026-12-10 실측).
+    """
     from urllib.parse import urlsplit
     host = urlsplit(page.url).netloc
     if not host.endswith('.concursolutions.com'):
         raise NotSent(f'예상 밖의 호스트입니다: {host}')
+    headers = LEGACY_HEADERS if nui else {k: v for k, v in LEGACY_HEADERS.items() if k != 'x-nui'}
     try:
         res = page.context.request.post(
             f'https://{host}{LEGACY_PATH}',
             data={'action': action, 'method': method, 'data': data},
-            headers=LEGACY_HEADERS, timeout=30000)
+            headers=headers, timeout=30000)
     except Exception as exc:
         raise NotSent(f'{action}.{method} 호출 실패: {type(exc).__name__}') from exc
     if not res.ok:
@@ -781,23 +903,70 @@ def legacy(page, action: str, method: str, data) -> dict:
         raise NotSent(f'{action}.{method} 응답을 JSON으로 읽지 못했습니다') from exc
 
 
+# 세션 주소 -> (세션, empKey). `_IDS` 와 같은 이유로 세션 객체도 함께 둔다.
+_EMP_KEYS: dict[int, tuple[object, str]] = {}
+
+
+def emp_key(page) -> str:
+    """구형 라우터의 `forEmpKey` 로 넘길 값. GraphQL `GetExpenseProviderData` 의 최상위 `empKey`.
+
+    userId 와 다른 값이다. 사람은 같은 세션에서 바뀌지 않으므로 세션마다 한 번만 묻는다.
+    못 읽은 것은 기억하지 않는다 - 다음에 다시 묻는다. 실패는 NotSent 다.
+    """
+    ctx = getattr(page, 'context', None)
+    if ctx is None:
+        raise NotSent('empKey 를 물을 세션이 없습니다')
+    cached = _EMP_KEYS.get(id(ctx))
+    if cached is not None and cached[0] is ctx:
+        return cached[1]
+    try:
+        found = call(ctx, 'GetExpenseProviderData', EMP_KEY, {}).get('empKey')
+    except GraphQLError:
+        found = None
+    if not (isinstance(found, str) and found):
+        report_id, user_id, role = ids(page)
+        try:
+            found = call(ctx, 'GetExpenseProviderData', EXPENSE_PROVIDER_DATA, {
+                'reportId': report_id, 'userId': user_id, 'contextRole': role,
+                'includeCXP': False, 'includeAttendeeTypes': False}).get('empKey')
+        except GraphQLError as exc:
+            raise NotSent(f'empKey 를 읽지 못했습니다: {exc}') from exc
+        if not (isinstance(found, str) and found):
+            raise NotSent('GetExpenseProviderData 응답에 empKey 가 없습니다')
+    _EMP_KEYS[id(ctx)] = (ctx, found)
+    return found
+
+
 def attendee_type_keys(page, user_id: str) -> list[int]:
     """검색에 넘길 참석자 유형 키(`includeAtnTypeKeys`). 구형 라우터 `Attendee.GetAttendeeTypes`.
+
+    화면이 부르는 대로 먼저 부른다(2026-12-10 실측): `forEmpKey` = `emp_key()`, `x-nui` 없이
+    -> records 10건. empKey 를 못 읽거나 그 호출이 비면 전에 된 모양으로 물러선다.
 
     `forEmpKey` 가 GraphQL userId 와 같다는 추정(2026-11-05)은 틀렸다. 2026-12-10 조사
     (survey.bat, 스위치 헤더 있음) 실측:
       - `data={}`                  -> records 10건
       - `data={forEmpKey: null}`   -> records 10건
       - `data={forEmpKey: userId}` -> records null
-    스위치 헤더(`LEGACY_HEADERS`)를 빼면 응답 키가 `Attendee_GetAttendeeTypes` 로 바뀌고
+    스위치 헤더(`camelcase`, `fixjson`)를 빼면 응답 키가 `Attendee_GetAttendeeTypes` 로 바뀌고
     records 가 null 이다. 그래서 된 순서대로 시도하고, 된 것을 로그에 남긴다.
     모두 비면 멈추고 부르는 쪽이 화면 경로로 간다 - 빈 목록으로 검색하지 않는다
     (그러면 후보가 안 나와 참석자를 못 찾는다).
     """
     tried = []
-    for label, data in _ATTENDEE_TYPE_REQUESTS(user_id):
+    page_way = 'forEmpKey=empKey'
+    try:
+        requests = [(page_way, {'forEmpKey': emp_key(page)})]
+    except NotSent as exc:
+        requests = []
+        tried.append(f'{page_way}: {exc}')
+    requests.extend(_ATTENDEE_TYPE_REQUESTS(user_id))
+    for label, data in requests:
         try:
-            body = legacy(page, 'Attendee', 'GetAttendeeTypes', data)
+            if label == page_way:
+                body = legacy(page, 'Attendee', 'GetAttendeeTypes', data, nui=False)
+            else:                      # 전과 같은 호출 - 기본 헤더 그대로
+                body = legacy(page, 'Attendee', 'GetAttendeeTypes', data)
         except NotSent as exc:
             tried.append(f'{label}: {exc}')
             continue
