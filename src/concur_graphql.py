@@ -1196,3 +1196,65 @@ def lodging_fields(page, expense_id: str, checkin, checkout,
     if not wanted:
         raise NotSent('숙박 상세에 넣을 값이 없습니다')
     return wanted
+
+
+# ---------------------------------------------------------------------------
+# 숙박 결과 읽기 (2026-12-10 다섯 번째 실측). 명세 자식 행과 입실·퇴실일.
+#
+# 목록 질의는 명세 자식 행을 주지 않는다(`children 0`). 화면은 `GetExistingExpenseEntry` 의
+# `entry.itemizations[]` 와 `entry.travel` 로 읽는다. 우리가 줄여 만든 선택은 전부 HTTP 400
+# 이었고 **화면의 문서를 변수와 함께 그대로 다시 보낸 것만 됐다** - 그래서 문서는 그대로 쓴다
+# (`concur_entry_document.DOCUMENT`). 변수 12개도 화면이 보낸 이름 그대로다.
+# `shouldFetchExpenseForm` 은 문서가 `Boolean!` 로 선언하고 `@include` 에만 쓰므로 False 로
+# 보내 폼을 덜 받는다(폼은 `existing_form_fields` 가 따로 읽는다).
+
+def lodging_variables(expense_id: str, report_id: str, user_id: str, role: str) -> dict:
+    return {'expenseId': expense_id, 'reportId': report_id, 'userId': user_id, 'contextRole': role,
+            'expenseIdAsID': expense_id, 'reportIdAsID': report_id, 'userIdAsID': user_id,
+            'shouldFetchExpenseForm': False, 'shouldFetchReportExceptions': False,
+            'expenseTypeChangeContext': None, 'isBondUser': False, 'showAttendeeField': False}
+
+
+def _iso_day(value) -> date | None:
+    """'2026-11-12' 또는 '2026-11-12T00:00:00...' 의 날짜. 다른 꼴이면 None - 추측하지 않는다."""
+    if not isinstance(value, str) or len(value) < 10:
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+
+
+def lodging_state(page, expense_id: str) -> dict | None:
+    """저장된 숙박의 `{checkin, checkout, items: [{amount, date, type_code}]}`. **못 읽으면 None.**
+
+    None 은 '명세가 없다' 가 아니라 '모른다' 다. 명세가 없으면 `items` 가 빈 목록이다.
+    읽지 못한 낱값(KRW 가 아닌 금액, ISO 가 아닌 날짜, 숙박이 아니라 travel 이 없음)은 그 자리만
+    None 으로 둔다 - 부르는 쪽이 '확인 못 함' 으로 다룬다. 읽기만 한다.
+    """
+    from .concur_entry_document import DOCUMENT
+    if not expense_id:
+        return None
+    try:
+        report_id, user_id, role = ids(page)
+        data = call(page.context, 'GetExistingExpenseEntry', DOCUMENT,
+                    lodging_variables(expense_id, report_id, user_id, role))
+    except GraphQLError as exc:
+        _say_once('lodging-state', f'  (숙박 명세를 API로 읽지 못했습니다: {exc})')
+        return None
+    report = (data.get('employee') or {}).get('expenseReport')
+    entry = report.get('entry') if isinstance(report, dict) else None
+    if not isinstance(entry, dict) or report.get('reportId') != report_id:
+        return None  # 다른 리포트의 답이면 쓰지 않는다 (entry.id 가 expenseId 와 같은지는 실측이 없어 안 본다)
+    raw = entry.get('itemizations')
+    if raw is None:
+        raw = []     # 명세가 없는 경비
+    if not isinstance(raw, list) or any(not isinstance(one, dict) for one in raw):
+        return None
+    travel = entry.get('travel') if isinstance(entry.get('travel'), dict) else {}
+    return {'checkin': _iso_day(travel.get('hotelCheckinDate')),
+            'checkout': _iso_day(travel.get('hotelCheckoutDate')),
+            'items': [{'amount': _as_amount(one.get('transactionAmount'))[0],
+                       'date': _iso_day(one.get('transactionDate')),
+                       'type_code': str((one.get('expenseType') or {}).get('code') or '')}
+                      for one in raw]}

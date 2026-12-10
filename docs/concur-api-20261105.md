@@ -640,6 +640,29 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
     `lodging` 절이 그 길로 읽어 박 수·합계와 맞는지 남긴다(선택 모양은 추정이라 하나씩 시험한다).
     실제 경로는 목록의 `meta.hasItemizations` 로만 '명세가 있는가'를 본다 - 자식 행 목록에 기대지 않으므로
     이 문제와 무관하다. 다만 **자식 행의 수·합계는 검증하지 않는다.**
+    → **2026-12-10 다섯 번째 실측 뒤: 숙박 결과 확인이 자식 행과 날짜를 API 로 읽는다.**
+    화면의 `GetExistingExpenseEntry` 문서(12976자)를 변수 12개와 함께 **그대로** 다시 보내면 된다.
+    우리가 줄여 만든 선택(`entry.itemizations` / `entry.travel` / 최상위 `travel`)은 전부 HTTP 400.
+    응답: `data.employee.expenseReport.entry.itemizations[]`(id, transactionAmount, transactionDate,
+    expenseType{id,code,name} …)와 `entry.travel{hotelCheckinDate, hotelCheckoutDate}`(숙박이 아니면 null).
+    사람이 만든 2박 Hotel: 자식 2건, 자식 합 = 부모 금액, 자식 유형 Hotel, 날짜 있음.
+    - 문서는 `src/concur_entry_document.py` 에 그대로 둔다(해시를 시험이 잡는다). 줄인 판을 쓰려면
+      최상위 블록만 덜어내고 **실제 Concur 에서 먼저 확인**한다.
+    - `gq.lodging_state(page, expense_id)` → `{checkin, checkout, items: [{amount, date, type_code}]}`,
+      못 읽으면 None. 변수는 expenseId/reportId/userId/contextRole 과 `*AsID` 사본,
+      `shouldFetchExpenseForm=false`(선언된 Boolean, `@include` 에만 쓰임 - **이 값으로 보낸 실측은 아직 없다**),
+      `shouldFetchReportExceptions=false`, `isBondUser=false`, `showAttendeeField=false`,
+      `expenseTypeChangeContext=null`.
+    - `ApiDetailDriver.verify_edit`: 자식 수 = 박 수, 자식 금액 = `nightly_split(금액, 박 수)`(순서 무관),
+      입실·퇴실일 = 계획(travel 날짜를 못 읽으면 상세 폼의 날짜 대조에 맡긴다). 어긋나면 False.
+      **못 읽으면 API 는 맞다고 하지 않는다** - 목록의 `hasItemizations` 가 False 면 '아직 반영 전'(False),
+      아니면 화면 확인으로 넘긴다. 그냥 None 을 돌려주면 `execution` 의 반영 전 확인이 그 경비를
+      반영하지 않고 멈추기 때문이다.
+    - 전에는 `hasItemizations` 만 봐서 박 수·분할이 틀린 기존 명세도 통과했다. 이제 **이미 있는 명세가
+      계획과 다르면 `_apply_lodging` 이 아무것도 보내기 전에 보류한다**: "기존 명세(N건)가 계획(1박 …원 ×
+      M박)과 다릅니다 - 직접 확인해 주세요". 있는 명세는 유지하고 새로 만들지 않으므로(중복) 그대로 두면
+      반영 → 확인 실패가 되풀이된다. 계획과 같은 기존 명세는 유지하고 확인도 통과한다.
+      `entry.id` 가 expenseId 와 같은 값인지는 실측이 없어 대조하지 않는다(리포트 ID 만 대조).
     폼: `hotelCheckinDate`/`hotelCheckoutDate`(DATE_EDIT), `custom10` "Accommodation Location"
     (Domestic/International), `custom16` "Booking channel"("Concur (HRS)"/"Others").
     `_apply_lodging` 이 보내는 칸 ID 와 채널 이름은 맞는다. **숙박 위치 이름만 어긋났다** - 설정의 기본
