@@ -316,3 +316,120 @@ def test_rate_mismatch_hold_stops_without_creating(tmp_path,monkeypatch):
     assert saved['concur_state']=='retryable' and saved['concur_stage']=='pre_save'
     assert '280원/km' in saved['concur_note']
     assert 'concur_expense_id' not in saved and 'concur_draft_id' not in saved
+
+
+# --- 재실행 중복 방지 (2026-12-10: 로컬 상태가 없던 11-05 100km 를 또 만들었다) -----------------------
+
+from datetime import date as _date
+from src import concur_graphql as _gq
+
+
+class _ApiPage:
+    url = 'https://eu2.concursolutions.com/nui/expense/reports/R1'
+    context = object()
+
+    def wait_for_timeout(self, ms):
+        pass
+
+
+def _report(monkeypatch, entries, states):
+    monkeypatch.delenv('AUTO_CONCUR_NO_GRAPHQL', raising=False)
+    monkeypatch.setattr(_gq, 'ids', lambda page: ('R1', 'U1', 'TRAVELER'))
+    monkeypatch.setattr(_gq, 'entries', lambda ctx, r, u, role: list(entries))
+    def state(page, eid):
+        got = states[eid]
+        if isinstance(got, Exception):
+            raise got
+        return got
+    monkeypatch.setattr(_gq, 'mileage_state', state)
+
+
+def _mileage(eid, day='2026-11-05', amount=28000):
+    return _gq.Entry(expense_id=eid, when=_date.fromisoformat(day), amount=amount,
+                     expense_type='Personal Car Mileage', expense_type_code='PCARMILE')
+
+
+TRIP = {'date': '2026-11-05', 'origin': '계양구 (집)', 'destination': '현대자동차 남양 연구소',
+        'distance': '100', 'estimate': '28000'}
+
+
+def test_same_mileage_already_in_report_is_found(monkeypatch):
+    _report(monkeypatch, [_mileage('A4B5'), _mileage('OTHER', day='2026-11-09')],
+            {'A4B5': {'date': '2026-11-05', 'origin': '계양구 (집)', 'destination': '현대자동차 남양 연구소',
+                      'distance': 100, 'amount': 28000}})
+    assert mileage_concur.existing_same_mileage(_ApiPage(), dict(TRIP)) == 'A4B5'
+
+
+def test_same_day_but_other_distance_is_not_a_duplicate(monkeypatch):
+    _report(monkeypatch, [_mileage('A4B5', amount=5600)],
+            {'A4B5': {'origin': '계양구 (집)', 'destination': '현대자동차 남양 연구소', 'distance': 20, 'amount': 5600}})
+    assert mileage_concur.existing_same_mileage(_ApiPage(), dict(TRIP)) is None
+
+
+def test_unreadable_same_day_mileage_is_held_not_created(monkeypatch):
+    _report(monkeypatch, [_mileage('A4B5')], {'A4B5': _gq.GraphQLError('down')})
+    import pytest
+    with pytest.raises(mileage_concur.MileageConcurError, match='중복 여부를'):
+        mileage_concur.existing_same_mileage(_ApiPage(), dict(TRIP))
+
+
+def test_create_one_does_not_create_when_same_mileage_exists(monkeypatch):
+    import pytest
+    monkeypatch.setattr(mileage_concur, 'existing_same_mileage', lambda page, row: 'A4B5')
+    monkeypatch.setattr(mileage_concur, '_create_by_api', lambda *a: (_ for _ in ()).throw(AssertionError('created')))
+    with pytest.raises(mileage_concur.DuplicateMileage, match='이미 같은 마일리지가 있습니다') as caught:
+        mileage_concur.create_one(_ApiPage(), _ApiPage.url, dict(TRIP), None)
+    assert caught.value.expense_id == 'A4B5'
+
+
+def test_duplicate_is_recorded_held_and_the_run_continues(tmp_path, monkeypatch):
+    book = prepared(tmp_path)
+    second = {**book.rows[0], 'id': new_row()['id'], 'date': '2026-09-19'}
+    book.commit_rows(book.rows + [second]); book.save()
+    made = []
+    def create(page, url, row, image):
+        if row['date'] == '2026-09-18':
+            raise mileage_concur.DuplicateMileage('이미 같은 마일리지가 있습니다 (경비 OLD)', 'OLD')
+        made.append(row['id'])
+        return 'NEW'
+    monkeypatch.setattr(mileage_concur, 'create_one', create)
+    monkeypatch.setattr(mileage_concur, '_receipt_state', lambda *a, **k: True)
+    result = mileage_concur.run_in_session(object(), 'https://example/reports/R', tmp_path)
+    assert result == 1 and '만들지 않음 1건' in result.summary
+    rows = {r['date']: r for r in MileageBook(tmp_path).rows}
+    assert rows['2026-09-18']['concur_state'] == 'needs_review'
+    assert rows['2026-09-18']['concur_expense_id'] == 'OLD'
+    assert rows['2026-09-19']['concur_expense_id'] == 'NEW' and len(made) == 1
+    # 다음 실행: 보류한 행도 만든 행도 다시 만들지 않는다
+    monkeypatch.setattr(mileage_concur, 'create_one', lambda *a: (_ for _ in ()).throw(AssertionError('again')))
+    mileage_concur.run_in_session(object(), 'https://example/reports/R', tmp_path)
+
+
+def test_held_mileage_keeps_state_after_vehicle_kind_and_rate_change(tmp_path):
+    """차량 구분·요율이 바뀌어도 Concur 에 만든(보류한) 행의 상태와 경비 ID는 그대로다."""
+    from src.mileage import checked_row
+    book = prepared(tmp_path)
+    row = {**book.rows[0], 'concur_state': 'needs_review', 'concur_expense_id': 'A4B5', 'kind': 'short'}
+    book.commit_rows([row]); book.save()
+    again = checked_row(MileageBook(tmp_path).rows[0])
+    assert again['concur_state'] == 'needs_review' and again['concur_expense_id'] == 'A4B5'
+    assert mileage_concur.status(tmp_path)['pending'] == 0
+
+
+def test_receipt_is_confirmed_by_api_without_reopening_the_report(monkeypatch):
+    _report(monkeypatch, [_gq.Entry(expense_id='NEW', when=None, amount=None, has_receipt=True)], {})
+    class NoScreen(_ApiPage):
+        def goto(self, *a, **k):
+            raise AssertionError('report reopened')
+    assert mileage_concur._receipt_state(NoScreen(), _ApiPage.url, 'NEW') is True
+
+
+def test_receipt_required_notice_is_not_printed_when_map_is_attached(monkeypatch, capsys):
+    monkeypatch.setattr(mileage_concur, 'check_context', lambda *a: None)
+    monkeypatch.delenv('AUTO_CONCUR_NO_GRAPHQL', raising=False)
+    monkeypatch.setattr(_gq, 'create_mileage', lambda page, *a, **k: _gq.Saved(
+        'NEW', False, ('You must attach a receipt image to this expense.', '다른 안내'), ()))
+    monkeypatch.setattr(_gq, 'attach_receipt', lambda *a, **k: 'IMG')
+    assert mileage_concur._create_by_api(_ApiPage(), _ApiPage.url, dict(TRIP, vehicle='V'), 'map.png') == 'NEW'
+    out = capsys.readouterr().out
+    assert 'attach a receipt' not in out and '다른 안내' in out

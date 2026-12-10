@@ -190,3 +190,13 @@ def test_오래된_어긋남은_그대로_비운다(monkeypatch):
     rows = rows_of(('E1', date(2026, 9, 7), 1, True))
     gq.fill_gaps(FakePage(), rows)
     assert rows[0].amount is None
+
+
+def test_같은_빈_값_채움은_한_번만_알린다(monkeypatch, capsys):
+    """해외 결제(빈 금액) 1건이 목록을 읽을 때마다 되풀이돼 마일리지 한 건에 2~4줄씩 찍혔다(2026-12-10)."""
+    serve(monkeypatch, api_of(('E1', date(2026, 9, 7), 40102, True)))
+    for _ in range(3):
+        rows = rows_of(('E1', date(2026, 9, 7), None, True))
+        gq.fill_gaps(FakePage(), rows)
+        assert rows[0].amount == 40102              # 채우기는 매번 한다
+    assert capsys.readouterr().out.count('빈 값 1건을 채웠습니다') == 1

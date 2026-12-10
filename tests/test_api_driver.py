@@ -205,7 +205,82 @@ def test_attendees_put_by_screen_are_checked_on_screen(api, monkeypatch):
     driver.apply_edit(plan)
     assert 'apply_plan' in state.screen
     state.form['comment'] = {'stringValue': '회의'}
-    assert driver.verify_edit(plan) is True and state.screen[-1] == 'verify'
+    looked = []
+    monkeypatch.setattr(Driver, '_screen_attendee_check', lambda self, p: looked.append(p) or True)
+    assert driver.verify_edit(plan) is True and looked == [plan]
+    assert 'verify' not in state.screen        # 유형·목적·코멘트는 API로 대조했다 - 화면 유형 콤보를 다시 열지 않는다
+
+
+# --- 재실행 (2026-12-10): 이전 실행이 API로 참석자까지 저장한 경비 -----------------------------------
+
+def done_meal(state, count, comment='회의'):
+    """이전 실행에서 유형·코멘트·참석자 count 명까지 저장된 경비."""
+    state.form['expenseType'] = {'code': 'MEALS', 'id': 'MEALS', 'listItemValue': 'Business Meals'}
+    state.form['comment'] = {'stringValue': comment}
+    state.entries[0].attendee_count = count
+
+
+def no_attendee_writes(monkeypatch):
+    from src.concur_driver import Driver
+    sent = []
+    monkeypatch.setattr(Driver, '_attendees_by_api', lambda self, plan: sent.append(plan) or '참석자')
+    monkeypatch.setattr(Driver, '_screen_attendee_check', lambda self, plan: sent.append('screen') or True)
+    return sent
+
+
+def test_rerun_completed_attendee_expense_is_already_applied_without_writes(api, monkeypatch):
+    driver, state = api
+    sent = no_attendee_writes(monkeypatch)
+    done_meal(state, 2)
+    plan = fx.Plan(row(), 'MEALS', '내부 직원간 식음료', comment='회의', attendee='me, kim')
+    assert driver.verify_edit(plan) is True
+    assert sent == [] and state.screen == []
+    assert not [c for c in state.calls if isinstance(c, tuple)]   # 저장·첨부 호출 없음
+
+
+def test_rerun_with_changed_comment_saves_fields_by_api_and_keeps_attendees(api, monkeypatch):
+    driver, state = api
+    sent = no_attendee_writes(monkeypatch)
+    done_meal(state, 1, comment='예전')
+    plan = fx.Plan(row(), 'MEALS', '내부 직원간 식음료', comment='회의', attendee='me')
+    assert driver.verify_edit(plan) is False
+    done = driver.apply_edit(plan)
+    assert ('save', {'expenseTypeId': 'MEALS', 'comment': '회의'}) in state.calls
+    assert '참석자 1명 유지' in done
+    assert sent == [] and state.screen == []              # 참석자를 다시 보내거나 화면으로 맞추지 않는다
+    assert driver.verify_edit(plan) is True
+
+
+def test_rerun_with_different_attendee_count_is_held_not_edited_on_screen(api, monkeypatch):
+    driver, state = api
+    sent = no_attendee_writes(monkeypatch)
+    done_meal(state, 3)
+    plan = fx.Plan(row(), 'MEALS', '내부 직원간 식음료', comment='회의', attendee='me')
+    assert driver.verify_edit(plan) is False
+    with pytest.raises(ar.AttachError, match='이미 참석자 3명이 있고 작업지는 1명'):
+        driver.apply_edit(plan)
+    assert sent == [] and state.screen == []
+    assert not [c for c in state.calls if isinstance(c, tuple)]   # 유형·코멘트는 이미 같아 보낼 것이 없다
+
+
+def test_second_run_on_completed_report_is_all_already_applied(api, monkeypatch, tmp_path, capsys):
+    """재실행: 이미 다 된 리포트 → 모든 작업 '이미 반영됨', 쓰기 0건, 화면 0번."""
+    from src.execution import Task, Journal, execute
+    driver, state = api
+    sent = no_attendee_writes(monkeypatch)
+    done_meal(state, 2)
+    state.entries.append(entry(eid='E2', amount=18000))
+    state.entries[1].attendee_count = 0
+    meal = fx.Plan(row(), 'MEALS', '내부 직원간 식음료', comment='회의', attendee='me, kim')
+    transit = fx.Plan(row(expense_id='E2', amount=18000), 'MEALS', '내부 직원간 식음료', comment='회의')
+    tasks = [Task(f'k{i}', p.summary(), lambda p=p: driver.apply_edit(p), lambda p=p: driver.verify_edit(p),
+                  idempotent=True) for i, p in enumerate((meal, transit))]
+    journal = Journal(tmp_path / 'progress.json')
+    assert execute(tasks, journal, lambda: None) == 0
+    out = capsys.readouterr().out
+    assert out.count('이미 반영됨') == 2 and '반영 중' not in out
+    assert sent == [] and state.screen == []
+    assert not [c for c in state.calls if isinstance(c, tuple)]
 
 
 def stay(checkin, checkout, amounts):

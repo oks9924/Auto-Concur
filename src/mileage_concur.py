@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import re
+from decimal import Decimal, InvalidOperation
 
 from playwright.sync_api import Error as PWError, TimeoutError as PWTimeout
 
@@ -33,6 +34,13 @@ class RetryableMileageCreate(MileageConcurError):
 class UncertainMileageCreate(MileageConcurError):
     """The Save action may have reached Concur; automatic recreation is unsafe."""
     def __init__(self, message, expense_id=None):
+        super().__init__(message)
+        self.expense_id = expense_id
+
+
+class DuplicateMileage(MileageConcurError):
+    """The report already has a mileage expense for the same day, distance and route. Nothing was sent."""
+    def __init__(self, message, expense_id):
         super().__init__(message)
         self.expense_id = expense_id
 
@@ -430,8 +438,33 @@ def _report_ids(page, strict=False):
     return {r.expense_id for r in rows if r.expense_id}
 
 
+def _api_has_receipt(page, expense_id):
+    """목록 API 가 이 경비의 영수증을 '있음' 으로 읽으면 True. 그 밖(없음·모름·API 꺼짐)은 None.
+
+    API 의 '있음' 은 이미지가 붙은 것이라 믿을 수 있다. '없음' 은 첨부 직후 늦게 따라오기도 해서
+    (2026-12-09 실측) 화면 목록으로 다시 본다. 그러면 '있음' 인 대부분은 리포트 화면을 다시 열지 않는다.
+    """
+    from . import concur_graphql as gq
+    if page is None or gq.disabled():
+        return None
+    try:
+        report_id, user_id, role = gq.ids(page)
+        for wait in (0, 1500):
+            if wait:
+                page.wait_for_timeout(wait)
+            gq.forget(report_id)
+            found = [e for e in gq.entries(page.context, report_id, user_id, role) if e.expense_id == expense_id]
+            if len(found) == 1 and found[0].has_receipt is True:
+                return True
+    except Exception:
+        return None
+    return None
+
+
 def _receipt_state(page, report_url, expense_id, tries=5):
     """Return True/False only when one report row gives a stable receipt answer."""
+    if _api_has_receipt(page, expense_id) is True:
+        return True
     seen = []
     for attempt in range(tries):
         page.goto(report_url, wait_until='domcontentloaded')
@@ -524,7 +557,9 @@ def _create_by_api(page, report_url, row, map_path):
     if gq.disabled():
         return None
     try:
-        page.goto(report_url, wait_until='domcontentloaded')
+        # 이미 리포트 화면이면 다시 열지 않는다(API 로 만들고 붙이는 동안 화면은 움직이지 않는다).
+        if str(getattr(page, 'url', '')).split('?')[0].rstrip('/') != str(report_url).split('?')[0].rstrip('/'):
+            page.goto(report_url, wait_until='domcontentloaded')
         check_context(page, report_url)
     except Exception as why:
         print(f'    (GraphQL 생성을 쓰지 못해 화면으로 만듭니다: {why})')
@@ -549,18 +584,82 @@ def _create_by_api(page, report_url, row, map_path):
     except Exception as why:
         # 보냈는데 결과를 모른다(create_mileage 는 보내기 전의 실패를 전부 NotSent 로 바꾼다).
         raise UncertainMileageCreate(f'API 마일리지 생성 결과를 확인하지 못했습니다: {why}') from why
-    for line in saved.messages[:3]:
-        print(f'    (Concur: {line})')
+    attached = False
     if map_path:
         try:
             gq.attach_receipt(page, saved.expense_id, map_path)
+            attached = True
         except gq.GraphQLError as why:
             print(f'    (지도 첨부는 못 했습니다: {why})')
+    for line in saved.messages[:3]:
+        if attached and _receipt_required(line):
+            continue  # 만든 직후의 '영수증을 붙이세요' 안내 - 바로 지도 이미지를 붙였으므로 이미 해결됐다
+        print(f'    (Concur: {line})')
     return saved.expense_id
+
+
+def _receipt_required(message):
+    text = str(message or '').casefold()
+    return ('receipt' in text and 'attach' in text) or ('영수증' in text and '첨부' in text)
+
+
+def _same_number(a, b):
+    try:
+        return Decimal(str(a)) == Decimal(str(b))
+    except (InvalidOperation, ValueError, TypeError):
+        return False
+
+
+def _same_place(a, b):
+    return ' '.join(str(a or '').split()).casefold() == ' '.join(str(b or '').split()).casefold()
+
+
+def existing_same_mileage(page, row):
+    """이 리포트에 같은 날·같은 거리(또는 금액)·같은 출발지/도착지의 마일리지가 이미 있으면 그 경비 ID.
+
+    로컬 표의 상태(concur_*)만 믿으면, 그 상태가 사라졌을 때(행을 지우고 다시 만들거나 다른 작업 폴더)
+    같은 마일리지를 또 만든다(2026-12-10 재실행: 11-05 100km 중복 생성). 만들기 전에 Concur 를 본다.
+    같은 날의 마일리지가 있는데 그 값을 읽지 못하면 만들지 않는다(중복보다 보류가 낫다).
+    목록 API 자체가 안 되거나 꺼져 있으면 None(지금까지처럼 진행).
+    """
+    from . import concur_graphql as gq
+    if page is None or gq.disabled():
+        return None
+    day = str(row.get('date') or '')[:10]
+    try:
+        report_id, user_id, role = gq.ids(page)
+        gq.forget(report_id)
+        found = gq.entries(page.context, report_id, user_id, role)
+    except Exception as why:
+        # 목록 API 자체가 안 된다. 그러면 API 생성도 안 되고 화면 경로만 남는다 - 그 길까지 막지는 않는다.
+        # 로컬 표의 상태(확인 필요·완료 행은 다시 만들지 않음)가 1차 방어다.
+        print(f'    (Concur 목록 API로 같은 마일리지가 있는지 확인하지 못했습니다 - 로컬 기록만 보고 진행합니다: {why})')
+        return None
+    for entry in found:
+        if not gq.is_mileage(entry) or not entry.when or entry.when.isoformat() != day:
+            continue
+        try:
+            got = gq.mileage_state(page, entry.expense_id)
+        except Exception as why:
+            raise MileageConcurError(f'같은 날({day})의 마일리지 {entry.expense_id[:8]} 를 읽지 못해 중복 여부를 '
+                                     f'모릅니다 - 만들지 않았습니다: {why}') from why
+        distance = got.get('distance')
+        amount = got.get('amount') if got.get('amount') is not None else entry.amount
+        same_size = ((distance is not None and _same_number(distance, row.get('distance')))
+                     or (distance is None and amount is not None and _same_number(amount, row.get('estimate'))))
+        route = [(got.get(k), row.get(k)) for k in ('origin', 'destination')]
+        same_route = all(theirs is None or _same_place(theirs, mine) for theirs, mine in route)
+        if same_size and same_route:
+            return entry.expense_id
+    return None
 
 
 def create_one(page, report_url, row, map_path, before_ids=None):
     """Create exactly one mileage expense and prove one new report id appeared."""
+    same = existing_same_mileage(page, row)
+    if same:
+        raise DuplicateMileage(f'이미 같은 마일리지가 있습니다 (경비 {same}) - 새로 만들지 않았습니다. '
+                               'Concur에서 확인해 주세요', same)
     made = _create_by_api(page, report_url, row, map_path)
     if made:
         return made
@@ -614,7 +713,7 @@ def run_in_session(page, report_url, folder: Path, apply=True, limit=None):
         print(summary)
         return RunResult(0, summary)
 
-    created = 0
+    created = duplicates = 0
     for n, local_id in enumerate(pending_ids, 1):
         # Reload by stable local id after every save; save() replaces validated dicts.
         current = next((r for r in book.rows if r.get('id') == local_id), None)
@@ -729,6 +828,18 @@ def run_in_session(page, report_url, folder: Path, apply=True, limit=None):
             print('  ' + summary)
             print('  ' + str(exc))
             return RunResult(1, summary)
+        except DuplicateMileage as exc:
+            # 아무것도 보내지 않았다. 그 경비를 이 행의 것으로 기록하고 다음 행으로 간다 - 다시 만들지 않는다.
+            current['concur_state'] = 'needs_review'
+            current['concur_stage'] = 'existing_same'
+            current['concur_note'] = str(exc)
+            current['concur_expense_id'] = exc.expense_id
+            current.pop('concur_draft_id', None)
+            book.rows = book.validate_rows(book.rows)
+            book.save()
+            duplicates += 1
+            print('  ' + str(exc))
+            continue
         except UncertainMileageCreate as exc:
             current['concur_state'] = 'needs_review'
             current['concur_stage'] = 'save_attempted'
@@ -793,9 +904,10 @@ def run_in_session(page, report_url, folder: Path, apply=True, limit=None):
         return RunResult(1, '마일리지 경비 생성 완료 · 영수증 확인 필요 1건')
 
     summary = (f'마일리지 경비·영수증 확인 {created}건 · 기존 완료 {info["verified"]}건'
+               + (f' · 이미 같은 마일리지가 있어 만들지 않음 {duplicates}건' if duplicates else '')
                + (f' · 기존 확인 필요 {info["needs_review"]}건' if info['needs_review'] else ''))
     print(summary)
-    return RunResult(int(bool(info['needs_review'])), summary)
+    return RunResult(int(bool(info['needs_review'] or duplicates)), summary)
 
 
 def run(folder: Path, apply=True, limit=None):

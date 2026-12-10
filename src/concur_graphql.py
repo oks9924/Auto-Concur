@@ -158,6 +158,7 @@ class Entry:
     vendor: str = ''
     expense_type: str = ''
     has_receipt: bool | None = None
+    expense_type_code: str = ''
     has_itemizations: bool | None = None
     parent_expense_id: str | None = None
     receipt_image_id: str = ''
@@ -231,6 +232,7 @@ def entries(ctx, report_id: str, user_id: str, context_role: str) -> list[Entry]
             when=when, amount=amount,
             vendor=(summary.get('vendor') or {}).get('description') or '',
             expense_type=(summary.get('expenseType') or {}).get('name') or '',
+            expense_type_code=str((summary.get('expenseType') or {}).get('code') or ''),
             has_receipt=meta.get('hasReceiptImage'),
             has_itemizations=meta.get('hasItemizations'),
             parent_expense_id=summary.get('parentExpenseId'),
@@ -393,9 +395,13 @@ def _fill(page, rows: list) -> list:
                 # 어느 쪽도 고르지 않는다. 비우면 대상별 보류가 받아 간다.
                 setattr(row, attribute, None)
                 clashed.append(f'{row.expense_id[:8]} {what}: 화면 {mine} / GraphQL {theirs}')
-    if filled:
-        print(f'  (GraphQL이 화면의 빈 값 {len(filled)}건을 채웠습니다: '
-              + ', '.join(filled[:6]) + (' ...' if len(filled) > 6 else '') + ')')
+    # 같은 경비의 같은 칸은 한 실행에 한 번만 알린다. 목록을 읽을 때마다 같은 해외 결제(빈 금액)가
+    # 되풀이돼 마일리지 한 건에 2~4줄씩 찍혔다(2026-12-10 실측).
+    fresh = [x for x in filled if 'filled:' + x not in _TOLD]
+    _TOLD.update('filled:' + x for x in fresh)
+    if fresh:
+        print(f'  (GraphQL이 화면의 빈 값 {len(fresh)}건을 채웠습니다: '
+              + ', '.join(fresh[:6]) + (' ...' if len(fresh) > 6 else '') + ')')
     if settled:
         _say_once('settling', '  (방금 쓴 값이라 GraphQL이 아직 못 따라왔습니다 — 화면 값을 씁니다: '
                   + ', '.join(sorted(set(settled))[:4]) + ')')
@@ -1773,6 +1779,17 @@ def _readback(page, expense_id: str, report_id: str, user_id: str, role: str) ->
             'distance': get('totalDistance', 'integerValue'),
             'passengers': get('passengerCount', 'integerValue'),
             'amount': amount}
+
+
+def mileage_state(page, expense_id: str) -> dict:
+    """이미 있는 마일리지 경비의 날짜·출발지·도착지·거리·금액(읽은 것만). 중복 생성 확인에 쓴다. 읽기만 한다."""
+    report_id, user_id, role = ids(page)
+    return _readback(page, expense_id, report_id, user_id, role)
+
+
+def is_mileage(entry: Entry) -> bool:
+    """목록의 경비가 자동차 마일리지인가(유형 코드 PCARMILE 또는 마일리지 유형 이름)."""
+    return entry.expense_type_code == 'PCARMILE' or (entry.expense_type or '').strip() in MILEAGE_TYPE_NAMES
 
 
 # 서버가 문서·변수를 실행 전에 거절했다는 표시(Apollo 계열). 이때는 mutation 이 실행되지 않는다.

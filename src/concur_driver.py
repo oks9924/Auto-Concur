@@ -147,6 +147,19 @@ class Driver:
         self.guard()
         ui.wait_condition(self.page, amount_check_js(), '저장된 경비 금액 확인', str(row.amount))
 
+    def _screen_attendee_check(self, plan) -> bool:
+        """참석자 창을 열어 이름이 작업지와 같은지 본다(읽기만). 끝나면 경비 상세로 돌아온다."""
+        page = self.page
+        page.goto(ar.expense_url(self.report_url, plan.row.expense_id) + '?modal=attendees&context=entry',
+                  wait_until='domcontentloaded')
+        ui.wait_condition(page, fx.ATTENDEE_COMBO_READY_JS, '저장된 참석자 조회')
+        names, wanted = fx._attendee_names(page), fx.parse_attendees(plan.attendee)
+        same = (bool(names) and len(names) == len(wanted) and
+                all(any(fx.name_matches(q, n) for n in names) for q in wanted))
+        page.goto(ar.expense_url(self.report_url, plan.row.expense_id), wait_until='domcontentloaded')
+        ui.wait_condition(page, amount_check_js(), '경비 상세 복귀', str(plan.row.amount))
+        return same
+
     def verify_edit(self, plan):
         page = self.page
         self.guard()
@@ -186,14 +199,7 @@ class Driver:
                 value = page.evaluate('(s) => document.querySelector(s)?.value ?? null', fx.DATE_RANGE_FIELD)
                 checks.append(None if value is None else range_matches(value, lodging.checkin, lodging.checkout, page.get_attribute(fx.DATE_RANGE_FIELD, 'placeholder') or ''))
         if plan.attendee:
-            page.goto(ar.expense_url(self.report_url, plan.row.expense_id) + '?modal=attendees&context=entry',
-                      wait_until='domcontentloaded')
-            ui.wait_condition(page, fx.ATTENDEE_COMBO_READY_JS, '저장된 참석자 조회')
-            names, wanted = fx._attendee_names(page), fx.parse_attendees(plan.attendee)
-            checks.append(bool(names) and len(names) == len(wanted) and
-                          all(any(fx.name_matches(q, n) for n in names) for q in wanted))
-            page.goto(ar.expense_url(self.report_url, plan.row.expense_id), wait_until='domcontentloaded')
-            ui.wait_condition(page, amount_check_js(), '경비 상세 복귀', str(plan.row.amount))
+            checks.append(self._screen_attendee_check(plan))
         if lodging and lodging.nights:
             fx._open_tab(page, fx.TAB_ITEMIZATION, '저장된 명세 조회')
             state = page.evaluate(fx.ITEMIZATION_STATE_JS)

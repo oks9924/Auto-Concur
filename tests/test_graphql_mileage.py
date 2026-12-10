@@ -704,7 +704,8 @@ def test_흐름_검증_거절인데_목록이_바뀌면_보류한다(monkeypatch
     monkeypatch.setattr(mc, 'check_context', lambda *a: None)
     went = screen_spy(monkeypatch, mc)
     page = FlowPage(replies(SaveNewExpenseEntry=refused(errors=[VALIDATION]),
-                            GetExistingExpenseEntries=listings(listing('OLD1'), listing('OLD1', 'NEW9'))))
+                            GetExistingExpenseEntries=listings(listing('OLD1'), listing('OLD1'),  # 중복 확인, 저장 전
+                                                                   listing('OLD1', 'NEW9'))))
     with pytest.raises(mc.UncertainMileageCreate):
         mc.create_one(page, URL, dict(ROW), None)
     assert went == []

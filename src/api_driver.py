@@ -52,6 +52,12 @@ def _form_value(field: dict) -> tuple[str, set[str]]:
     return text, codes
 
 
+def planned_attendees(plan) -> int:
+    """작업지가 정한 참석자 인원(같은 이름은 한 번)."""
+    from . import fix_expenses as fx
+    return len(dict.fromkeys(fx.parse_attendees(plan.attendee)))
+
+
 class ApiDetailDriver(DetailDriver):
     """DetailDriver 와 같은 약속(inspect·receipt_row·receipt_present·attach·apply_edit·
     verify_edit)을 API로 지킨다. 이 경로에서 실패하면 부모(화면) 방법으로 넘어간다."""
@@ -61,6 +67,7 @@ class ApiDetailDriver(DetailDriver):
         self._attached: dict[str, str] = {}   # 경비 ID -> 이번 실행에서 붙인 이미지 ID
         self._attendees: dict[str, int] = {}  # 경비 ID -> 이번 실행에서 API로 저장한 참석자 수
         self._screen_attendees: set[str] = set()  # 참석자를 화면 경로로 넣은 경비
+        self._uncertain_attendees: set[str] = set()  # 이번 실행에서 보냈는데 결과를 모르는 경비 - 인원으로 완료 처리하지 않는다
         self.saved_attendees = None
         self.fallbacks = 0                    # 화면으로 넘어간 횟수 (로그용)
 
@@ -80,7 +87,15 @@ class ApiDetailDriver(DetailDriver):
         matches = [e for e in found if e.expense_id == expense_id]
         if len(matches) != 1:
             raise gq.NotSent(f'목록 API에서 경비 {expense_id[:8]} 를 하나로 찾지 못했습니다')
+        self._last_entry = matches[0]  # 바로 뒤의 판단(참석자 수 등)이 같은 읽기를 쓴다 - 다시 묻지 않는다
         return matches[0]
+
+    def _fresh_entry(self, expense_id: str) -> gq.Entry:
+        """방금(_same_expense 에서) 읽은 이 경비의 목록 값. 없으면 새로 읽는다."""
+        last = getattr(self, '_last_entry', None)
+        if last is not None and last.expense_id == expense_id:
+            return last
+        return self._entry(expense_id)
 
     def _fallback(self, why) -> None:
         self.fallbacks += 1
@@ -182,6 +197,10 @@ class ApiDetailDriver(DetailDriver):
             raise ar.AttachError('이 경비 유형은 참석자 입력란이 없습니다')
         if plan.lodging:
             return self._apply_lodging(plan)
+        if plan.attendee:
+            kept = self._keep_existing_attendees(plan)
+            if kept is not None:
+                return kept
         # 유형·목적·코멘트·참석자는 API. 보내기 전에 막히면 Driver 가 화면으로 넘긴다.
         self.saved_attendees = None
         try:
@@ -191,6 +210,7 @@ class ApiDetailDriver(DetailDriver):
                 # 보냈는지·맞게 됐는지 모른다. 이번 실행의 확인은 '아직 안 됨' 으로 두어 확인 필요로 남긴다.
                 self._attendees.pop(plan.row.expense_id, None)
                 self._screen_attendees.discard(plan.row.expense_id)
+                self._uncertain_attendees.add(plan.row.expense_id)
             raise
         if plan.attendee:
             if self.saved_attendees is None:
@@ -199,6 +219,43 @@ class ApiDetailDriver(DetailDriver):
                 self._attendees[plan.row.expense_id] = self.saved_attendees
                 self._screen_attendees.discard(plan.row.expense_id)
         return done
+
+    def _keep_existing_attendees(self, plan):
+        """이미 참석자가 있는 경비. 참석자는 다시 저장하지 않는다. 처리했으면 알림 문구, 아니면 None.
+
+        `saveAttendeesLegacy` 는 명단을 통째로 바꾸고, 지금 명단의 이름은 API 로 읽을 수 없다
+        (`Attendee.GetAttendeesForProdCode` 는 화면 없이 못 부른다). 그래서 전에는 참석자가 1명이라도
+        있으면 화면으로 넘어가 경비마다 상세·참석자 창을 열었다(2026-12-10 재실행: 14건 × 36초,
+        저장 뒤 화면 확인은 '유형 확인' 을 못 눌러 전부 보류).
+
+        - 지금 인원 = 작업지 인원: 참석자는 그대로 둔다(이름은 대조하지 못했다). 유형·목적·코멘트만
+          API 로 맞춘다. 결과 확인은 그 인원으로 한다.
+        - 지금 인원 ≠ 작업지 인원(0명 아님): 화면에서 지우고 넣지 않는다. 유형·목적·코멘트만 맞추고
+          참석자는 사람이 보도록 보류한다.
+        - 0명이거나 못 읽었으면 None - 지금처럼 API 로 저장한다(0명일 때만 보낸다).
+        """
+        eid = plan.row.expense_id
+        count = self._fresh_entry(eid).attendee_count
+        if not count:
+            return None
+        wanted = planned_attendees(plan)
+        rest = replace(plan, attendee='')
+        done = ''
+        if Driver._fields_only(rest):
+            try:
+                same = self._form_checks(rest)
+            except gq.GraphQLError:
+                same = None
+            if not (same and all(value is True for value in same)):  # 이미 같은 값은 다시 보내지 않는다
+                done = Driver.apply_edit(self, rest)
+        if count == wanted:
+            self._attendees[eid] = count
+            self._screen_attendees.discard(eid)
+            return ', '.join(x for x in (done, f'참석자 {count}명 유지') if x)
+        raise ar.AttachError(
+            f'이미 참석자 {count}명이 있고 작업지는 {wanted}명입니다 - 참석자 명단은 통째로 바뀌는 저장이라 '
+            '자동으로 맞추지 않았습니다. Concur에서 참석자를 직접 확인해 주세요'
+            + (f' (나머지는 반영: {done})' if done else ''))
 
     def _apply_lodging(self, plan):
         """숙박비를 API로: ① 유형·코멘트 ② 날짜·숙박위치·채널 ③ 항목별 명세(없을 때만).
@@ -371,14 +428,23 @@ class ApiDetailDriver(DetailDriver):
             checks.append(True)
         if plan.attendee:
             if eid in self._screen_attendees:
-                return super().verify_edit(plan)  # 화면으로 넣은 참석자는 화면으로 확인
-            saved = self._attendees.get(eid)
-            if saved is None:
-                # 이번 실행에서 API로 보낸 적이 없다. 명단은 통째로 교체되므로 다시 보내도
-                # 결과가 같다 - '아직 안 됨' 으로 두고 저장하게 한다.
-                return False
-            count = self._entry(eid).attendee_count
-            checks.append(None if count is None else count == saved)
+                # 화면으로 넣은 참석자만 화면(참석자 창)으로 확인한다. 유형·목적·코멘트는 위에서 API로
+                # 이미 대조했다 - 화면에서 다시 유형 콤보를 열지 않는다(2026-12-10: '유형 확인' 대상 없음).
+                checks.append(self._screen_attendee_check(plan))
+            else:
+                count = self._fresh_entry(eid).attendee_count
+                saved = self._attendees.get(eid)
+                if saved is not None:
+                    checks.append(None if count is None else count == saved)
+                elif eid in self._uncertain_attendees:
+                    return False  # 이번 실행에서 보낸 결과를 모른다 - 인원이 맞아 보여도 확인 필요로 남긴다
+                elif not count:
+                    # 0명이거나 못 읽었다. '아직 안 됨' 으로 두고 저장하게 한다(0명일 때만 API가 보낸다).
+                    return False
+                else:
+                    # 이전 실행에서 저장된 참석자. 이름은 API로 읽을 수 없어 인원으로 본다 -
+                    # 재실행에서 경비를 화면으로 열지 않고 '이미 반영됨' 을 판단한다(2026-12-10).
+                    checks.append(count == planned_attendees(plan))
         if any(value is False for value in checks):
             return False
         return None if any(value is None for value in checks) else True
