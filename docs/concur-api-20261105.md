@@ -621,3 +621,41 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
   - 리포트 상태는 우리 질의로 읽힌다(`meta.isSubmitted=false`, approvalStatus "Not Submitted").
   - 리포트 경비유형 43개의 참석자 설정 네 가지는 유형 사이에 차이가 없다 - 어느 유형에 참석자가
     보이는지는 이 값으로 알 수 없다.
+
+- **2026-12-10 네 번째 조사(fbd4701 + aac53ec): `attendeesLinkAccessMode` 가설은 틀렸다.**
+  - 사용자가 시험 자료를 만들었다. 참석자가 2명 든 "Business Meals (Staff Only) (taxable)" 경비
+    (`attendeeCount=2`, `hasAttendees=True`)도 `attendeesLinkAccessMode` 는 **"HIDDEN"** 이었다. 모든
+    유형이 HIDDEN 이다. 이 값은 '참석자 UI 가 없다'는 뜻이 아니다. **위 세 번째 조사의 해석은 버린다.**
+  - **진짜 신호는 폼의 칸이다.** Business Meals 폼에는
+    `{id: attendees, label: Attendees, control: TEXT_AREA, dataType: STRING, isRequired: true}` 와
+    `businessPurpose`(필수) 가 있다. Individual Meals·Parking·Public Transport·Hotel·Personal Car
+    Mileage 폼에는 `attendees` 칸이 없다. `showAttendeeField=True` 면 그 칸이 두 번째로 올라올 뿐
+    목록은 같다.
+    → 실제 경로의 보류는 '폼을 읽었고 `attendees` 칸이 없을 때'로 바꿨다(2e9a196). fbd4701 의
+    HIDDEN 보류는 Business Meals 의 참석자 입력을 막는 회귀였다.
+    → 조사는 폼에 `attendees` 칸이 있는 경비를 고르고, 참석자가 든 경비에서 그 칸의 값이 어떤
+    꼴인지 남긴다(`forms.*.attendees_field`) - 그 값이 참석자 키·이름을 싣고 있으면 읽는 길이 된다.
+  - **숙박.** 2박·2줄로 나눈 Hotel 이 목록 질의에서는 `children 0` 이다 - 목록은 명세 자식 행을 주지
+    않는다. 화면은 `GetExistingExpenseEntry` 의 `entry.itemizations` 와 `travel` 로 읽는다 → 조사의
+    `lodging` 절이 그 길로 읽어 박 수·합계와 맞는지 남긴다(선택 모양은 추정이라 하나씩 시험한다).
+    실제 경로는 목록의 `meta.hasItemizations` 로만 '명세가 있는가'를 본다 - 자식 행 목록에 기대지 않으므로
+    이 문제와 무관하다. 다만 **자식 행의 수·합계는 검증하지 않는다.**
+    폼: `hotelCheckinDate`/`hotelCheckoutDate`(DATE_EDIT), `custom10` "Accommodation Location"
+    (Domestic/International), `custom16` "Booking channel"("Concur (HRS)"/"Others").
+    `_apply_lodging` 이 보내는 칸 ID 와 채널 이름은 맞는다. **숙박 위치 이름만 어긋났다** - 설정의 기본
+    목록은 국내/해외인데 이 화면의 선택지는 Domestic/International 이라 유일하게 고르지 못하고 화면
+    경로로 넘어갔을 것이다 → `lodging_fields` 가 같은 뜻의 이름으로 한 번 더 찾는다.
+  - **마일리지.** Personal Car Mileage 의 (기존 경비) 폼: `passengerCount` "Number of Passengers"
+    (INTEGER, 필수), `businessDistance`, `personalDistance`, `totalDistance`, `carKey` "Vehicle ID"
+    (PICK_LIST, 선택지 2개), `fromLocation`, `toLocation`, `odometerStart`/`odometerEnd`(필수지만
+    손으로 만든 경비에서는 null), `routeId`.
+    우리 `create_mileage` 가 보내는 키는 `vehicleId`, `startLocation`, `endLocation`,
+    `totalDistance`, `passengerCount` 다(2026-11-05 에 화면의 SaveNewExpenseEntry 에서 본 키).
+    **기존 경비 폼의 칸 ID 와 이름이 다르다**(`carKey`↔`vehicleId`, `fromLocation`↔`startLocation`,
+    `toLocation`↔`endLocation`). 만들 때의 입력 키와 폼의 칸 ID 가 원래 다른 것인지, 우리가 틀린 것인지는
+    이 자료만으로는 알 수 없다 - 고치지 않았다.
+    `create_mileage` 는 `GetNewExpenseEntry`(새 경비 폼)에 기대는데 이 계정에서 그 질의가 HTTP 400 이다.
+    그래서 **이 계정에서는 API 로 마일리지를 만들지 못하고 화면 경로로 넘어간다**(`_create_by_api` 가
+    보내기 전의 실패를 받아 화면으로 돌린다 - 막히지는 않는다). 화면 경로는 차량을 `popper-carKey` 로
+    고르므로 `carKey` 와 맞는다.
+  - 해외 통화 경비는 여전히 없다.

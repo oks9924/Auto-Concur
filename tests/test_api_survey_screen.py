@@ -152,7 +152,8 @@ def test_allocation_link_is_never_clicked(screen):
 
 @pytest.mark.parametrize('button, what', [
     ('<button onclick="openAllocate()">참석자 (0)</button>', '참석자 버튼(글자)'),
-    ('<button aria-label="Attendees" onclick="openAllocate()">+</button>', '참석자 버튼(aria-label)'),
+    ('<button aria-label="Attendees" onclick="openAllocate()">+</button>', '폼의 참석자 칸(라벨)'),
+    ('<button aria-label="Open attendees list" onclick="openAllocate()">+</button>', '참석자 버튼(aria-label)'),
     ('<a data-nuiexp="exp-attendees-link" href="javascript:void 0" onclick="openAllocate()">View</a>', '참석자 훅(data-nuiexp)'),
 ])
 def test_attendee_link_opens_a_panel_with_a_name_search(screen, button, what):
@@ -161,6 +162,27 @@ def test_attendee_link_opens_a_panel_with_a_name_search(screen, button, what):
     box = watch(show(FORM % button, ALLOCATE_HINT='이름 또는 이메일 검색'))['search_box']
     assert typed_into(notes) == ['alloc'] and 'toolbar-allocate' not in notes
     assert box['typed'] and box['route'] == what and box['panel'] == 'new' and box['openers_tried'] == [what]
+
+
+@pytest.mark.parametrize('field, what', [
+    ('<textarea id="attendees" name="attendees" onclick="openAllocate()"></textarea>', '폼의 참석자 칸(id attendees)'),
+    ('<label for="att">Attendees *</label><textarea id="att" onclick="openAllocate()"></textarea>', '폼의 참석자 칸(라벨)'),
+])
+def test_form_attendees_field_is_clicked_but_never_typed_into(screen, field, what):
+    """네 번째 실측: 폼에 Attendees 칸(TEXT_AREA)이 있다. 그 칸은 누르기만 하고, 새로 뜬 창의 이름 검색에만 친다."""
+    show, notes = screen
+    out = watch(show(FORM % field, ALLOCATE_HINT='이름 또는 이메일 검색'))
+    box = out['search_box']
+    assert typed_into(notes) == ['alloc']                                   # 폼의 칸(attendees/att)에는 치지 않았다
+    assert box['typed'] and box['route'] == what and box['panel'] == 'new'
+    assert out['leaving']['form_changed'] is False
+
+
+def test_form_attendees_field_that_opens_nothing_is_left_alone(screen):
+    show, notes = screen
+    out = watch(show(FORM % '<textarea id="attendees" name="attendees"></textarea>'))
+    assert notes == [] and out['search_box']['found'] is False
+    assert out['search_box']['openers_tried'] == ['폼의 참석자 칸(id attendees)'] and out['leaving']['form_changed'] is False
 
 
 def test_new_panel_without_a_name_search_is_not_typed_into(screen):

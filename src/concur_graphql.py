@@ -1166,6 +1166,10 @@ def list_choice(fields: list[dict], field_id: str, label: str) -> str:
     return hit[0]['id']
 
 
+LOCATION_ALIASES = {'국내': 'Domestic', '해외': 'International',
+                    'domestic': '국내', 'international': '해외'}
+
+
 def lodging_fields(page, expense_id: str, checkin, checkout,
                    location: str = '', channel: str = '') -> dict:
     """숙박 상세에 넣을 `fields`. 하나라도 못 고르면 멈춘다 - 반만 넣지 않는다."""
@@ -1179,7 +1183,15 @@ def lodging_fields(page, expense_id: str, checkin, checkout,
         for field_id, label in (('custom10', location), ('custom16', channel)):
             if not label:
                 continue
-            chosen = list_choice(fields, field_id, label)
+            try:
+                chosen = list_choice(fields, field_id, label)
+            except NotSent:
+                # 영어 화면에서는 숙박 위치 선택지가 Domestic/International 로 온다(2026-12-10 실측).
+                # 설정의 기본 목록은 국내/해외라서 이름이 안 맞았다. 같은 뜻의 이름으로 한 번 더 찾는다.
+                other = LOCATION_ALIASES.get(label.strip().casefold()) if field_id == 'custom10' else None
+                if not other:
+                    raise
+                chosen = list_choice(fields, field_id, other)
             wanted[field_id] = {'listItemId': chosen, 'value': chosen}
     if not wanted:
         raise NotSent('숙박 상세에 넣을 값이 없습니다')

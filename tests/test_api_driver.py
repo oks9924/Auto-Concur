@@ -412,3 +412,20 @@ def test_type_changing_plan_is_not_checked_for_attendee_field(api, monkeypatch):
     del state.form['attendees']
     driver.apply_edit(fx.Plan(row(), '01182', '내부 직원간 식음료', comment='회의', attendee='me'))
     assert 'attendees' in state.calls
+
+
+def test_lodging_location_matches_english_option_names(monkeypatch):
+    """실측(영어 화면): 숙박 위치 선택지가 Domestic/International 이다. 설정의 국내/해외와 같은 뜻으로 고른다."""
+    fields = [{'id': 'custom10', 'label': 'Accommodation Location',
+               'options': [{'id': 'D1', 'value': 'Domestic'}, {'id': 'I1', 'value': 'International'}]},
+              {'id': 'custom16', 'label': 'Booking channel',
+               'options': [{'id': 'H1', 'value': 'Concur (HRS)'}, {'id': 'O1', 'value': 'Others'}]}]
+    monkeypatch.setattr(gq, 'existing_form_fields', lambda page, eid: fields)
+    got = gq.lodging_fields(None, 'E1', DAY, DAY, '국내', 'Others')
+    assert got['custom10'] == {'listItemId': 'D1', 'value': 'D1'} and got['custom16'] == {'listItemId': 'O1', 'value': 'O1'}
+    assert gq.lodging_fields(None, 'E1', None, None, '해외')['custom10']['value'] == 'I1'
+    assert gq.lodging_fields(None, 'E1', None, None, 'International')['custom10']['value'] == 'I1'
+    with pytest.raises(gq.NotSent):
+        gq.lodging_fields(None, 'E1', None, None, '화성')            # 모르는 이름은 여전히 멈춘다
+    with pytest.raises(gq.NotSent):
+        gq.lodging_fields(None, 'E1', None, None, '', '국내')        # 채널에는 그 바꿔 읽기를 쓰지 않는다

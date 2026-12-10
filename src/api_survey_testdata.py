@@ -4,7 +4,7 @@
 것이 둘 있다(2026-12-10 실측: 18건 모두 참석자 0명, 통화는 KRW 뿐).
 
   1. 참석자가 들어간 경비가 없다 -> 이미 들어간 참석자를 API 로 읽는 방법을 볼 수 없다.
-     참석자 링크가 보이는(attendeesLinkAccessMode 가 HIDDEN 이 아닌) 경비 한 건의 참석자 창에서 기본 참석자 첫 항목을 검색해 **유일하게 맞을 때만**
+     폼에 참석자 칸(attendees)이 있는 경비 한 건의 참석자 창에서 기본 참석자 첫 항목을 검색해 **유일하게 맞을 때만**
      추가·저장한다(화면 조작, 예전 화면 경로의 셀렉터). 그 뒤 창을 다시 열어 읽기 호출을 기록한다.
      조사와 같은 엄격한 확인을 쓴다: 확인된 참석자 창 안에서만 치고 고르고, 저장 버튼도 그 창
      안의 것만 누른다. 경비 상세 폼의 값이 하나라도 바뀌었으면 저장하지 않고 나온다
@@ -103,10 +103,10 @@ def plan_attendee(survey) -> dict:
     tops = _tops(survey.entries)
     if any(s.has_attendees(e) for e in tops):
         return {'needed': False, 'reason': '참석자가 들어간 경비가 이미 있습니다'}
-    # 참석자 링크가 보이는 경비여야 한다. HIDDEN 인 유형에는 참석자 UI 가 없다(2026-12-10 실측).
-    expense, _, modes = survey.pick_visible()
+    # 폼에 참석자 칸(attendees)이 있는 경비여야 한다. 없는 유형에는 넣을 자리가 없다(2026-12-10 실측).
+    expense, _, fields = survey.pick_with_attendee_field()
     if expense is None:
-        return {'needed': True, 'ready': False, 'reason': s.NO_VISIBLE_LINK, 'access_modes': modes,
+        return {'needed': True, 'ready': False, 'reason': s.NO_ATTENDEE_FIELD, 'attendees_field_by_type': fields,
                 'manual_steps': list(s.PREP_STEPS)}
     who = fe.parse_attendees(str(survey.cfg.get('attendee_default') or ''))
     if not who:

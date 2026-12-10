@@ -135,7 +135,9 @@ class Concur:
         self.rows, self.our_search_works = list(rows), our_search_works
         self.submitted, self.page_says_submitted = submitted, None      # None: 우리 질의가 거부된다
         self.search_name, self.search_doc = 'GetAttendeesByPredictiveSearch', PAGE_SEARCH
-        self.link_mode = lambda expense_id: 'RW'                    # attendeesLinkAccessMode
+        self.link_mode = lambda expense_id: 'HIDDEN'                # 실측: 모든 유형이 HIDDEN 이다
+        self.has_field = lambda expense_id: True                    # 폼에 attendees 칸이 있는가
+        self.itemizations = None                                    # 숙박 명세 자식 행
         self.posts, self.clicked, self.typed, self.visited, self.handlers, self.keys = [], [], [], [], {}, []
         self.saved_attendee = self.option_picked = False
         self.context = SimpleNamespace(request=SimpleNamespace(post=self.post))
@@ -211,10 +213,26 @@ class Concur:
     # --- API
     def call(self, ctx, name, query, variables):
         if name == 'GetExistingExpenseEntry':
+            eid = variables['expenseIdAsID']
+            fields = [
+                {'id': 'comment', 'label': '코멘트', 'value': {'__typename': 'StringValue', 'stringValue': '비밀 코멘트'}},
+                {'id': 'custom10', 'label': '숙박 위치', 'options': [{'id': '1', 'value': '국내'}]}]
+            if self.has_field(eid):
+                count = next((r['summary'].get('attendeeCount') for r in self.rows if r['expenseId'] == eid), 0)
+                fields.append({'id': 'attendees', 'label': 'Attendees', 'control': 'TEXT_AREA', 'dataType': 'STRING',
+                               'isRequired': True, 'value': {'__typename': 'StringValue', 'stringValue':
+                                                             '; '.join(['Hong Gildong', 'Kim Chulsoo'][:count or 0])}})
             return {'existingExpenseForm': {'mainForm': {
-                'attendeesLinkAccessMode': self.link_mode(variables['expenseIdAsID']), 'fields': [
-                {'id': 'comment', 'label': '코멘트', 'value': {'stringValue': '비밀 코멘트'}},
-                {'id': 'custom10', 'label': '숙박 위치', 'options': [{'id': '1', 'value': '국내'}]}]}}}
+                'attendeesLinkAccessMode': self.link_mode(eid), 'fields': fields}}}
+        if name == 'SurveyExpenseEntry':
+            if 'itemizations' in query:
+                if self.itemizations is None:
+                    raise gq.GraphQLError('SurveyExpenseEntry 호출이 HTTP 400 를 받았습니다')
+                return {'existingExpenseForm': {'entry': {'itemizations': self.itemizations}}}
+            if query.count('travel') and 'entry { travel' not in query:
+                raise gq.GraphQLError('Cannot query field travel')
+            return {'existingExpenseForm': {'entry': {'travel': {
+                'hotelCheckinDate': '2026-11-20', 'hotelCheckoutDate': '2026-11-22'}}}}
         if name == 'GetAttendeesByPredictiveSearch':
             if query == gq.SEARCH_ATTENDEES and not self.our_search_works:
                 raise gq.GraphQLError(f'{name} 호출이 HTTP 400 를 받았습니다 — An error occurred {variables["searchTerms"]}')
@@ -270,8 +288,8 @@ def test_full_run_against_fake_concur(monkeypatch):
     assert out['forms']['01182 · 내부 직원간 식음료']['showAttendeeField=True'][1]['option_labels'] == ['국내']
     assert out['attendee_search']['people'][0]['picked_uniquely'] is True
     screen = out['attendee_screen_calls']
-    assert screen['expense']['picked_by'] == '참석자 있음 + 참석자 링크 보임(RW)'
-    assert screen['access_modes'] == {'01182 · 내부 직원간 식음료': 'RW'}
+    assert screen['expense']['picked_by'] == '참석자 있음 + 폼에 참석자 칸 있음'
+    assert screen['attendees_field_by_type'] == {'01182 · 내부 직원간 식음료': True}
     assert page.typed == ['gildong.hong'] and td.SAVE_IN_PANEL not in page.clicked    # 치기만 하고 저장하지 않는다
     assert page.visited[-1] == URL
     box = dict(screen['search_box'])
@@ -326,35 +344,78 @@ def test_screen_calls_survive_when_search_box_is_missing(monkeypatch):
     assert out['test_data']['attendee']['reason'] == '설정에 기본 참석자가 없습니다'
 
 
-def test_no_screen_route_when_every_attendee_link_is_hidden(monkeypatch, capsys):
-    """세 번째 실측: 리포트의 유형이 모두 HIDDEN 이었다. 그런 경비에는 참석자 UI 가 없으니 열지 않는다."""
+def test_no_screen_route_when_no_form_has_an_attendees_field(monkeypatch, capsys):
+    """참석자 칸이 없는 유형에는 넣을 자리가 없다. 그런 경비뿐이면 화면을 열지 않고 준비 순서를 알려 준다."""
     page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals'), entry('P1', 'OTHER', 'Parking')])
-    page.link_mode = lambda expense_id: 'HIDDEN'
+    page.has_field = lambda expense_id: False
     monkeypatch.setattr(console, 'confirm_action', lambda *a: pytest.fail('물을 것이 없다'))
     out = run(page)
     screen = out['attendee_screen_calls']
-    assert screen['skipped'] == s.NO_VISIBLE_LINK and screen['manual_steps'] == list(s.PREP_STEPS)
-    assert screen['access_modes'] == {'MEALS · Individual Meals': 'HIDDEN', 'OTHER · Parking': 'HIDDEN'}
+    assert screen['skipped'] == s.NO_ATTENDEE_FIELD and screen['manual_steps'] == list(s.PREP_STEPS)
+    assert screen['attendees_field_by_type'] == {'MEALS · Individual Meals': False, 'OTHER · Parking': False}
     assert not any('/expenses/' in url for url in page.visited) and page.clicked == [] and page.typed == []
     assert 'Business Meals (Staff Only) (taxable)' in capsys.readouterr().out
     attendee = out['test_data']['attendee']
-    assert attendee['ready'] is False and attendee['reason'] == s.NO_VISIBLE_LINK and page.writes() == []
+    assert attendee['ready'] is False and attendee['reason'] == s.NO_ATTENDEE_FIELD and page.writes() == []
 
 
-def test_picks_the_expense_whose_attendee_link_is_visible(monkeypatch):
+def test_picks_the_expense_whose_form_has_an_attendees_field_even_when_link_mode_is_hidden(monkeypatch):
+    """네 번째 실측: 참석자가 2명 든 Business Meals 도 attendeesLinkAccessMode 는 HIDDEN 이었다.
+    고르는 기준은 폼의 attendees 칸이다. 그 칸의 값이 어떤 꼴인지도 남긴다(글자는 남기지 않는다)."""
     rows = [entry('M1', 'MEALS', 'Individual Meals'), entry('P1', 'OTHER', 'Parking'),
-            entry('B1', 'BMEAL', 'Business Meals (Staff Only) (taxable)')]
+            entry('B1', 'BMEAL', 'Business Meals (Staff Only) (taxable)', count=2, hasAttendees=True)]
     page = Concur(monkeypatch, rows)
-    page.link_mode = lambda expense_id: 'RW' if expense_id == 'B1' else 'HIDDEN'
+    page.has_field = lambda expense_id: expense_id == 'B1'
     monkeypatch.setattr(console, 'confirm_action', lambda message, action: False)
     out = run(page)
     screen = out['attendee_screen_calls']
     assert screen['expense']['type'] == 'BMEAL · Business Meals (Staff Only) (taxable)'
-    assert screen['expense']['picked_by'] == '식음료 유형 + 참석자 링크 보임(RW)'
+    assert screen['expense']['picked_by'] == '참석자 있음 + 폼에 참석자 칸 있음'
     assert [u for u in page.visited if '/expenses/' in u] == [URL + '/expenses/B1?modal=attendees&context=entry']
-    assert out['forms']['OTHER · Parking']['attendeesLinkAccessMode'] == 'HIDDEN'
-    # 못 읽은 경비는 보이는 것으로 치지 않는다
-    assert not s.Survey.link_visible('error: x') and not s.Survey.link_visible(None) and not s.Survey.link_visible('HIDDEN')
+    forms = out['forms']
+    assert forms['OTHER · Parking']['has_attendees_field'] is False
+    meal = forms['BMEAL · Business Meals (Staff Only) (taxable)']
+    assert meal['has_attendees_field'] is True and meal['attendeesLinkAccessMode'] == 'HIDDEN'
+    field = meal['attendees_field']
+    assert field['control'] == 'TEXT_AREA' and field['isRequired'] is True and field['position'] == 3
+    assert field['value_type'] == 'StringValue' and field['kind'] == '글자(이름일 수 있음)'
+    assert field['parts'] == {'lines': 1, 'comma': 1, 'semicolon': 2} and field['parts_equal_attendeeCount'] == ['semicolon']
+
+
+def test_form_that_cannot_be_read_is_not_picked(monkeypatch):
+    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals')])
+    real = page.call
+
+    def call(ctx, name, query, variables):
+        if name == 'GetExistingExpenseEntry':
+            raise gq.GraphQLError('GetExistingExpenseEntry 호출이 HTTP 400 를 받았습니다')
+        return real(ctx, name, query, variables)
+    monkeypatch.setattr(gq, 'call', call)
+    out = run(page)
+    assert out['attendee_screen_calls']['attendees_field_by_type'] == {'MEALS · Individual Meals': None}
+    assert not any('/expenses/' in url for url in page.visited)
+
+
+def test_lodging_children_are_read_from_the_entry_not_the_list(monkeypatch):
+    """실측: 2박으로 나눈 Hotel 이 목록에서는 children 0 이었다. 상세 질의의 entry.itemizations 로 읽는다."""
+    hotel = entry('H1', 'LODNG', 'Hotel', value=200000, hasItemizations=True)
+    page = Concur(monkeypatch, [hotel])
+    page.has_field = lambda expense_id: False
+    night = {'id': 'C', 'transactionDate': '2026-11-20', 'attendeeCount': 0,
+             'transactionAmount': {'value': 100000, 'currencyCode': 'KRW'}, 'expenseType': {'code': 'ROOM', 'name': 'Room Rate'}}
+    page.itemizations = [night, dict(night, transactionDate='2026-11-21')]
+    out = run(page)
+    assert out['entries']['itemized'][0]['children'] == 0                # 목록은 자식 행을 주지 않는다
+    one = out['lodging']['hotels'][0]
+    assert one['probes'] == {'entry.itemizations': 'ok', 'entry.travel': 'ok', 'travel': 'error: Cannot query field travel'}
+    assert one['itemizations'] == 2 and one['nights'] == 2 and one['children_equal_nights'] is True
+    assert one['children_sum_equals_parent'] is True and one['child_types'] == ['Room Rate']
+    assert one['dates'] == {'hotelCheckinDate': 'str:date-iso', 'hotelCheckoutDate': 'str:date-iso'}
+    assert one['option_labels']['custom10'] == ['국내'] and one['configured_labels_missing_in_form']['custom10'] == ['해외']
+    assert '100000' not in json.dumps(out) and '200000' not in json.dumps(out)
+    page.itemizations = None                                             # 선택 모양이 틀려 거부되면 그렇다고 남긴다
+    one = run(page)['lodging']['hotels'][0]
+    assert one['itemizations'] == '읽지 못함' and one['probes']['entry.itemizations'].startswith('error')
 
 
 # --- 2026-12-10 조사 결과에서 나온 것 ---------------------------------------------
@@ -368,7 +429,7 @@ def test_report_page_records_status_and_attendee_settings(monkeypatch):
     assert report['expense_types']['Individual Meals'] == {
         'shouldAddUserAsDefaultAttendee': True, 'allowEditAttendeeAmount': False,
         'allowEditAttendeeCount': False, 'shouldDisplayAttendeeAmounts': True}
-    assert out['forms']['MEALS · Individual Meals']['attendeesLinkAccessMode'] == 'RW'
+    assert out['forms']['MEALS · Individual Meals']['attendeesLinkAccessMode'] == 'HIDDEN'   # 기록만 한다
 
 
 def test_report_state_falls_back_to_the_page_document(monkeypatch):

@@ -28,6 +28,8 @@ GraphQL 문서(문자열·숫자 리터럴을 지운 것 - 문서는 스키마�
   8. 가맹점이 빈 경비·음수 금액(취소) 경비 수 - 호텔 예약·취소 건
   9. (START 를 받았을 때만) 시험 자료: 참석자 한 명 저장(그때 화면이 보내는 저장 호출)과 그 뒤의 읽기 호출
  10. 리포트가 제출됐는지(meta.isSubmitted), 경비유형별 참석자 설정, 폼의 attendeesLinkAccessMode
+ 11. 폼의 attendees 칸: 어느 유형에 있는지, 참석자가 든 경비에서 그 값이 어떤 꼴인지(읽는 길이 되는가)
+ 12. 숙박: 명세 자식 행을 상세 질의(entry.itemizations)로 읽어 박 수·합계와 맞는지, 날짜(travel)
 """
 from __future__ import annotations
 
@@ -262,8 +264,9 @@ FOCUS_OK_JS = "() => {" + PANEL_FN + """
 }"""
 
 # 주소로 참석자 창이 안 열릴 때 경비 상세에서 누를 것. n 번째 후보.
-# **글자·aria-label·훅이 참석자/attendee 라고 말하는 것만** 누른다. 링크가 HIDDEN 이 아닌 유형이면
-# 화면이 그런 링크를 그린다. '할당'(exp-allocate-link)은 비용 할당이다 - 2026-12-10 실측에서 누르자
+# **참석자라고 말하는 것만** 누른다: 폼의 참석자 칸 자체(id attendees, 라벨이 정확히 Attendees/참석자),
+# 글자·aria-label·훅이 참석자/attendee 인 버튼. 그 칸에 글자를 치지는 않는다 - 누르기만 한다.
+# '할당'(exp-allocate-link)은 비용 할당이다 - 2026-12-10 실측에서 누르자
 # GetAllocation* 만 나갔고 창도 뜨지 않았다. 참석자 길이 아니므로 누르지 않는다.
 OPENER_JS = "(n) => {" + PANEL_FN + """
   const text = (el) => cut(el.innerText, 40);
@@ -273,6 +276,11 @@ OPENER_JS = "(n) => {" + PANEL_FN + """
   const clickable = [...document.querySelectorAll('button, a, [role="button"], [role="link"]')].filter(mine);
   const found = [];
   const add = (el, what) => { if (el && !found.some(f => f.el === el)) found.push({el, what}); };
+  // 폼의 참석자 칸 자체(라벨이 정확히 Attendees/참석자). 누르기만 한다 - 그 칸에 치지 않는다.
+  const exact = (t) => /^(참석자|attendees?)$/i.test(cut(t, 40).replace(/[*:]|\\(\\d+\\)|\\(required\\)|필수/gi, '').trim());
+  const fieldish = [...document.querySelectorAll('textarea, input, button, a, [role="button"], [role="combobox"], [tabindex]')].filter(mine);
+  add(fieldish.find(el => el.id === 'attendees' || el.getAttribute('name') === 'attendees'), '폼의 참석자 칸(id attendees)');
+  add(fieldish.find(el => exact(labelOf(el))), '폼의 참석자 칸(라벨)');
   add(clickable.find(el => /^(참석자|attendees?)\\s*(\\(\\d+\\))?$/i.test(text(el))), '참석자 버튼(글자)');
   add(clickable.find(el => ATT.test(el.getAttribute('aria-label') || '')), '참석자 버튼(aria-label)');
   add(clickable.find(el => /attend/i.test(hook(el))), '참석자 훅(data-nuiexp)');
@@ -443,16 +451,90 @@ FORM = gq.EXISTING_FORM
 FORM_LINK = FORM.replace('mainForm(showAttendeeField: $showAttendeeField) {',
                          'mainForm(showAttendeeField: $showAttendeeField) {\n      attendeesLinkAccessMode')
 assert FORM_LINK != FORM
-HIDDEN = 'HIDDEN'
-NO_VISIBLE_LINK = '참석자 링크가 보이는 경비가 없습니다(attendeesLinkAccessMode 가 HIDDEN 이거나 읽지 못함)'
-# 2026-12-10 세 번째 실측: 리포트의 세 유형(Individual Meals, Parking, Public Transport)이 모두 HIDDEN
-# 이었다. 참석자 UI 가 있는 유형의 경비를 손으로 하나 만들어야 조사할 수 있다.
+# 값이 어느 형(StringValue, ListValue …)인지도 받는다. 우리 질의가 모르는 형이면 값이 빈 채로 온다.
+FORM_TYPED = FORM.replace('        value {\n', '        value {\n          __typename\n')
+assert FORM_TYPED != FORM
+
+# 2026-12-10 네 번째 실측: attendeesLinkAccessMode 는 참석자가 2명 든 경비에서도 "HIDDEN" 이었다(모든
+# 유형이 HIDDEN). 참석자를 넣을 수 있는가는 **폼에 attendees 칸이 있는가**로 가른다. Business Meals
+# (Staff Only) 폼에는 {id: attendees, label: Attendees, TEXT_AREA, 필수} 가 있고 다른 유형에는 없다.
+NO_ATTENDEE_FIELD = '폼에 참석자 칸(attendees)이 있는 경비가 없습니다'
 PREP_STEPS = (
-    '제출하지 않은 리포트에서 경비 하나의 유형을 "Business Meals (Staff Only) (taxable)" 로 바꿉니다',
-    '그 경비에 참석자 한 명을 손으로 추가하고 저장합니다',
+    '제출하지 않은 리포트에서 경비 하나의 유형을 "Business Meals (Staff Only) (taxable)" 로 바꿉니다'
+    '(폼에 Attendees 칸이 생기는 유형)',
+    '그 경비에 참석자를 손으로 추가하고 저장합니다',
     'survey.bat 을 다시 돌립니다',
     '끝나면 그 경비의 유형과 참석자를 원래대로 되돌립니다',
 )
+
+# 숙박: 목록 질의는 명세 자식 행을 주지 않는다(실측: 2박·2줄로 나눈 Hotel 이 children 0).
+# 화면은 GetExistingExpenseEntry 의 entry.itemizations 와 travel 로 읽는다. 선택 모양은 추정이라
+# 하나씩 시험하고, 화면이 보낸 그 문서를 잡았으면 그것도 다시 보낸다.
+ENTRY_PROBE = '''query SurveyExpenseEntry($expenseIdAsID: ID!, $reportIdAsID: ID!, $userIdAsID: ID!, $contextRole: ContextRoleType!) {
+  existingExpenseForm(
+    dataContext: {expenseId: $expenseIdAsID, reportId: $reportIdAsID}
+    userContext: {userId: $userIdAsID, contextType: $contextRole}
+  ) { expenseId %s }
+}'''
+LODGING_PROBES = {
+    'entry.itemizations': 'entry { itemizations { id transactionDate attendeeCount '
+                          'transactionAmount { value currencyCode } expenseType { id code name } } }',
+    'entry.travel': 'entry { travel { hotelCheckinDate hotelCheckoutDate } }',
+    'travel': 'travel { hotelCheckinDate hotelCheckoutDate }',
+}
+HOTEL_RE = re.compile(r'hotel|lodg|숙박', re.I)
+
+
+def _find_any(value, key: str, depth: int = 0):
+    """응답 어디에 있든 그 키의 (None 이 아닌) 값."""
+    if depth > 8:
+        return None
+    if isinstance(value, dict):
+        if value.get(key) is not None:
+            return value[key]
+        for inner in value.values():
+            hit = _find_any(inner, key, depth + 1)
+            if hit is not None:
+                return hit
+    elif isinstance(value, list):
+        for inner in value[:20]:
+            hit = _find_any(inner, key, depth + 1)
+            if hit is not None:
+                return hit
+    return None
+
+
+def describe_attendees_value(field: dict, count) -> dict:
+    """폼의 attendees 칸 값이 어떤 꼴인가. 글자는 남기지 않는다.
+
+    알고 싶은 것: 참석자가 든 경비에서 이 값이 참석자 키·이름을 싣고 있는가(그러면 읽는 길이 된다).
+    """
+    value = field.get('value') if isinstance(field.get('value'), dict) else {}
+    out = {'value': shape(field.get('value')), 'value_type': _plain(value.get('__typename')), 'attendeeCount': count}
+    text = next((v for k, v in value.items() if k != '__typename' and isinstance(v, str)), None)
+    if text is None:
+        out['kind'] = '문자열 값 없음'
+        return out
+    parts = {'lines': len([x for x in text.splitlines() if x.strip()]),
+             'comma': len([x for x in text.split(',') if x.strip()]),
+             'semicolon': len([x for x in text.split(';') if x.strip()])}
+    out['parts'] = parts
+    if isinstance(count, int) and count > 0:
+        out['parts_equal_attendeeCount'] = [k for k, n in parts.items() if n == count]
+    out['has_email'] = '@' in text
+    out['has_long_id'] = bool(re.search(r'[0-9A-Fa-f]{16,}', text))
+    if not text.strip():
+        out['kind'] = '빈 문자열'
+    elif re.fullmatch(r'[\d\s,;|]+', text):
+        out['kind'] = '숫자와 구분자뿐(키 목록일 수 있음)'
+    else:
+        try:
+            out['json'] = shape(json.loads(text))
+            out['kind'] = 'JSON'
+        except ValueError:
+            out['kind'] = '글자(이름일 수 있음)'
+    return out
+
 
 # 리포트 화면(GetReportPageData)의 reportDetails 에서 읽는 것. 제출 여부와 경비유형별 참석자 설정.
 REPORT_PAGE = '''query SurveyReportPage($userId: String, $contextRole: ContextRoleType, $reportId: String) {
@@ -485,7 +567,8 @@ class Survey:
         self.phase = 'open'
         self.page_reads: dict = {}  # 화면이 보낸 읽기 질의(작전 이름 -> 요청). 메모리에만 둔다
         self.link_modes: dict = {}  # 경비 ID -> attendeesLinkAccessMode (메모리에만)
-        self.type_modes: dict = {}  # '코드 · 이름' -> attendeesLinkAccessMode
+        self.entry_forms: dict = {}  # 경비 ID -> 상세 폼의 칸 목록 또는 오류 문구 (메모리에만)
+        self.type_fields: dict = {}  # '코드 · 이름' -> 폼에 attendees 칸이 있는가
 
     # 각 절은 실패해도 다음 절로 간다. 실패 사유가 곧 조사 결과다.
     def section(self, name: str, fn) -> None:
@@ -504,6 +587,7 @@ class Survey:
         self.section('forms', self.forms)
         self.section('attendee_types', self.attendee_types)
         self.section('attendee_screen_calls', self.attendee_screen_calls)
+        self.section('lodging', self.lodging)
         self.section('attendee_search', self.attendee_search)
         self.section('attendee_search_variants', self.attendee_search_variants)
         self.section('test_data', self.test_data)
@@ -672,8 +756,13 @@ class Survey:
         return {'expenseIdAsID': e.get('expenseId'), 'reportIdAsID': self.vars['reportId'],
                 'userIdAsID': self.vars['userId'], 'contextRole': self.vars['contextRole']}
 
+    @staticmethod
+    def _type_key(e: dict) -> str:
+        t = e.get('expenseType') or {}
+        return f"{t.get('code')} · {t.get('name')}"
+
     def link_mode(self, e: dict):
-        """이 경비의 attendeesLinkAccessMode(짧은 코드는 그대로). 같은 경비는 한 번만 묻는다."""
+        """이 경비의 attendeesLinkAccessMode. 기록만 한다 - 참석자 UI 가 있는지는 이 값으로 알 수 없다."""
         eid = e.get('expenseId')
         if eid not in self.link_modes:
             try:
@@ -685,64 +774,158 @@ class Survey:
                 self.link_modes[eid] = 'error: ' + _clean_error(exc)
         return self.link_modes[eid]
 
-    @staticmethod
-    def link_visible(mode) -> bool:
-        """참석자 링크가 보이는가. 읽지 못했거나 모르는 꼴이면 아니라고 본다(열지 않는다)."""
-        return isinstance(mode, str) and mode != HIDDEN and not mode.startswith(('error', 'str:')) and mode != 'null'
+    def entry_form(self, e: dict, flag: bool = True):
+        """이 경비의 상세 폼 칸 목록. 못 읽으면 오류 문구(str). showAttendeeField=True 것은 한 번만 묻는다."""
+        eid = e.get('expenseId')
+        if flag and eid in self.entry_forms:
+            return self.entry_forms[eid]
+        try:
+            data = gq.call(self.page.context, 'GetExistingExpenseEntry', FORM_TYPED,
+                           dict(self._form_args(e), showAttendeeField=flag))
+            fields = (((data.get('existingExpenseForm') or {}).get('mainForm') or {}).get('fields')) or []
+            found = [f for f in fields if isinstance(f, dict)]
+        except Exception as exc:
+            found = 'error: ' + _clean_error(exc)
+        if flag:
+            self.entry_forms[eid] = found
+        return found
+
+    def attendee_field(self, e: dict):
+        """이 경비의 폼에 있는 attendees 칸. 없으면 None, 폼을 못 읽었으면 False."""
+        fields = self.entry_form(e)
+        if not isinstance(fields, list):
+            return False
+        return next((f for f in fields if f.get('id') == gq.ATTENDEES_FIELD), None)
 
     def forms(self):
-        """경비유형마다 한 건씩 상세 폼을 읽는다. 링크 상태는 모든 유형, 칸 목록은 앞의 8개 유형."""
+        """경비유형마다 한 건씩 상세 폼을 읽는다. 참석자 칸·링크 상태는 모든 유형, 칸 목록은 앞의 8개 유형."""
         seen, result = set(), {}
         for e in self.entries:
             if e.get('parentExpenseId'):
                 continue
-            t = e.get('expenseType') or {}
-            key = f"{t.get('code')} · {t.get('name')}"
+            key = self._type_key(e)
             if key in seen or len(seen) >= 60:
                 continue
             seen.add(key)
             self.known['expenseId'] = e.get('expenseId')
             one = {}
-            for flag in (False, True) if len(seen) <= 8 else ():
-                try:
-                    data = gq.call(self.page.context, 'GetExistingExpenseEntry', FORM,
-                                   dict(self._form_args(e), showAttendeeField=flag))
-                    fields = (((data.get('existingExpenseForm') or {}).get('mainForm') or {}).get('fields')) or []
-                    one[f'showAttendeeField={flag}'] = [self._field(f) for f in fields if isinstance(f, dict)]
-                except Exception as exc:
-                    one[f'showAttendeeField={flag}'] = 'error: ' + _clean_error(exc)
-            one['attendeesLinkAccessMode'] = self.type_modes[key] = self.link_mode(e)
+            fields = self.entry_form(e)
+            if len(seen) <= 8:
+                for flag in (False, True):
+                    got = fields if flag else self.entry_form(e, False)
+                    one[f'showAttendeeField={flag}'] = [self._field(f) for f in got] if isinstance(got, list) else got
+            elif isinstance(fields, list):
+                one['field_ids'] = [f.get('id') for f in fields]
+            else:
+                one['field_ids'] = fields
+            field = self.attendee_field(e)
+            one['has_attendees_field'] = self.type_fields[key] = None if field is False else field is not None
+            if field:
+                one['attendees_field'] = dict(self._field(field), position=fields.index(field) + 1,
+                                              **describe_attendees_value(field, e.get('attendeeCount')))
+            one['attendeesLinkAccessMode'] = self.link_mode(e)
             one['attendeeCount'] = e.get('attendeeCount')
             result[key] = one
         return result
 
-    def pick_visible(self):
-        """참석자 링크가 보이는 경비. (경비 또는 None, 고른 규칙, 유형별 링크 상태).
+    def pick_with_attendee_field(self):
+        """폼에 참석자 칸이 있는 경비. (경비 또는 None, 고른 규칙, 유형별 '칸이 있는가').
 
         참석자가 이미 든 경비가 먼저, 다음은 식음료, 그 다음은 나머지 - 유형마다 한 건씩 묻는다.
+        폼을 못 읽은 경비는 고르지 않는다.
         """
         tops = [e for e in self.entries if not e.get('parentExpenseId')]
         ordered = ([(e, '참석자 있음') for e in tops if has_attendees(e)]
                    + [(e, '식음료 유형') for e in tops if is_meal(e) and not has_attendees(e)]
                    + [(e, '그 밖의 유형') for e in tops if not is_meal(e) and not has_attendees(e)])
-        asked, picked, rule = set(), None, NO_VISIBLE_LINK
+        asked, picked, rule = set(), None, NO_ATTENDEE_FIELD
         for e, label in ordered[:200]:
-            t = e.get('expenseType') or {}
-            key = f"{t.get('code')} · {t.get('name')}"
+            key = self._type_key(e)
             if label != '참석자 있음' and key in asked:
                 continue
             if len(asked) >= 60 and key not in asked:
                 break
             asked.add(key)
-            mode = self.type_modes[key] = self.link_mode(e)
-            if picked is None and self.link_visible(mode):
-                picked, rule = e, f'{label} + 참석자 링크 보임({mode})'
-        return picked, rule, dict(self.type_modes)
+            field = self.attendee_field(e)
+            self.type_fields[key] = None if field is False else (field is not None or bool(self.type_fields.get(key)))
+            if picked is None and field:
+                picked, rule = e, f'{label} + 폼에 참석자 칸 있음'
+        return picked, rule, dict(self.type_fields)
+
+    def lodging(self):
+        """숙박 경비의 명세 자식 행과 날짜를 상세 질의로 읽는다. 박 수·합계와 맞는지만 남긴다."""
+        tops = [e for e in self.entries if not e.get('parentExpenseId')]
+        hotels = [e for e in tops if (e.get('meta') or {}).get('hasItemizations')
+                  or HOTEL_RE.search(self._type_key(e))]
+        if not hotels:
+            return {'skipped': '숙박(또는 명세가 있는) 경비가 없습니다'}
+        from . import settings
+        rows = []
+        for e in hotels[:3]:
+            self.known['expenseId'] = e.get('expenseId')
+            row = {'type': self._type_key(e), 'list_hasItemizations': (e.get('meta') or {}).get('hasItemizations'),
+                   'probes': {}}
+            answers = []
+            for name, part in LODGING_PROBES.items():
+                try:
+                    answers.append(gq.call(self.page.context, 'SurveyExpenseEntry', ENTRY_PROBE % part, self._form_args(e)))
+                    row['probes'][name] = 'ok'
+                except gq.GraphQLError as exc:
+                    row['probes'][name] = 'error: ' + _clean_error(exc)
+            sent = self.page_reads.get('GetExistingExpenseEntry')
+            if sent:  # 화면이 보낸 문서를 이 경비의 ID 로 다시 보낸다(읽기 질의)
+                variables = {k: (e.get('expenseId') if isinstance(v, str) and 'expenseid' in k.casefold() else v)
+                             for k, v in (sent.get('variables') or {}).items()}
+                try:
+                    answers.append(gq.call(self.page.context, 'GetExistingExpenseEntry', sent['query'], variables))
+                    row['probes']['화면 문서 다시 보냄'] = 'ok'
+                except gq.GraphQLError as exc:
+                    row['probes']['화면 문서 다시 보냄'] = 'error: ' + _clean_error(exc)
+            items = next((x for x in (_find_any(a, 'itemizations') for a in answers) if isinstance(x, list)), None)
+            checkin = next((x for x in (_find_any(a, 'hotelCheckinDate') for a in answers) if x), None)
+            checkout = next((x for x in (_find_any(a, 'hotelCheckoutDate') for a in answers) if x), None)
+            row['dates'] = {'hotelCheckinDate': shape(checkin), 'hotelCheckoutDate': shape(checkout)}
+            nights = None
+            try:
+                from datetime import date
+                nights = (date.fromisoformat(str(checkout)[:10]) - date.fromisoformat(str(checkin)[:10])).days
+            except ValueError:
+                pass
+            row['nights'] = nights
+            if items is None:
+                row['itemizations'] = '읽지 못함'
+            else:
+                kids = [x for x in items if isinstance(x, dict)]
+                total = sum((k.get('transactionAmount') or {}).get('value') or 0 for k in kids)
+                row.update(itemizations=len(kids), item_shape=shape(kids[0], self.known) if kids else None,
+                           children_equal_nights=None if nights is None else len(kids) == nights,
+                           children_sum_equals_parent=total == (e.get('transactionAmount') or {}).get('value'),
+                           child_types=sorted({str((k.get('expenseType') or {}).get('name')) for k in kids}))
+            fields = self.entry_form(e)
+            if isinstance(fields, list):
+                by_id = {f.get('id'): f for f in fields}
+                row['form'] = {k: (by_id[k].get('control') if k in by_id else '없음')
+                               for k in ('hotelCheckinDate', 'hotelCheckoutDate', 'custom10', 'custom16')}
+                # 프로그램 설정의 선택지 이름이 폼의 선택지에 있는가(이름은 개인 자료가 아니다)
+                missing = {}
+                for field_id, key, default in (('custom10', 'lodging_locations', settings.LODGING_LOCATIONS),
+                                               ('custom16', 'booking_channels', settings.BOOKING_CHANNELS)):
+                    options = {str(o.get('value') or '').strip().casefold()
+                               for o in ((by_id.get(field_id) or {}).get('options') or []) if isinstance(o, dict)}
+                    wanted = self.cfg.get(key) or default
+                    missing[field_id] = [w for w in wanted if str(w).strip().casefold() not in options]
+                    row.setdefault('option_labels', {})[field_id] = [
+                        o.get('value') for o in ((by_id.get(field_id) or {}).get('options') or []) if isinstance(o, dict)]
+                row['configured_labels_missing_in_form'] = missing
+            rows.append(row)
+        return {'hotels': rows}
 
     def _field(self, f: dict) -> dict:
         row = {'id': f.get('id'), 'label': f.get('label'), 'control': f.get('control'),
                'dataType': f.get('dataType'), 'isRequired': f.get('isRequired'),
                'value': shape(f.get('value'), self.known), 'options': len(f.get('options') or [])}
+        if isinstance(f.get('value'), dict) and f['value'].get('__typename'):
+            row['value_type'] = _plain(f['value']['__typename'])
         if f.get('id') in ('custom10', 'custom16'):
             row['option_labels'] = [o.get('value') for o in (f.get('options') or []) if isinstance(o, dict)]
         return row
@@ -813,7 +996,7 @@ class Survey:
         """확인된 참석자 창의 검색창을 눌러서 연다. (셀렉터 또는 None, 어떻게 열고 찾았나).
 
         경비 상세 폼에는 아무것도 하지 않는다. 주소로 참석자 창이 안 열리면 경비 상세에서
-        참석자라고 적힌 버튼·링크(글자 -> aria-label -> 훅)를 차례로 눌러 보고, 새로 뜬 창에
+        폼의 참석자 칸과 참석자라고 적힌 버튼·링크(글자 -> aria-label -> 훅)를 차례로 눌러 보고, 새로 뜬 창에
         이름·이메일 검색 입력이 있을 때만 받는다. 확실하지 않으면 None 이고 치지 않는다.
         '할당' 링크는 비용 할당이라 누르지 않는다(있는지만 남긴다).
         """
@@ -825,7 +1008,7 @@ class Survey:
         if not target:
             info['url_route'] = '참석자 창이 열리지 않았습니다'
             tried = info['openers_tried'] = []
-            for n in range(3):
+            for n in range(5):
                 self._js(MARK_OLD_JS)
                 opener = self._js(OPENER_JS, n)
                 if not opener:
@@ -1057,26 +1240,26 @@ class Survey:
         return key
 
     def attendee_screen_calls(self):
-        """참석자 링크가 보이는 경비 하나의 참석자 창을 열고 검색어를 쳐서, 화면이 보내는 요청을 기록한다.
+        """폼에 참석자 칸이 있는 경비 하나의 참석자 창을 열고 검색어를 쳐서, 화면이 보내는 요청을 기록한다.
 
-        그런 경비가 없으면 **화면을 열지 않는다** - 링크가 HIDDEN 인 유형에는 참석자 UI 가 없다
+        그런 경비가 없으면 **화면을 열지 않는다** - 참석자 칸이 없는 유형에는 넣을 자리가 없다
         (2026-12-10 실측). 손으로 준비하는 순서를 알려 준다. 저장하지 않는다.
         """
-        expense, rule, modes = self.pick_visible()
+        expense, rule, fields = self.pick_with_attendee_field()
         if expense is None:
-            print('    ' + NO_VISIBLE_LINK)
+            print('    ' + NO_ATTENDEE_FIELD)
             print('    조사하려면 이렇게 준비해 주세요:')
             for n, line in enumerate(PREP_STEPS, 1):
                 print(f'      {n}. {line}')
-            return {'skipped': rule, 'access_modes': modes, 'manual_steps': list(PREP_STEPS)}
+            return {'skipped': rule, 'attendees_field_by_type': fields, 'manual_steps': list(PREP_STEPS)}
         self.known['expenseId'] = expense.get('expenseId')
         term, origin = self.search_term()
         self.known['searchTerm'] = term
-        kind = expense.get('expenseType') or {}
-        picked = {'picked_by': rule, 'type': f"{kind.get('code')} · {kind.get('name')}",
+        picked = {'picked_by': rule, 'type': self._type_key(expense),
                   'attendeeCount': expense.get('attendeeCount'),
                   'hasAttendees': (expense.get('meta') or {}).get('hasAttendees')}
-        return {'expense': picked, 'access_modes': modes, 'search_term': origin, **self.watch_modal(expense, term)}
+        return {'expense': picked, 'attendees_field_by_type': fields, 'search_term': origin,
+                **self.watch_modal(expense, term)}
 
     def attendee_search(self):
         """기본 참석자(설정)로 검색해 본다. 찾았는지·유일한지만 남긴다."""
