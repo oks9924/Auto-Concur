@@ -4,7 +4,7 @@
 것이 둘 있다(2026-12-10 실측: 18건 모두 참석자 0명, 통화는 KRW 뿐).
 
   1. 참석자가 들어간 경비가 없다 -> 이미 들어간 참석자를 API 로 읽는 방법을 볼 수 없다.
-     식음료 경비 한 건의 참석자 창에서 기본 참석자 첫 항목을 검색해 **유일하게 맞을 때만**
+     참석자 링크가 보이는(attendeesLinkAccessMode 가 HIDDEN 이 아닌) 경비 한 건의 참석자 창에서 기본 참석자 첫 항목을 검색해 **유일하게 맞을 때만**
      추가·저장한다(화면 조작, 예전 화면 경로의 셀렉터). 그 뒤 창을 다시 열어 읽기 호출을 기록한다.
      조사와 같은 엄격한 확인을 쓴다: 확인된 참석자 창 안에서만 치고 고르고, 저장 버튼도 그 창
      안의 것만 누른다. 경비 상세 폼의 값이 하나라도 바뀌었으면 저장하지 않고 나온다
@@ -103,9 +103,11 @@ def plan_attendee(survey) -> dict:
     tops = _tops(survey.entries)
     if any(s.has_attendees(e) for e in tops):
         return {'needed': False, 'reason': '참석자가 들어간 경비가 이미 있습니다'}
-    expense = next((e for e in tops if s.is_meal(e)), None)
+    # 참석자 링크가 보이는 경비여야 한다. HIDDEN 인 유형에는 참석자 UI 가 없다(2026-12-10 실측).
+    expense, _, modes = survey.pick_visible()
     if expense is None:
-        return {'needed': True, 'ready': False, 'reason': '식음료(meal) 유형 경비가 없습니다'}
+        return {'needed': True, 'ready': False, 'reason': s.NO_VISIBLE_LINK, 'access_modes': modes,
+                'manual_steps': list(s.PREP_STEPS)}
     who = fe.parse_attendees(str(survey.cfg.get('attendee_default') or ''))
     if not who:
         return {'needed': True, 'ready': False, 'reason': '설정에 기본 참석자가 없습니다'}
@@ -124,7 +126,7 @@ def plan_foreign(survey) -> dict:
 def confirmation_text(attendee: dict) -> str:
     return '\n'.join([
         '', '[시험 자료] 이 리포트에는 참석자가 들어간 경비가 없습니다. START 를 치면 아래를 Concur 에 실제로 씁니다.',
-        f"  · 참석자 한 명 추가: 식음료 경비({_money(attendee['expense'])})의 참석자 창에서 "
+        f"  · 참석자 한 명 추가: 경비({_money(attendee['expense'])})의 참석자 창에서 "
         f"'{attendee['term']}' 을(를) 검색해 유일하게 맞으면 추가하고 저장",
         '    (확인된 참석자 창 안에서만 치고 누릅니다. 창이 확인되지 않으면 아무것도 하지 않습니다)',
         '  리포트 상태: 제출 전으로 읽혔습니다.',
@@ -231,7 +233,7 @@ def run(survey) -> dict:
     if not getattr(survey, 'entries', None) or not getattr(survey, 'vars', None):
         return {'skipped': '경비 목록을 읽지 못해 시험 자료가 필요한지 알 수 없습니다'}
     attendee, foreign = plan_attendee(survey), plan_foreign(survey)
-    out = {'attendee': {k: attendee[k] for k in ('needed', 'ready', 'reason') if k in attendee},
+    out = {'attendee': {k: v for k, v in attendee.items() if k not in ('expense', 'term')},
            'foreign': {k: v for k, v in foreign.items()}}
     if foreign.get('needed'):
         _say('해외 통화 경비가 없습니다. 자동으로 만들지 않습니다 - 확인하려면 손으로 만들어 주세요:')
@@ -254,7 +256,7 @@ def run(survey) -> dict:
     out['attendee'].update(add_attendee(survey, attendee))
     cleanup = []
     if out['attendee'].get('saved') or out['attendee'].get('maybe_saved'):
-        cleanup.append('참석자를 추가한 식음료 경비에서 그 참석자를 빼세요(어느 경비인지는 콘솔에 날짜·금액으로 적었습니다)')
+        cleanup.append('참석자를 추가한 경비에서 그 참석자를 빼세요(어느 경비인지는 콘솔에 날짜·금액으로 적었습니다)')
     out['cleanup'] = cleanup
     for line in cleanup:
         _say('※ 정리: ' + line)

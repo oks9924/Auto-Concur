@@ -349,3 +349,33 @@ def test_idempotent_edit_retries_after_needs_review_but_receipt_does_not(tmp_pat
     assert execute([edit], journal, lambda: None) == 0 and applied == [1]
     assert journal.state(edit.key) == 'verified'
     assert execute([receipt], journal, lambda: None) == 1 and 'r' not in applied
+
+
+def test_attendee_is_held_when_the_type_has_no_attendee_link(monkeypatch):
+    """2026-12-10 실측: 참석자 UI 가 없는 유형은 attendeesLinkAccessMode 가 HIDDEN 이다. 쓰기 전에 보류한다."""
+    asked = []
+
+    def call(ctx, name, query, variables):
+        asked.append(name)
+        assert 'attendeesLinkAccessMode' in query and variables['expenseIdAsID'] == 'E1'
+        return {'existingExpenseForm': {'mainForm': {'attendeesLinkAccessMode': 'HIDDEN', 'fields': []}}}
+    monkeypatch.setattr(gq, 'ids', lambda page: ('R1', 'U1', 'TRAVELER'))
+    monkeypatch.setattr(gq, 'call', call)
+    page = SimpleNamespace(context=None)
+    assert gq.attendees_link_mode(page, 'E1') == 'HIDDEN' and asked == ['GetExistingExpenseEntry']
+
+    def refused(*a):
+        raise gq.GraphQLError('HTTP 400')
+    monkeypatch.setattr(gq, 'call', refused)
+    assert gq.attendees_link_mode(page, 'E1') is None            # 못 읽으면 막지 않는다
+
+
+def test_attendee_plan_is_held_before_any_write_when_link_is_hidden(api, monkeypatch):
+    driver, state = api
+    monkeypatch.setattr(gq, 'attendees_link_mode', lambda page, eid: 'HIDDEN')
+    with pytest.raises(ar.AttachError, match='이 경비 유형은 참석자 입력란이 없습니다'):
+        driver.apply_edit(fx.Plan(row(), None, '내부 직원간 식음료', comment='회의', attendee='me'))
+    assert not any(isinstance(c, tuple) and c[0] == 'save' for c in state.calls) and state.screen == []
+    # 참석자가 없는 계획은 묻지도 막지도 않는다
+    driver.apply_edit(fx.Plan(row(), None, '기타', comment='x'))
+    assert ('save', {'comment': 'x'}) in state.calls

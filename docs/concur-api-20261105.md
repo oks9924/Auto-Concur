@@ -604,3 +604,20 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
     지웠다(손으로 만드는 순서를 알려 준다). **마일리지 생성(`create_mileage`)도 같은 질의를 쓴다** -
     그 길이 이 계정에서 되는지 따로 확인해야 한다.
   - 18건 모두 KRW, `attendeeCount=0`, `hasAttendees=False`.
+
+- **2026-12-10 세 번째 조사(30b8e76).** 안전장치는 지켜졌다(아무것도 치지 않음, 폼 변화 없음).
+  - `attendeesLinkAccessMode` 가 리포트의 세 유형(Individual Meals, Parking, Public Transport) 모두
+    **"HIDDEN"** 이었다. 이 유형들에는 참석자 UI 가 아예 없다 - 그래서 참석자 길이 전부 실패했다.
+    → 조사는 이 값이 HIDDEN 이 아닌 경비만 연다. 없으면 화면을 열지 않고 준비 순서를 알려 준다
+    (제출 전 리포트에서 경비 하나의 유형을 "Business Meals (Staff Only) (taxable)" 로 바꾸고
+    참석자 한 명을 손으로 추가).
+    → 실제 경로(`ApiDetailDriver.apply_edit`)도 유형을 바꾸지 않는 참석자 계획이면 먼저 이 값을 읽어
+    HIDDEN 일 때 '이 경비 유형은 참석자 입력란이 없습니다' 로 보류한다. 유형을 함께 바꾸는 계획은
+    **바꾼 뒤 유형의 값을 읽을 방법을 모른다**(`expenseTypeChangeContext` 로 읽힐 수 있다는데 문서를
+    본 적이 없다) - 그래서 막지 않는다.
+  - '할당'(`exp-allocate-link`)은 **비용 할당**이다. 누르자 GetAllocationData /
+    GetAllocationPermissions / GetAllocations / GetAllocationFormFieldsWithDefaults 만 나갔고 창은
+    뜨지 않았다. 참석자 길이 아니므로 조사는 더 이상 누르지 않는다(훅이 있는지만 남긴다).
+  - 리포트 상태는 우리 질의로 읽힌다(`meta.isSubmitted=false`, approvalStatus "Not Submitted").
+  - 리포트 경비유형 43개의 참석자 설정 네 가지는 유형 사이에 차이가 없다 - 어느 유형에 참석자가
+    보이는지는 이 값으로 알 수 없다.

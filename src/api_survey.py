@@ -184,7 +184,7 @@ def pick_attendee_expense(entries: list[dict]):
 # 그래서 이제는 **확인된 참석자 창 안의 입력창에만** 친다.
 #   - 창: 보이는 role=dialog (또는 attendees-dialog 훅) 이고, 경비 상세 폼의 칸을 품고 있지 않을 것
 #   - 참석자 창: 그 창의 제목·aria-label 에 참석자/Attendee 가 있거나 attendees-dialog 훅일 것
-#   - '할당' 길로 연 창: 누르기 전에는 없던 창이고, 이름/이메일 검색 입력이 있을 것
+#   - 참석자 버튼·링크를 눌러 연 창: 누르기 전에는 없던 창이고, 이름/이메일 검색 입력이 있을 것
 #   - 입력창: 그 창 안에 있고, 라벨이 Expense Type·Vendor·Amount·Date·City·Payment 류가 아닐 것
 # 하나라도 확실하지 않으면 치지 않고, 화면에 무엇이 있었는지(제목·라벨·훅)만 남긴다.
 PANEL_FN = fe.FIND_COMBO_FN + fe.MARK_FN + r"""
@@ -261,23 +261,40 @@ FOCUS_OK_JS = "() => {" + PANEL_FN + """
   return !!p && typable(a) && p.contains(a) && !BAD.test(hint(a)) && !isForm(p);
 }"""
 
-# '할당' 길: 주소로 참석자 창이 안 열릴 때 경비 상세에서 누를 것. n 번째 후보.
-# 리포트 도구줄(sal-*)의 것과 다른 창 안의 것은 누르지 않는다.
+# 주소로 참석자 창이 안 열릴 때 경비 상세에서 누를 것. n 번째 후보.
+# **글자·aria-label·훅이 참석자/attendee 라고 말하는 것만** 누른다. 링크가 HIDDEN 이 아닌 유형이면
+# 화면이 그런 링크를 그린다. '할당'(exp-allocate-link)은 비용 할당이다 - 2026-12-10 실측에서 누르자
+# GetAllocation* 만 나갔고 창도 뜨지 않았다. 참석자 길이 아니므로 누르지 않는다.
 OPENER_JS = "(n) => {" + PANEL_FN + """
   const text = (el) => cut(el.innerText, 40);
-  const mine = (el) => visible(el) && !/^sal-/.test(el.getAttribute('data-nuiexp') || '')
+  const hook = (el) => el.getAttribute('data-nuiexp') || '';
+  const mine = (el) => visible(el) && !/^sal-/.test(hook(el)) && !/allocat/i.test(hook(el))
     && !dialogs().some(d => !isForm(d) && d.contains(el)) && !el.disabled;
   const clickable = [...document.querySelectorAll('button, a, [role="button"], [role="link"]')].filter(mine);
   const found = [];
   const add = (el, what) => { if (el && !found.some(f => f.el === el)) found.push({el, what}); };
-  add(clickable.find(el => /^(참석자|attendees?)\\s*(\\(\\d+\\))?$/i.test(text(el))), '참석자 버튼');
-  add([...document.querySelectorAll('[data-nuiexp="exp-allocate-link"]')].find(mine), 'exp-allocate-link(할당)');
-  add(clickable.find(el => /^(할당|allocate)$/i.test(text(el))), '글자가 할당/Allocate 인 버튼');
+  add(clickable.find(el => /^(참석자|attendees?)\\s*(\\(\\d+\\))?$/i.test(text(el))), '참석자 버튼(글자)');
+  add(clickable.find(el => ATT.test(el.getAttribute('aria-label') || '')), '참석자 버튼(aria-label)');
+  add(clickable.find(el => /attend/i.test(hook(el))), '참석자 훅(data-nuiexp)');
   const one = found[n];
   if (!one) return null;
   document.querySelectorAll('[data-auto-opener]').forEach(e => e.removeAttribute('data-auto-opener'));
   one.el.setAttribute('data-auto-opener', '1');
   return {selector: '[data-auto-opener="1"]', what: one.what};
+}"""
+
+# 화면에 있는 참석자 관련 훅 전부(보이든 안 보이든)와, 할당 링크가 있는지. 누르지 않고 보기만 한다.
+ATTEND_HOOKS_JS = "() => {" + PANEL_FN + """
+  const all = [...document.querySelectorAll('[data-nuiexp]')];
+  const pick = (re) => [...new Set(all.filter(el => re.test(el.getAttribute('data-nuiexp')))
+    .map(el => el.getAttribute('data-nuiexp') + (visible(el) ? '' : ' (안 보임)')))].slice(0, 40);
+  return {attend: pick(/attend/i), allocation: pick(/allocat/i)};
+}"""
+
+# 확인된 참석자 창의 표에 올라와 있는 사람 수. 이름은 읽지 않는다.
+ROWS_SHOWN_JS = "() => {" + PANEL_FN + """
+  const p = panel();
+  return p ? p.querySelectorAll('[role="row"][data-testid="data-row"]').length : null;
 }"""
 
 # 누르기 전에 떠 있던 창을 표시한다. 그 뒤에 새로 뜬 창만 '할당 길로 연 창'으로 본다.
@@ -423,9 +440,17 @@ FULL = '''query SurveyEntries($userId: String!, $reportId: String!, $contextRole
 FORM = gq.EXISTING_FORM
 # 2026-12-10 실측: mainForm 은 showAttendeeField 를 켜도 꺼도 칸이 같고 참석자 칸이 없다. 대신
 # mainForm 에 attendeesLinkAccessMode(짧은 문자열)가 있다 - 참석자/할당 링크를 쓸 수 있는지로 보인다.
-FORM_LINK = FORM.replace('mainForm(showAttendeeField: $showAttendeeField) {',
-                         'mainForm(showAttendeeField: $showAttendeeField) {\n      attendeesLinkAccessMode')
-assert FORM_LINK != FORM
+FORM_LINK = gq.EXISTING_FORM_LINK
+HIDDEN = gq.ATTENDEES_HIDDEN
+NO_VISIBLE_LINK = '참석자 링크가 보이는 경비가 없습니다(attendeesLinkAccessMode 가 HIDDEN 이거나 읽지 못함)'
+# 2026-12-10 세 번째 실측: 리포트의 세 유형(Individual Meals, Parking, Public Transport)이 모두 HIDDEN
+# 이었다. 참석자 UI 가 있는 유형의 경비를 손으로 하나 만들어야 조사할 수 있다.
+PREP_STEPS = (
+    '제출하지 않은 리포트에서 경비 하나의 유형을 "Business Meals (Staff Only) (taxable)" 로 바꿉니다',
+    '그 경비에 참석자 한 명을 손으로 추가하고 저장합니다',
+    'survey.bat 을 다시 돌립니다',
+    '끝나면 그 경비의 유형과 참석자를 원래대로 되돌립니다',
+)
 
 # 리포트 화면(GetReportPageData)의 reportDetails 에서 읽는 것. 제출 여부와 경비유형별 참석자 설정.
 REPORT_PAGE = '''query SurveyReportPage($userId: String, $contextRole: ContextRoleType, $reportId: String) {
@@ -457,6 +482,8 @@ class Survey:
         self.patience = 1.0  # 기다림 배율. 시험에서만 줄인다
         self.phase = 'open'
         self.page_reads: dict = {}  # 화면이 보낸 읽기 질의(작전 이름 -> 요청). 메모리에만 둔다
+        self.link_modes: dict = {}  # 경비 ID -> attendeesLinkAccessMode (메모리에만)
+        self.type_modes: dict = {}  # '코드 · 이름' -> attendeesLinkAccessMode
 
     # 각 절은 실패해도 다음 절로 간다. 실패 사유가 곧 조사 결과다.
     def section(self, name: str, fn) -> None:
@@ -639,37 +666,76 @@ class Survey:
             return f'금액·날짜 일치 {len(same)}건(구별 필요)'
         return '금액만 일치(날짜 다름)' if amount_only else '일치 없음'
 
+    def _form_args(self, e: dict) -> dict:
+        return {'expenseIdAsID': e.get('expenseId'), 'reportIdAsID': self.vars['reportId'],
+                'userIdAsID': self.vars['userId'], 'contextRole': self.vars['contextRole']}
+
+    def link_mode(self, e: dict):
+        """이 경비의 attendeesLinkAccessMode(짧은 코드는 그대로). 같은 경비는 한 번만 묻는다."""
+        eid = e.get('expenseId')
+        if eid not in self.link_modes:
+            try:
+                data = gq.call(self.page.context, 'GetExistingExpenseEntry', FORM_LINK,
+                               dict(self._form_args(e), showAttendeeField=True))
+                form = (data.get('existingExpenseForm') or {}).get('mainForm') or {}
+                self.link_modes[eid] = _plain(form.get('attendeesLinkAccessMode'))
+            except Exception as exc:
+                self.link_modes[eid] = 'error: ' + _clean_error(exc)
+        return self.link_modes[eid]
+
+    @staticmethod
+    def link_visible(mode) -> bool:
+        """참석자 링크가 보이는가. 읽지 못했거나 모르는 꼴이면 아니라고 본다(열지 않는다)."""
+        return isinstance(mode, str) and mode != HIDDEN and not mode.startswith(('error', 'str:')) and mode != 'null'
+
     def forms(self):
-        """경비유형마다 한 건씩 상세 폼을 읽는다. 참석자 칸은 showAttendeeField 를 켜고 끈 둘 다."""
+        """경비유형마다 한 건씩 상세 폼을 읽는다. 링크 상태는 모든 유형, 칸 목록은 앞의 8개 유형."""
         seen, result = set(), {}
         for e in self.entries:
             if e.get('parentExpenseId'):
                 continue
             t = e.get('expenseType') or {}
             key = f"{t.get('code')} · {t.get('name')}"
-            if key in seen or len(seen) >= 8:
+            if key in seen or len(seen) >= 60:
                 continue
             seen.add(key)
             self.known['expenseId'] = e.get('expenseId')
             one = {}
-            args = {'expenseIdAsID': e.get('expenseId'), 'reportIdAsID': self.vars['reportId'],
-                    'userIdAsID': self.vars['userId'], 'contextRole': self.vars['contextRole']}
-            for flag in (False, True):
+            for flag in (False, True) if len(seen) <= 8 else ():
                 try:
-                    data = gq.call(self.page.context, 'GetExistingExpenseEntry', FORM, dict(args, showAttendeeField=flag))
+                    data = gq.call(self.page.context, 'GetExistingExpenseEntry', FORM,
+                                   dict(self._form_args(e), showAttendeeField=flag))
                     fields = (((data.get('existingExpenseForm') or {}).get('mainForm') or {}).get('fields')) or []
                     one[f'showAttendeeField={flag}'] = [self._field(f) for f in fields if isinstance(f, dict)]
                 except Exception as exc:
                     one[f'showAttendeeField={flag}'] = 'error: ' + _clean_error(exc)
-            try:
-                data = gq.call(self.page.context, 'GetExistingExpenseEntry', FORM_LINK, dict(args, showAttendeeField=True))
-                form = (data.get('existingExpenseForm') or {}).get('mainForm') or {}
-                one['attendeesLinkAccessMode'] = _plain(form.get('attendeesLinkAccessMode'))
-            except Exception as exc:
-                one['attendeesLinkAccessMode'] = 'error: ' + _clean_error(exc)
+            one['attendeesLinkAccessMode'] = self.type_modes[key] = self.link_mode(e)
             one['attendeeCount'] = e.get('attendeeCount')
             result[key] = one
         return result
+
+    def pick_visible(self):
+        """참석자 링크가 보이는 경비. (경비 또는 None, 고른 규칙, 유형별 링크 상태).
+
+        참석자가 이미 든 경비가 먼저, 다음은 식음료, 그 다음은 나머지 - 유형마다 한 건씩 묻는다.
+        """
+        tops = [e for e in self.entries if not e.get('parentExpenseId')]
+        ordered = ([(e, '참석자 있음') for e in tops if has_attendees(e)]
+                   + [(e, '식음료 유형') for e in tops if is_meal(e) and not has_attendees(e)]
+                   + [(e, '그 밖의 유형') for e in tops if not is_meal(e) and not has_attendees(e)])
+        asked, picked, rule = set(), None, NO_VISIBLE_LINK
+        for e, label in ordered[:200]:
+            t = e.get('expenseType') or {}
+            key = f"{t.get('code')} · {t.get('name')}"
+            if label != '참석자 있음' and key in asked:
+                continue
+            if len(asked) >= 60 and key not in asked:
+                break
+            asked.add(key)
+            mode = self.type_modes[key] = self.link_mode(e)
+            if picked is None and self.link_visible(mode):
+                picked, rule = e, f'{label} + 참석자 링크 보임({mode})'
+        return picked, rule, dict(self.type_modes)
 
     def _field(self, f: dict) -> dict:
         row = {'id': f.get('id'), 'label': f.get('label'), 'control': f.get('control'),
@@ -744,13 +810,14 @@ class Survey:
     def open_search_box(self, seconds: float = 20):
         """확인된 참석자 창의 검색창을 눌러서 연다. (셀렉터 또는 None, 어떻게 열고 찾았나).
 
-        경비 상세 폼에는 아무것도 하지 않는다. 주소로 참석자 창이 안 열리면 '할당' 길
-        (참석자 버튼 -> exp-allocate-link -> 글자 할당)을 차례로 눌러 보고, 새로 뜬 창에
+        경비 상세 폼에는 아무것도 하지 않는다. 주소로 참석자 창이 안 열리면 경비 상세에서
+        참석자라고 적힌 버튼·링크(글자 -> aria-label -> 훅)를 차례로 눌러 보고, 새로 뜬 창에
         이름·이메일 검색 입력이 있을 때만 받는다. 확실하지 않으면 None 이고 치지 않는다.
+        '할당' 링크는 비용 할당이라 누르지 않는다(있는지만 남긴다).
         """
         self.form_before = self._js(FORM_VALUES_JS)
         self.typed = False
-        info = {'found': False}
+        info = {'found': False, 'hooks_on_page': self._js(ATTEND_HOOKS_JS)}
         target = self._until(seconds, lambda: self._js(FIND_SEARCH_JS, {'allowNew': False}))
         route = '주소(modal=attendees)'
         if not target:
@@ -788,7 +855,7 @@ class Survey:
             info.update(how=how, reason='초점이 참석자 창 안의 입력창에 있지 않습니다',
                         screen=self._js(SCREEN_DUMP_JS))
             return None, info
-        info.update(found=True, how=how)
+        info.update(found=True, how=how, rows_shown=self._js(ROWS_SHOWN_JS))  # 이미 든 참석자 수(이름은 안 읽는다)
         return selector, info
 
     def type_search(self, selector: str, term: str) -> bool:
@@ -988,10 +1055,18 @@ class Survey:
         return key
 
     def attendee_screen_calls(self):
-        """경비 하나의 참석자 창을 열고 검색어를 쳐서, 화면이 보내는 요청을 기록한다. 저장하지 않는다."""
-        expense, rule = pick_attendee_expense(self.entries)
+        """참석자 링크가 보이는 경비 하나의 참석자 창을 열고 검색어를 쳐서, 화면이 보내는 요청을 기록한다.
+
+        그런 경비가 없으면 **화면을 열지 않는다** - 링크가 HIDDEN 인 유형에는 참석자 UI 가 없다
+        (2026-12-10 실측). 손으로 준비하는 순서를 알려 준다. 저장하지 않는다.
+        """
+        expense, rule, modes = self.pick_visible()
         if expense is None:
-            return {'skipped': rule}
+            print('    ' + NO_VISIBLE_LINK)
+            print('    조사하려면 이렇게 준비해 주세요:')
+            for n, line in enumerate(PREP_STEPS, 1):
+                print(f'      {n}. {line}')
+            return {'skipped': rule, 'access_modes': modes, 'manual_steps': list(PREP_STEPS)}
         self.known['expenseId'] = expense.get('expenseId')
         term, origin = self.search_term()
         self.known['searchTerm'] = term
@@ -999,7 +1074,7 @@ class Survey:
         picked = {'picked_by': rule, 'type': f"{kind.get('code')} · {kind.get('name')}",
                   'attendeeCount': expense.get('attendeeCount'),
                   'hasAttendees': (expense.get('meta') or {}).get('hasAttendees')}
-        return {'expense': picked, 'search_term': origin, **self.watch_modal(expense, term)}
+        return {'expense': picked, 'access_modes': modes, 'search_term': origin, **self.watch_modal(expense, term)}
 
     def attendee_search(self):
         """기본 참석자(설정)로 검색해 본다. 찾았는지·유일한지만 남긴다."""

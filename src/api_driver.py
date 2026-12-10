@@ -159,6 +159,12 @@ class ApiDetailDriver(DetailDriver):
         except gq.NotSent as why:
             self._fallback(why)
             return super().apply_edit(plan)
+        if plan.attendee and not plan.type_code \
+                and gq.attendees_link_mode(self.page, plan.row.expense_id) == gq.ATTENDEES_HIDDEN:
+            # 2026-12-10 실측: 참석자 UI 가 없는 유형은 attendeesLinkAccessMode 가 HIDDEN 이다. 넣을 자리가
+            # 없으니 쓰기 전에 보류한다. 유형을 함께 바꾸는 계획은 바꾼 뒤의 유형을 읽을 방법이 없어
+            # 여기서 막지 않는다(지금 유형이 HIDDEN 이어도 바꾼 뒤에는 보일 수 있다).
+            raise ar.AttachError('이 경비 유형은 참석자 입력란이 없습니다')
         if plan.lodging:
             return self._apply_lodging(plan)
         # 유형·목적·코멘트·참석자는 API. 보내기 전에 막히면 Driver 가 화면으로 넘긴다.

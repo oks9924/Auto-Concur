@@ -130,6 +130,7 @@ def test_attendee_dialog_search_box_is_typed_into(screen):
     box = out['search_box']
     assert typed_into(notes) == ['srch'] and 'save-inside' not in notes and 'save-outside' not in notes
     assert box['found'] and box['typed'] and box['route'] == '주소(modal=attendees)' and box['panel'] == 'attendee'
+    assert box['rows_shown'] == 0                                 # 이미 든 참석자 수만. 이름은 읽지 않는다
     assert box['how'] == '라벨이 이름·이메일 검색 → 누른 뒤 나온 입력창' and '참석자' in box['title']
     assert out['leaving']['form_changed'] is False and TERM not in str(out)
 
@@ -140,19 +141,33 @@ def test_english_attendee_dialog(screen):
     assert typed_into(notes) == ['en'] and box['typed'] and box['title'] == 'Attendees'
 
 
-def test_allocate_route_opens_a_panel_with_a_name_search(screen):
-    """사용자 화면의 길: 경비 상세의 '할당'을 누르면 뜨는 창에서 이름을 찾는다."""
+def test_allocation_link_is_never_clicked(screen):
+    """실측: '할당'(exp-allocate-link)은 비용 할당이다. 참석자 길이 아니므로 누르지 않고, 있다는 것만 남긴다."""
     show, notes = screen
     box = watch(show(FORM % ALLOCATE_LINK, ALLOCATE_HINT='이름 또는 이메일 검색'))['search_box']
-    assert typed_into(notes) == ['alloc'] and 'toolbar-allocate' not in notes     # 리포트 도구줄의 할당은 누르지 않는다
-    assert box['typed'] and box['route'] == 'exp-allocate-link(할당)' and box['panel'] == 'new'
-    assert box['url_route'] == '참석자 창이 열리지 않았습니다' and box['openers_tried'] == ['exp-allocate-link(할당)']
+    assert notes == [] and box['found'] is False and box['openers_tried'] == []
+    assert box['hooks_on_page']['allocation'] == ['exp-allocate-link', 'sal-btn-allocate']
+    assert box['hooks_on_page']['attend'] == []
 
 
-def test_allocate_panel_without_a_name_search_is_not_typed_into(screen):
+@pytest.mark.parametrize('button, what', [
+    ('<button onclick="openAllocate()">참석자 (0)</button>', '참석자 버튼(글자)'),
+    ('<button aria-label="Attendees" onclick="openAllocate()">+</button>', '참석자 버튼(aria-label)'),
+    ('<a data-nuiexp="exp-attendees-link" href="javascript:void 0" onclick="openAllocate()">View</a>', '참석자 훅(data-nuiexp)'),
+])
+def test_attendee_link_opens_a_panel_with_a_name_search(screen, button, what):
+    """참석자라고 적힌 버튼·링크로 연 새 창에 이름 검색이 있으면 거기에만 친다."""
     show, notes = screen
-    box = watch(show(FORM % ALLOCATE_LINK, ALLOCATE_HINT='Search cost object'))['search_box']
-    assert notes == [] and box['found'] is False and box['openers_tried'] == ['exp-allocate-link(할당)']
+    box = watch(show(FORM % button, ALLOCATE_HINT='이름 또는 이메일 검색'))['search_box']
+    assert typed_into(notes) == ['alloc'] and 'toolbar-allocate' not in notes
+    assert box['typed'] and box['route'] == what and box['panel'] == 'new' and box['openers_tried'] == [what]
+
+
+def test_new_panel_without_a_name_search_is_not_typed_into(screen):
+    show, notes = screen
+    body = FORM % '<button onclick="openAllocate()">참석자 (0)</button>'
+    box = watch(show(body, ALLOCATE_HINT='Search cost object'))['search_box']
+    assert notes == [] and box['found'] is False and box['openers_tried'] == ['참석자 버튼(글자)']
 
 
 # --- 시험 자료: 저장은 확인된 참석자 창 안에서만 -------------------------------

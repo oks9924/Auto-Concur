@@ -135,6 +135,7 @@ class Concur:
         self.rows, self.our_search_works = list(rows), our_search_works
         self.submitted, self.page_says_submitted = submitted, None      # None: 우리 질의가 거부된다
         self.search_name, self.search_doc = 'GetAttendeesByPredictiveSearch', PAGE_SEARCH
+        self.link_mode = lambda expense_id: 'RW'                    # attendeesLinkAccessMode
         self.posts, self.clicked, self.typed, self.visited, self.handlers, self.keys = [], [], [], [], {}, []
         self.saved_attendee = self.option_picked = False
         self.context = SimpleNamespace(request=SimpleNamespace(post=self.post))
@@ -210,7 +211,8 @@ class Concur:
     # --- API
     def call(self, ctx, name, query, variables):
         if name == 'GetExistingExpenseEntry':
-            return {'existingExpenseForm': {'mainForm': {'attendeesLinkAccessMode': 'RW', 'fields': [
+            return {'existingExpenseForm': {'mainForm': {
+                'attendeesLinkAccessMode': self.link_mode(variables['expenseIdAsID']), 'fields': [
                 {'id': 'comment', 'label': '코멘트', 'value': {'stringValue': '비밀 코멘트'}},
                 {'id': 'custom10', 'label': '숙박 위치', 'options': [{'id': '1', 'value': '국내'}]}]}}}
         if name == 'GetAttendeesByPredictiveSearch':
@@ -268,11 +270,13 @@ def test_full_run_against_fake_concur(monkeypatch):
     assert out['forms']['01182 · 내부 직원간 식음료']['showAttendeeField=True'][1]['option_labels'] == ['국내']
     assert out['attendee_search']['people'][0]['picked_uniquely'] is True
     screen = out['attendee_screen_calls']
-    assert screen['expense']['picked_by'] == '참석자 있음 + 식음료 유형'
+    assert screen['expense']['picked_by'] == '참석자 있음 + 참석자 링크 보임(RW)'
+    assert screen['access_modes'] == {'01182 · 내부 직원간 식음료': 'RW'}
     assert page.typed == ['gildong.hong'] and td.SAVE_IN_PANEL not in page.clicked    # 치기만 하고 저장하지 않는다
     assert page.visited[-1] == URL
     box = dict(screen['search_box'])
     assert '저장을 누르지 않았습니다' in box.pop('save_call')
+    assert box.pop('hooks_on_page') is None and box.pop('rows_shown') is None    # 가짜 화면에는 훅이 없다
     assert box == dict(FOUND, typed=True, search_request_seen=True)
     assert screen['leaving'] == {'form_changed': False, 'unsaved_prompt': False, 'browser_asked_on_leave': []}
     assert page.keys == ['Escape']                            # 친 뒤에는 Escape 로 닫고 나온다
@@ -314,7 +318,7 @@ def test_screen_calls_survive_when_search_box_is_missing(monkeypatch):
     out = run(page, {})                                     # 기본 참석자도 없다 -> 'ki'
     screen = out['attendee_screen_calls']
     assert screen['search_term'] == '기본값(ki)' and page.typed == []
-    assert screen['search_box'] == {'found': False, 'url_route': '참석자 창이 열리지 않았습니다', 'openers_tried': [],
+    assert screen['search_box'] == {'found': False, 'hooks_on_page': None, 'url_route': '참석자 창이 열리지 않았습니다', 'openers_tried': [],
                                     'screen': {'dialogs': [], 'expenseFormVisible': True, 'hooks': []}}
     assert page.keys == [] and page.clicked == []           # 아무것도 누르지도 치지도 않았다
     assert [c['call'] for c in screen['calls']] == ['Attendee.GetAttendeeTypes', 'GetExpenseAttendees']
@@ -322,12 +326,35 @@ def test_screen_calls_survive_when_search_box_is_missing(monkeypatch):
     assert out['test_data']['attendee']['reason'] == '설정에 기본 참석자가 없습니다'
 
 
-def test_skips_when_no_meal_and_no_attendees(monkeypatch):
-    page = Concur(monkeypatch, [entry('P1', 'OTHER', 'Parking')])
+def test_no_screen_route_when_every_attendee_link_is_hidden(monkeypatch, capsys):
+    """세 번째 실측: 리포트의 유형이 모두 HIDDEN 이었다. 그런 경비에는 참석자 UI 가 없으니 열지 않는다."""
+    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals'), entry('P1', 'OTHER', 'Parking')])
+    page.link_mode = lambda expense_id: 'HIDDEN'
+    monkeypatch.setattr(console, 'confirm_action', lambda *a: pytest.fail('물을 것이 없다'))
+    out = run(page)
+    screen = out['attendee_screen_calls']
+    assert screen['skipped'] == s.NO_VISIBLE_LINK and screen['manual_steps'] == list(s.PREP_STEPS)
+    assert screen['access_modes'] == {'MEALS · Individual Meals': 'HIDDEN', 'OTHER · Parking': 'HIDDEN'}
+    assert not any('/expenses/' in url for url in page.visited) and page.clicked == [] and page.typed == []
+    assert 'Business Meals (Staff Only) (taxable)' in capsys.readouterr().out
+    attendee = out['test_data']['attendee']
+    assert attendee['ready'] is False and attendee['reason'] == s.NO_VISIBLE_LINK and page.writes() == []
+
+
+def test_picks_the_expense_whose_attendee_link_is_visible(monkeypatch):
+    rows = [entry('M1', 'MEALS', 'Individual Meals'), entry('P1', 'OTHER', 'Parking'),
+            entry('B1', 'BMEAL', 'Business Meals (Staff Only) (taxable)')]
+    page = Concur(monkeypatch, rows)
+    page.link_mode = lambda expense_id: 'RW' if expense_id == 'B1' else 'HIDDEN'
     monkeypatch.setattr(console, 'confirm_action', lambda message, action: False)
     out = run(page)
-    assert '없습니다' in out['attendee_screen_calls']['skipped']
-    assert not any('modal=attendees' in url for url in page.visited)
+    screen = out['attendee_screen_calls']
+    assert screen['expense']['type'] == 'BMEAL · Business Meals (Staff Only) (taxable)'
+    assert screen['expense']['picked_by'] == '식음료 유형 + 참석자 링크 보임(RW)'
+    assert [u for u in page.visited if '/expenses/' in u] == [URL + '/expenses/B1?modal=attendees&context=entry']
+    assert out['forms']['OTHER · Parking']['attendeesLinkAccessMode'] == 'HIDDEN'
+    # 못 읽은 경비는 보이는 것으로 치지 않는다
+    assert not s.Survey.link_visible('error: x') and not s.Survey.link_visible(None) and not s.Survey.link_visible('HIDDEN')
 
 
 # --- 2026-12-10 조사 결과에서 나온 것 ---------------------------------------------
