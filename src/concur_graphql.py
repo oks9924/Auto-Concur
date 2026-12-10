@@ -764,11 +764,9 @@ from .concur_attendee_search_document import DOCUMENT as SEARCH_ATTENDEES  # noq
 # 어떤 키를 고르는지 규칙은 아직 모른다 - 그래서 기본값으로 박아 두지 않는다.
 ATTENDEE_TYPE_KEYS: tuple[int, ...] = ()
 
-SAVE_ATTENDEES = '''mutation SaveExpenseAttendees($userId: String!, $contextRole: ContextRoleType!, $params: SaveAttendeesLegacyParams!, $skip: Boolean! = false) {
-  employee(userId: $userId, contextRole: $contextRole) {
-    saveAttendeesLegacy(params: $params) @skip(if: $skip) { status }
-  }
-}'''
+# 저장은 화면이 보내는 문서 그대로다(2026-12-10 survey11 실측). 전에는 `@skip` 을 붙인 우리 문서였다.
+# 문서는 `concur_attendee_save_document` 에 해시로 고정해 둔다.
+from .concur_attendee_save_document import DOCUMENT as SAVE_ATTENDEES_DOCUMENT  # noqa: E402
 
 
 # 화면이 `GetAttendeeTypes` 앞에 부르는 질의(2026-12-10 실측, inspect-out/survey5-documents.json).
@@ -1132,23 +1130,136 @@ def pick_attendee(query: str, found: list[dict]):
     return loose[0] if len(loose) == 1 else None
 
 
-def save_attendees(page, expense_id: str, chosen: list[dict], amounts: list[int]) -> Saved:
-    """참석자 목록을 **통째로 교체**한다. 보낼 목록을 확신할 때만 부른다."""
+ATTENDEE_HOLD = '참석자를 API로 저장했지만 결과가 계획과 같은지 확인하지 못했습니다 - Concur 에서 참석자를 직접 확인해 주세요'
+
+
+class AttendeeMismatch(MaybeSent):
+    """참석자를 보냈는데 다시 읽은 결과가 계획과 다르거나 확인되지 않았다. 다시 보내지도, 화면으로 또 하지도 않는다."""
+
+
+# 저장 뒤 목록 API 의 참석자 수를 다시 읽는 간격(초). survey11 에서 0 -> 1 이 됐다(조사는 20초까지 2초 간격으로 봤다).
+ATTENDEE_READBACK_WAITS = (0, 2, 2, 3, 3)
+_pause = time.sleep
+
+
+def attendee_amounts(amount: int, count: int) -> list[int]:
+    """참석자별 금액. 경비 금액을 똑같이 나누고 원 단위 나머지는 앞사람부터 1원씩(합 = 경비 금액).
+
+    화면이 어떤 규칙으로 정하는지는 아직 확인되지 않았다(survey11: 한 명일 때 정수 하나). 다음 조사의
+    `save_amount_relation` 이 확인한다(api_survey_testdata).
+    """
+    from .sheet import nightly_split
+    if count <= 0:
+        raise NotSent('참석자가 없습니다')
+    return nightly_split(amount, count)
+
+
+def _attendee_record(a: dict, amount: int) -> dict:
+    """검색 후보(CompactAttendee)에서 화면이 보내는 다섯 칸을 만든다. 하나라도 없으면 보내지 않는다(지어내지 않는다)."""
+    key, code = a.get('atnKey'), a.get('atnTypeCode')
+    version, count = a.get('versionNumber'), a.get('instanceCount')
+    if not isinstance(key, str) or not key or not isinstance(code, str) or not code:
+        raise NotSent('참석자 후보에 atnKey·atnTypeCode 가 없습니다')
+    for name, value in (('versionNumber', version), ('instanceCount', count)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise NotSent(f'참석자 후보에 정수 {name} 가 없습니다')
+    return {'atnKey': key, 'atnTypeCode': code, 'versionNumber': version,
+            'instanceCount': count, 'transactionAmount': amount}
+
+
+def _entry_now(page, expense_id: str, report_id: str, user_id: str, role: str) -> Entry:
+    forget(report_id)
+    found = [e for e in entries(page.context, report_id, user_id, role) if e.expense_id == expense_id]
+    if len(found) != 1:
+        raise GraphQLError(f'목록 API에서 경비 {expense_id[:8]} 를 하나로 찾지 못했습니다')
+    return found[0]
+
+
+def _attendee_count_after(page, expense_id: str, report_id: str, user_id: str, role: str, want: int):
+    """저장 뒤 목록 API 의 참석자 수. `want` 가 되면 바로, 아니면 마지막에 읽은 값(못 읽었으면 None)."""
+    count = None
+    for wait in ATTENDEE_READBACK_WAITS:
+        if wait:
+            _pause(wait)
+        try:
+            count = _entry_now(page, expense_id, report_id, user_id, role).attendee_count
+        except GraphQLError:
+            count = None
+        if count == want:
+            break
+    return count
+
+
+def save_attendees(page, expense_id: str, chosen: list[dict]) -> Saved:
+    """참석자를 화면과 같은 호출(`SaveExpenseAttendees`)로 저장한다.
+
+    **`saveAttendeesLegacy` 는 목록을 통째로 교체한다.** 그래서 지금 참석자가 **0명이라고 읽혔을 때만**
+    보낸다 - 그러면 보내는 목록이 곧 결과이고 지워질 사람이 없다. 이미 있는 참석자를 API 로 읽는
+    `Attendee.GetAttendeesForProdCode` 는 자리 인자 23개 중 12번 자리(6글자)의 뜻을 아직 몰라서
+    화면 없이는 부를 수 없다. 그래서 참석자가 이미 있으면 화면이 맞춘다(NotSent).
+
+    - 보내기 전의 실패는 전부 NotSent 다(화면 경로가 이어받는다). 검증 거절로 보이는 응답도 다시 읽은
+      참석자 수가 그대로 0 이면 NotSent 다.
+    - 보낸 뒤의 실패는 MaybeSent, 다시 읽은 참석자 수가 보낸 인원과 다르면 AttendeeMismatch 다.
+      둘 다 재시도도 화면 폴백도 하지 않는다.
+    금액은 지금 경비 금액(원화)을 인원수로 똑같이 나눈다(`attendee_amounts`).
+    """
     if not expense_id or not chosen:
         raise NotSent('저장할 참석자가 없습니다')
-    if len(chosen) != len(amounts):
-        raise NotSent('참석자 수와 금액 배분이 맞지 않습니다')
-    report_id, user_id, role = ids(page)
-    attendees = [{'atnKey': a['atnKey'], 'atnTypeCode': a.get('atnTypeCode'),
-                  'versionNumber': a.get('versionNumber'), 'instanceCount': 1,
-                  'transactionAmount': amount}
-                 for a, amount in zip(chosen, amounts)]
+    keys = [a.get('atnKey') for a in chosen]
+    if len(set(keys)) != len(keys):
+        raise NotSent('같은 참석자가 두 번 들어 있습니다')
+    try:
+        report_id, user_id, role = ids(page)
+        entry = _entry_now(page, expense_id, report_id, user_id, role)
+    except NotSent:
+        raise
+    except GraphQLError as exc:
+        raise NotSent(f'저장 전에 경비를 읽지 못했습니다: {exc}') from exc
+    if entry.attendee_count is None:
+        raise NotSent('지금 참석자 수를 읽지 못했습니다')
+    if entry.attendee_count != 0:
+        raise NotSent(f'이미 참석자 {entry.attendee_count}명이 있습니다 - 목록을 통째로 바꾸는 저장이라 화면에서 맞춥니다')
+    if entry.amount is None or entry.foreign:
+        raise NotSent('원화 금액을 확인하지 못한 경비라 참석자 금액을 나누지 않았습니다')
+    amounts = attendee_amounts(entry.amount, len(chosen))
+    attendees = [_attendee_record(a, amount) for a, amount in zip(chosen, amounts)]
     args = {'userId': user_id, 'contextRole': role,
             'params': {'reportId': report_id, 'entryId': expense_id, 'attendees': attendees}}
-    _write(page.context, 'SaveExpenseAttendees', SAVE_ATTENDEES, args, dry=True)
-    _write(page.context, 'SaveExpenseAttendees', SAVE_ATTENDEES, args, dry=False)
+    try:
+        data = _write(page.context, 'SaveExpenseAttendees', SAVE_ATTENDEES_DOCUMENT, args, verbatim=True, dry=False)
+    except MaybeSent as exc:
+        raise _judge_attendee_refusal(page, exc, expense_id, report_id, user_id, role) from exc
     forget(report_id)
+    wrote(expense_id)
+    saved = ((data.get('employee') or {}).get('saveAttendeesLegacy') if isinstance(data.get('employee'), dict)
+             else None)
+    status = saved.get('status') if isinstance(saved, dict) else None
+    if not isinstance(status, str) or not status:
+        raise AttendeeMismatch(f'{ATTENDEE_HOLD} (경비 {expense_id[:8]}: 저장 응답에 status 가 없습니다)')
+    count = _attendee_count_after(page, expense_id, report_id, user_id, role, len(attendees))
+    if count != len(attendees):
+        shown = '읽지 못함' if count is None else f'{count}명'
+        raise AttendeeMismatch(f'{ATTENDEE_HOLD} (경비 {expense_id[:8]}: 보낸 {len(attendees)}명 / '
+                               f'다시 읽은 참석자 수 {shown}, 응답 status {status})')
     return Saved(expense_id, False, (), ())
+
+
+def _judge_attendee_refusal(page, exc: MaybeSent, expense_id: str, report_id: str,
+                            user_id: str, role: str) -> GraphQLError:
+    """참석자 저장 실패를 NotSent(화면으로 가도 됨) 또는 MaybeSent(멈춤)로 가른다.
+
+    검증 거절로 보여도 다시 읽은 참석자 수가 저장 전과 같은 0 일 때만 NotSent 다.
+    """
+    if not is_validation_refusal(exc):
+        return exc
+    try:
+        count = _entry_now(page, expense_id, report_id, user_id, role).attendee_count
+    except GraphQLError as again:
+        return MaybeSent(f'{exc} (검증 거절로 보이지만 참석자 수를 다시 읽지 못했습니다: {again})')
+    if count != 0:
+        return MaybeSent(f'{exc} (검증 거절로 보이지만 참석자 수가 0 -> {count} 로 읽혔습니다)')
+    return NotSent(f'참석자 저장 문서·변수를 Concur 가 실행 전에 거절했습니다 - 참석자 수 변화 없음 ({exc})')
 
 
 # ---------------------------------------------------------------------------

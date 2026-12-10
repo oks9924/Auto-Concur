@@ -448,6 +448,7 @@ def add_attendee(survey, plan: dict) -> dict:
     try:
         _add_on_screen(survey, expense, term, out)
     finally:
+        out['save_amount_relation'] = save_amount_relation(survey, expense)
         out['calls'] = survey.stop_capture()
     if not out['saved']:
         return out
@@ -458,6 +459,59 @@ def add_attendee(survey, plan: dict) -> dict:
     if isinstance(resent.get('records'), int):
         resent['records_equal_1'] = resent['records'] == 1
     return out
+
+
+def _relation(amount, entry_amount, split: list) -> str:
+    """보낸 참석자 금액이 경비 금액과 어떤 관계인가. 값은 남기지 않는다."""
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+        return 'not_number'
+    if amount == 0:
+        return 'zero'
+    if isinstance(entry_amount, (int, float)) and amount == entry_amount:
+        return 'equal_entry'
+    if amount in split:
+        return 'equal_split'
+    return 'other'
+
+
+def save_amount_relation(survey, expense: dict) -> dict:
+    """화면이 보낸 SaveExpenseAttendees 의 참석자별 transactionAmount 가 경비 금액과 어떤 관계인가.
+
+    실제 경로(`gq.attendee_amounts`)는 '경비 금액을 인원수로 똑같이 나눔' 으로 보낸다 - 그게 맞는지 확인한다.
+    각 참석자의 versionNumber·instanceCount 가 화면의 검색 후보(CompactAttendee)의 값과 같은지도 본다.
+    결과에는 관계(equal_entry·equal_split·zero·other)와 같음 여부만 남는다. 값은 남기지 않는다.
+    """
+    from .sheet import nightly_split
+    cap = getattr(survey, '_cap', None) or {'captured': []}
+    sent = []
+    for c in cap['captured']:
+        payloads = c['payload'] if isinstance(c['payload'], list) else [c['payload']]
+        for x in payloads:
+            if isinstance(x, dict) and x.get('operationName') == 'SaveExpenseAttendees':
+                params = (x.get('variables') or {}).get('params') or {}
+                if isinstance(params.get('attendees'), list):
+                    sent.append(params['attendees'])
+    if not sent:
+        return {'saves': 0}
+    people = [a for a in sent[-1] if isinstance(a, dict)]
+    entry_amount = (expense.get('transactionAmount') or {}).get('value')
+    split = nightly_split(int(entry_amount), len(people)) if (
+        isinstance(entry_amount, int) and not isinstance(entry_amount, bool) and people) else []
+    amounts = [a.get('transactionAmount') for a in people]
+    who = getattr(survey, 'picked_attendee', None)
+
+    def same(a, key):
+        if not isinstance(who, dict) or a.get('atnKey') != who.get('atnKey'):
+            return 'no_candidate'
+        return 'same_as_candidate' if a.get(key) == who.get(key) else 'other'
+    numbers = [x for x in amounts if isinstance(x, (int, float)) and not isinstance(x, bool)]
+    return {'saves': len(sent), 'attendees': len(people),
+            'relations': [_relation(x, entry_amount, split) for x in amounts],
+            'sum_equals_entry': (len(numbers) == len(amounts) and isinstance(entry_amount, (int, float))
+                                 and sum(numbers) == entry_amount),
+            'entry_is_krw': (expense.get('transactionAmount') or {}).get('currencyCode') == 'KRW',
+            'versionNumber': [same(a, 'versionNumber') for a in people],
+            'instanceCount': [same(a, 'instanceCount') for a in people]}
 
 
 def _form_ok(survey, out: dict) -> bool:

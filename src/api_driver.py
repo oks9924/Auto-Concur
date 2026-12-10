@@ -184,7 +184,14 @@ class ApiDetailDriver(DetailDriver):
             return self._apply_lodging(plan)
         # 유형·목적·코멘트·참석자는 API. 보내기 전에 막히면 Driver 가 화면으로 넘긴다.
         self.saved_attendees = None
-        done = Driver.apply_edit(self, plan)
+        try:
+            done = Driver.apply_edit(self, plan)
+        except gq.MaybeSent:
+            if plan.attendee:
+                # 보냈는지·맞게 됐는지 모른다. 이번 실행의 확인은 '아직 안 됨' 으로 두어 확인 필요로 남긴다.
+                self._attendees.pop(plan.row.expense_id, None)
+                self._screen_attendees.discard(plan.row.expense_id)
+            raise
         if plan.attendee:
             if self.saved_attendees is None:
                 self._screen_attendees.add(plan.row.expense_id)  # 화면으로 넣었다 → 확인도 화면

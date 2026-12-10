@@ -16,10 +16,13 @@ def clean(monkeypatch):
     gq._IDS.clear()
     gq._EMP_KEYS.clear()
     monkeypatch.delenv('AUTO_CONCUR_NO_GRAPHQL', raising=False)
+    yield
+    gq._JUST_WROTE.clear()   # 저장이 남긴 '방금 쓴 경비' 가 다른 파일의 시험에 새지 않게
+    gq.forget()
 
 
-def person(key, first, last, mail, version=3, code='EMPL'):
-    return {'atnKey': key, 'atnTypeCode': code, 'versionNumber': version,
+def person(key, first, last, mail, version=3, code='EMPL', instances=1):
+    return {'atnKey': key, 'atnTypeCode': code, 'versionNumber': version, 'instanceCount': instances,
             'firstName': first, 'lastName': last, 'preferredName': f'{last} {first}',
             'emailAddress': mail}
 
@@ -94,33 +97,142 @@ IDENTIFIED = Res({'data': {'employee': {
 
 def writes(page):
     return [kw for _, kw in page.sent
-            if kw.get('data', {}).get('variables', {}).get('skip') is False]
+            if kw.get('data', {}).get('operationName') == 'SaveExpenseAttendees']
 
 
-def test_버전_번호를_같이_보낸다():
-    """낙관적 동시성이다. 남이 먼저 바꿨으면 우리가 덮지 않게 한다."""
-    page = Page([IDENTIFIED, Res({'data': {}}), Res({'data': {}})])
-    gq.save_attendees(page, 'E1', [OH, HONG], [8500, 8500])
-    sent = writes(page)[0]['data']['variables']['params']['attendees']
-    assert [a['versionNumber'] for a in sent] == [3, 3]
-    assert [a['atnKey'] for a in sent] == ['K1', 'K2']
-    assert [a['transactionAmount'] for a in sent] == [8500, 8500]
-    assert all(a['instanceCount'] == 1 for a in sent)
+def listing(count, amount=17000, currency='KRW'):
+    """GetExistingExpenseEntries 응답. 경비 E1 하나, 참석자 count 명."""
+    return Res({'data': {'reportEntriesDetails': {'reportId': 'R1', 'entries': [{
+        'expenseId': 'E1', 'summary': {
+            'id': 'E1', 'transactionDate': '2026-11-20',
+            'transactionAmount': {'value': amount, 'currencyCode': currency},
+            'postedAmount': {'value': amount, 'currencyCode': 'KRW'},
+            'attendeeCount': count, 'meta': {}}}]}}})
 
 
-def test_보내기_전에_검증한다():
-    page = Page([IDENTIFIED, Res({'data': {}}), Res({'data': {}})])
-    gq.save_attendees(page, 'E1', [OH], [1000])
-    dry = [kw for _, kw in page.sent
-           if kw.get('data', {}).get('variables', {}).get('skip') is True]
-    assert len(dry) == 1 and len(writes(page)) == 1
+SAVED = Res({'data': {'employee': {'saveAttendeesLegacy': {'status': 'SUCCESS', '__typename': 'S'},
+                                   '__typename': 'E'}}})
+
+
+@pytest.fixture
+def no_wait(monkeypatch):
+    waited = []
+    monkeypatch.setattr(gq, '_pause', waited.append)
+    return waited
+
+
+def test_저장_문서는_화면_문서_그대로다():
+    import hashlib
+    from src import concur_attendee_save_document as doc
+    assert hashlib.sha256(doc.DOCUMENT.encode()).hexdigest() == doc.SHA256
+    assert gq.SAVE_ATTENDEES_DOCUMENT is doc.DOCUMENT
+    assert '$skip' not in doc.DOCUMENT and 'saveAttendeesLegacy(params: $params)' in doc.DOCUMENT
+
+
+def test_0명일_때_새_참석자만_통째로_보낸다(no_wait):
+    """통째 교체다. 0명이라고 읽힌 경비라서 보내는 목록이 곧 결과다 - 지워질 사람이 없다."""
+    page = Page([IDENTIFIED, listing(0), SAVED, listing(2)])
+    gq.save_attendees(page, 'E1', [OH, HONG])
+    sent = writes(page)
+    assert len(sent) == 1
+    data = sent[0]['data']
+    assert data['query'] == gq.SAVE_ATTENDEES_DOCUMENT
+    assert data['variables'] == {'userId': 'U1', 'contextRole': 'TRAVELER', 'params': {
+        'reportId': 'R1', 'entryId': 'E1', 'attendees': [
+            {'atnKey': 'K1', 'atnTypeCode': 'EMPL', 'versionNumber': 3, 'instanceCount': 1, 'transactionAmount': 8500},
+            {'atnKey': 'K2', 'atnTypeCode': 'EMPL', 'versionNumber': 3, 'instanceCount': 1, 'transactionAmount': 8500}]}}
+    assert 'skip' not in data['variables']          # 화면 문서에는 $skip 이 없다 - 사전검증 없이 한 번
+    assert no_wait == []                            # 바로 2명으로 읽혔다
+
+
+def test_금액은_경비_금액을_똑같이_나누고_합이_맞는다(no_wait):
+    page = Page([IDENTIFIED, listing(0, amount=10000), SAVED, listing(3)])
+    gq.save_attendees(page, 'E1', [OH, HONG, OTHER_OH])
+    amounts = [a['transactionAmount'] for a in writes(page)[0]['data']['variables']['params']['attendees']]
+    assert amounts == [3334, 3333, 3333] and sum(amounts) == 10000
+    assert gq.attendee_amounts(17000, 1) == [17000]
+
+
+def test_이미_참석자가_있으면_보내지_않는다(no_wait):
+    """있는 참석자를 API로 읽을 길이 아직 없다. 통째 교체로 그 사람들을 지우지 않게 화면에 맡긴다."""
+    page = Page([IDENTIFIED, listing(1)])
+    with pytest.raises(gq.NotSent, match='이미 참석자 1명'):
+        gq.save_attendees(page, 'E1', [OH])
+    assert writes(page) == []
+
+
+@pytest.mark.parametrize('reply', [listing(None), listing(0, currency='USD'), Res({}, 500)])
+def test_지금_상태를_모르면_보내지_않는다(reply, no_wait):
+    page = Page([IDENTIFIED, reply, reply])
+    with pytest.raises(gq.NotSent):
+        gq.save_attendees(page, 'E1', [OH])
+    assert writes(page) == []
+
+
+def test_후보에_정수_칸이_없으면_지어내지_않는다(no_wait):
+    broken = dict(OH, instanceCount=None)
+    page = Page([IDENTIFIED, listing(0)])
+    with pytest.raises(gq.NotSent, match='instanceCount'):
+        gq.save_attendees(page, 'E1', [broken])
+    assert writes(page) == []
+
+
+def test_같은_사람이_두_번이면_보내지_않는다():
+    page = Page([])
+    with pytest.raises(gq.NotSent, match='두 번'):
+        gq.save_attendees(page, 'E1', [OH, OH])
+    assert page.sent == []
 
 
 def test_참석자가_없으면_아무것도_보내지_않는다():
     page = Page([])
     with pytest.raises(gq.NotSent):
-        gq.save_attendees(page, 'E1', [], [])
+        gq.save_attendees(page, 'E1', [])
     assert page.sent == []
+
+
+def test_검증_거절이고_참석자가_그대로_0명이면_NotSent(no_wait):
+    page = Page([IDENTIFIED, listing(0), Res({}, 400), listing(0)])
+    with pytest.raises(gq.NotSent, match='참석자 수 변화 없음'):
+        gq.save_attendees(page, 'E1', [OH])
+    assert len(writes(page)) == 1
+
+
+def test_보냈는데_결과를_모르면_MaybeSent_재시도_없음(no_wait):
+    page = Page([IDENTIFIED, listing(0), Res({}, 502)])
+    with pytest.raises(gq.MaybeSent) as caught:
+        gq.save_attendees(page, 'E1', [OH])
+    assert not isinstance(caught.value, gq.NotSent)
+    assert len(writes(page)) == 1
+
+
+def test_검증_거절로_보여도_참석자가_생겼으면_MaybeSent(no_wait):
+    page = Page([IDENTIFIED, listing(0), Res({}, 400), listing(1)])
+    with pytest.raises(gq.MaybeSent, match='0 -> 1') as caught:
+        gq.save_attendees(page, 'E1', [OH])
+    assert not isinstance(caught.value, gq.NotSent)
+
+
+def test_다시_읽은_참석자_수가_다르면_확인_필요(no_wait):
+    """보낸 2명이 끝내 2명으로 안 읽히면 멈춘다. 다시 보내지도 화면으로 또 하지도 않는다."""
+    page = Page([IDENTIFIED, listing(0), SAVED] + [listing(1) for _ in gq.ATTENDEE_READBACK_WAITS])
+    with pytest.raises(gq.AttendeeMismatch, match='보낸 2명 / 다시 읽은 참석자 수 1명') as caught:
+        gq.save_attendees(page, 'E1', [OH, HONG])
+    assert gq.ATTENDEE_HOLD in str(caught.value) and isinstance(caught.value, gq.MaybeSent)
+    assert len(writes(page)) == 1
+    assert no_wait == [w for w in gq.ATTENDEE_READBACK_WAITS if w]
+
+
+def test_늦게_따라오면_기다렸다가_맞으면_끝(no_wait):
+    page = Page([IDENTIFIED, listing(0), SAVED, listing(0), listing(1)])
+    gq.save_attendees(page, 'E1', [OH])
+    assert len(writes(page)) == 1 and len(no_wait) == 1
+
+
+def test_응답에_status_가_없으면_확인_필요(no_wait):
+    page = Page([IDENTIFIED, listing(0), Res({'data': {'employee': None}})])
+    with pytest.raises(gq.AttendeeMismatch, match='status'):
+        gq.save_attendees(page, 'E1', [OH])
 
 
 def no_emp_key(monkeypatch):
@@ -222,7 +334,7 @@ def driver(monkeypatch, found_for, amount=17000):
     monkeypatch.setattr(gq, 'search_attendees',
                         lambda page, terms, keys: found_for.get(terms, []))
     monkeypatch.setattr(gq, 'save_attendees',
-                        lambda page, eid, chosen, amounts: sent.append((chosen, amounts)))
+                        lambda page, eid, chosen: sent.append(chosen))
     row = Row(index=0, when=None, amount=amount, text='', expense_id='E1')
     d = Driver(Page([]), 'https://eu2.concursolutions.com/nui/expense/reports/R1', None)
     d.guard = lambda: None
@@ -234,9 +346,7 @@ def test_둘_다_고르면_둘을_보낸다(monkeypatch):
     plan = Plan(row=row, type_code=None, type_label='식음료',
                 attendee='kyungsik.oh@example.com, hong.gildong@example.com')
     assert d._attendees_by_api(plan) == '참석자 2명'
-    chosen, amounts = sent[0]
-    assert [a['atnKey'] for a in chosen] == ['K1', 'K2']
-    assert sum(amounts) == 17000       # 합이 경비 금액과 맞는다
+    assert [a['atnKey'] for a in sent[0]] == ['K1', 'K2']
 
 
 def test_한_명이라도_애매하면_아무도_안_보낸다(monkeypatch):
@@ -264,7 +374,7 @@ def test_같은_사람을_두_번_적어도_한_번만(monkeypatch):
     plan = Plan(row=row, type_code=None, type_label='식음료',
                 attendee='kyungsik.oh@example.com, Oh Kyungsik')
     assert d._attendees_by_api(plan) == '참석자 1명'
-    assert len(sent[0][0]) == 1
+    assert len(sent[0]) == 1
 
 
 def test_참석자가_애매하면_화면_경로로_간다(monkeypatch):
@@ -276,3 +386,29 @@ def test_참석자가_애매하면_화면_경로로_간다(monkeypatch):
     plan = Plan(row=row, type_code=None, type_label='식음료', attendee='없는사람')
     d.apply_edit(plan)
     assert went == [1] and sent == []
+
+
+def _raise(exc):
+    def go(*a, **k):
+        raise exc
+    return go
+
+
+def test_이미_참석자가_있어_못_보내면_화면이_맞춘다(monkeypatch):
+    """save_attendees 의 NotSent(이미 참석자 있음)는 화면 경로로 넘어간다 - 아무것도 안 보냈다."""
+    d, row, _, Plan = driver(monkeypatch, {'kyungsik.oh': [OH]})
+    monkeypatch.setattr(gq, 'save_attendees', _raise(gq.NotSent('이미 참석자 1명이 있습니다')))
+    went = []
+    monkeypatch.setattr('src.fix_expenses.apply_plan', lambda *a, **k: went.append(1) or 'ok')
+    d.apply_edit(Plan(row=row, type_code=None, type_label='식음료', attendee='kyungsik.oh'))
+    assert went == [1]
+
+
+def test_보낸_뒤_결과가_다르면_화면으로_가지_않는다(monkeypatch):
+    d, row, _, Plan = driver(monkeypatch, {'kyungsik.oh': [OH]})
+    monkeypatch.setattr(gq, 'save_attendees', _raise(gq.AttendeeMismatch(gq.ATTENDEE_HOLD)))
+    went = []
+    monkeypatch.setattr('src.fix_expenses.apply_plan', lambda *a, **k: went.append(1) or 'ok')
+    with pytest.raises(gq.AttendeeMismatch):
+        d.apply_edit(Plan(row=row, type_code=None, type_label='식음료', attendee='kyungsik.oh'))
+    assert went == []
