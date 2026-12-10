@@ -42,7 +42,7 @@ document.addEventListener('input', e => {
       box.id = 'outside';
       if (!tag) box.setAttribute('role', 'listbox');
       box.style.cssText = 'position:fixed;top:' + (window.FAR ? 5 : 560) + 'px;left:520px;width:300px;height:80px';
-      document.body.appendChild(box);
+      (window.INTO ? document.getElementById(window.INTO) : document.body).appendChild(box);  // 목록이 그려지는 틀
     }
     box.innerHTML = html;
     if (window.OUTSIDE === 2) {     // 이어지지 않은 목록이 둘 생긴다
@@ -502,3 +502,44 @@ def test_search_response_with_two_unpickable_candidates_is_refused(screen):
     other = dict(HONG, atnKey='L' * 20, emailAddress='gildong.hong2@x.com')
     out = add(show(FORM % '' + POPOVER, people=[dict(HONG, emailAddress='gh@x.com'), other]))
     assert out['saved'] is False and '후보 2명' in out['reason'] and notes.count('save-inside') == 0
+
+
+# --- 아홉 번째 실측: 참석자 창과 경비 폼이 같은 전체 화면 덮개 안에 있다 -----------------------
+# 결과 목록(ul role=listbox, li role=option 1개)은 덮개 안(body 바로 밑이 아님)에, 검색창 12px 밑에 그려졌다.
+# 덮개가 경비 폼 칸도 품고 있어서 '폼 칸을 품은 조상'으로 보던 규칙이 under_form 으로 거절했다.
+def overlay(inner: str) -> str:
+    return ('<div role="dialog" data-nuiexp="full-page-busyIndicator-content">'
+            '<div data-nuiexp="full-page-overlay-content" id="fpo">' + inner + '</div></div>')
+
+
+def test_run9_list_inside_the_full_page_overlay_is_accepted(screen):
+    show, notes = screen
+    out = add(show(overlay(FORM % '' + POPOVER), OUTSIDE=1, INTO='fpo',
+                   TEXTS=['Hong, Gildong · gildong.hong@x.com']))
+    assert out['saved'] is True and out['matching_options'] == 1 and 'save-inside' in notes
+    assert 'save-outside' not in notes and typed_into(notes) == ['popin']
+    one = out['options_seen']['unlinked_lists'][0]
+    assert out['options_seen']['unlinked_verdict'] == 'accepted' and out['options_seen']['focus_in_dialog'] is True
+    assert one['under_form'] is False and one['placement'] == 'other_dialog' and one['body_child'] is False
+    assert one['hooks'] == ['full-page-overlay-content', 'full-page-busyIndicator-content']   # 실측 그대로
+    assert one['below_input'] is True and 0 <= one['gap_px'] <= 300
+    assert one['items'] == [{'tag': 'li', 'role': 'option', 'matches_email': True, 'matches_name_tokens': True}]
+
+
+def test_run9_shape_with_the_attendee_dialog_outside_the_overlay_is_accepted_too(screen):
+    show, notes = screen
+    out = add(show(overlay(FORM % '') + POPOVER, OUTSIDE=1, INTO='fpo'))
+    assert out['saved'] is True and out['options_seen']['unlinked_verdict'] == 'accepted'
+
+
+@pytest.mark.parametrize('body, into', [
+    (overlay((FORM % '<div id="inform"></div>') + POPOVER), 'inform'),        # 경비 폼 틀 안
+    (overlay(FORM % '' + '<div data-nuiexp="field-custom14" id="inform"></div>' + POPOVER), 'inform'),  # 칸 틀 밑
+    (overlay(FORM % '' + '<form id="inform"></form>' + POPOVER), 'inform'),
+])
+def test_list_inside_the_expense_form_is_still_refused(screen, body, into):
+    show, notes = screen
+    out = add(show(body, OUTSIDE=1, INTO=into))
+    assert out['saved'] is False and out['options_seen']['unlinked_verdict'] == 'under_form'
+    assert out['options_seen']['unlinked_lists'][0]['under_form'] is True
+    assert 'save-inside' not in notes and 'save-outside' not in notes and not any(n.startswith('pick') for n in notes)

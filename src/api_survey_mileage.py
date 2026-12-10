@@ -16,7 +16,9 @@ GetNewExpenseEntry · SaveNewExpenseEntry)를 쓴다. 2026-12-10 실측에서 �
      - 화면으로 시험 경비 **한 건**을 만든다: 설정의 기본 차량(폼의 선택지와 유일하게 맞을 때만), 오늘,
        TEST A → TEST B, 1 km, 1명, 코멘트 MARK. 저장할 때 화면이 보내는 요청(`fields` 의 입력 키까지)을 잡는다.
      - API 로 새 경비가 정확히 한 건이고 코멘트가 MARK 인지 확인한다.
-     - 화면의 삭제(`delete-expense`)로 지운다. 확인 단추는 **확인된 삭제 확인 창 안의 것만** 누른다.
+     - 리포트 목록에서 그 경비의 줄 **하나만** 체크하고(경비 ID 를 단 줄, 없으면 마일리지·오늘·그 금액이 모두 맞는
+       줄이 딱 하나일 때만) 목록의 삭제(`delete-expense`, 하나일 때만)로 지운다. 확인 단추는 **확인된 삭제 확인 창
+       안의 것만** 누른다.
        그때 화면이 보내는 삭제 요청도 잡는다. 경비 수가 처음과 같아졌는지 API 로 확인한다.
      - 하나라도 확실하지 않으면 멈추고 손으로 지우는 순서를 콘솔과 결과 파일에 남긴다.
 
@@ -73,12 +75,12 @@ COUNT_CHANGED_STEPS = (
 CLEANUP_STEPS = (
     '제출하지 않은 그 리포트를 엽니다',
     f"코멘트가 '{MARK}' 인 마일리지 경비(오늘 날짜, {TEST_ORIGIN} → {TEST_DESTINATION}, 1 km)를 찾습니다",
-    '그 경비를 열고 Delete(삭제)를 누른 뒤 확인합니다',
+    '그 줄 하나만 체크하고 목록 위의 삭제(Delete)를 누른 뒤 확인합니다',
     '리포트에 그 경비가 남아 있지 않은지 확인합니다',
 )
 LEFTOVER_STEPS = (
     f"리포트에 코멘트가 '{MARK}' 인 마일리지 경비가 이미 있습니다(지난 시험의 것)",
-    '그 경비를 열고 Delete(삭제)를 누른 뒤 확인합니다',
+    '그 줄 하나만 체크하고 목록 위의 삭제(Delete)를 누른 뒤 확인합니다',
     'survey.bat 을 다시 돌립니다',
 )
 
@@ -160,10 +162,63 @@ DELETE_BUTTON_JS = "() => {" + _HELPERS + """
   return {selector: '[data-auto-m-del="1"]', count: 1};
 }"""
 
-# 지금 화면의 코멘트 칸 값들(메모리에서만 견준다). 지울 경비가 우리 시험 경비인지 한 번 더 본다.
-COMMENT_VALUES_JS = "() => {" + _HELPERS + """
-  return [...document.querySelectorAll('#comment, [name="comment"], textarea[id*="comment" i]')]
-    .filter(visible).map(el => String(el.value || ''));
+# 리포트 목록의 경비 줄. 2026-12-10 아홉 번째 실측: 저장하면 화면은 리포트 목록으로 돌아오고, 지우기 단추
+# (delete-expense)는 경비 상세가 아니라 목록 도구줄(entries-toolbar)에 있다 - 줄을 체크해야 쓸 수 있다.
+# 줄 = 목록 표(report-entries-table, 보이는 것 하나) 안의 행 가운데 체크박스(모두 선택 exp-chk-all-entries 제외)가
+# 하나인 가장 안쪽 행. 줄 글자 = 체크박스 라벨('경비, 자동차 마일리지, KRW 280, 날짜, 2026-12-10 선택') + 행 글자.
+_ROWS = _HELPERS + r"""
+  const ALL = '[data-nuiexp="exp-chk-all-entries"]';
+  const tables = () => [...document.querySelectorAll('[data-nuiexp="report-entries-table"]')].filter(visible);
+  const boxesOf = (r) => [...r.querySelectorAll('input[type="checkbox"], [role="checkbox"]')]
+    .filter(b => !b.matches(ALL) && !b.closest(ALL));
+  const rowsOf = (t) => {
+    const rows = [...t.querySelectorAll('[role="row"], tr')].filter(r => visible(r) && boxesOf(r).length === 1);
+    return rows.filter(r => !rows.some(x => x !== r && r.contains(x)));
+  };
+  const isOn = (b) => !!b && (b.checked === true || b.getAttribute('aria-checked') === 'true');
+  const allOn = () => [...document.querySelectorAll(ALL)].some(x => isOn(x)
+    || [...x.querySelectorAll('input[type="checkbox"], [role="checkbox"]')].some(isOn));
+  const rowText = (r) => { const b = boxesOf(r)[0];
+    return norm([labelOf(b), b.getAttribute('aria-label'), r.innerText].filter(Boolean).join(' ')); };
+  const MILE = /mileage|마일리지/i;
+"""
+# 지울 줄 고르기: 그 경비 ID 를 속성에 단 줄이 있으면 그것(딱 하나, 마일리지 줄이어야 한다), 없으면 마일리지 · 그 날짜 ·
+# 그 금액이 모두 맞는 줄이 딱 하나일 때만. 체크된 줄이 이미 있으면 고르지 않는다. 고른 줄의 체크박스(숨었으면 그 겉)를 표시한다.
+ROW_PICK_JS = "(q) => {" + _ROWS + r"""
+  const ts = tables();
+  if (ts.length !== 1) return {tables: ts.length};
+  const rows = rowsOf(ts[0]);
+  const out = {tables: 1, rows: rows.length,
+               checked_before: rows.filter(r => isOn(boxesOf(r)[0])).length + (allOn() ? 1 : 0)};
+  const hasId = (r) => !!q.id && [r, ...r.querySelectorAll('*')]
+    .some(e => [...e.attributes].some(a => a.value.includes(q.id)));
+  const byId = rows.filter(hasId);
+  const plain = (x) => x.replace(/(\d),(?=\d{3})/g, '$1');
+  const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const amounts = (q.amounts || []).map(a => new RegExp('(^|[^\\d.,])' + esc(a) + '(?![\\d])'));
+  const mileToday = rows.filter(r => MILE.test(rowText(r)) && !!q.date && rowText(r).includes(q.date));
+  const match = mileToday.filter(r => amounts.some(re => re.test(plain(rowText(r)))));
+  Object.assign(out, {by_id: byId.length, mileage_today: mileToday.length, matching: match.length,
+                      how: byId.length ? 'expense_id' : 'mileage_date_amount'});
+  const mine = byId.length ? byId : match;
+  if (mine.length !== 1 || out.checked_before) return out;
+  if (!MILE.test(rowText(mine[0]))) return Object.assign(out, {how: 'expense_id_row_not_mileage'});
+  const b = boxesOf(mine[0])[0];
+  const target = visible(b) ? b : (b.closest('label') || b.parentElement);
+  if (!target || !mine[0].contains(target) || !visible(target)) return out;
+  document.querySelectorAll('[data-auto-m-row]').forEach(e => e.removeAttribute('data-auto-m-row'));
+  document.querySelectorAll('[data-auto-m-tick]').forEach(e => e.removeAttribute('data-auto-m-tick'));
+  mine[0].setAttribute('data-auto-m-row', '1');
+  target.setAttribute('data-auto-m-tick', '1');
+  return Object.assign(out, {selector: '[data-auto-m-tick="1"]'});
+}"""
+# 체크된 줄이 표시한 그 줄 하나뿐이고 모두 선택은 꺼져 있는가.
+ROW_CHECKED_JS = "() => {" + _ROWS + r"""
+  const ts = tables();
+  if (ts.length !== 1) return {ok: false, tables: ts.length};
+  const on = rowsOf(ts[0]).filter(r => isOn(boxesOf(r)[0]));
+  const ours = on.length === 1 && on[0].getAttribute('data-auto-m-row') === '1';
+  return {ok: ours && !allOn(), checked: on.length, ours, all: allOn()};
 }"""
 
 # 훅이 정확히 하나 보이고, 그것이(또는 그 안의 것이) 칠 수 있는 입력칸 하나일 때만 표시한다.
@@ -461,6 +516,31 @@ def _save_keys(calls: dict, phases) -> list[dict]:
     return out
 
 
+def _delete_keys(calls: dict, phases) -> list[dict]:
+    """지우기 동안 화면이 보낸 쓰기의 꼴: GraphQL 쓰기 + 이름에 delete/remove 가 든 구형 라우터 호출. 값은 이미 가려져 있다."""
+    out = []
+    for row in calls.get('calls') or []:
+        if row.get('phase') not in phases:
+            continue
+        if row.get('kind') == 'graphql' and row.get('is_read') is False:
+            variables = row.get('variables')
+            out.append({'kind': 'graphql', 'call': row.get('call'), 'document': row.get('document'),
+                        'variable_names': sorted(variables) if isinstance(variables, dict) else None,
+                        'variables': variables})
+        elif row.get('kind') == 'legacy' and re.search(r'delete|remove', str(row.get('call')), re.I):
+            out.append({'kind': 'legacy', 'call': row.get('call'), 'data': row.get('data'), 'args': row.get('args')})
+    return out
+
+
+def _amount_texts(value) -> list[str]:
+    """목록 줄에 보일 금액 글자(천 단위 쉼표는 견줄 때 뺀다). 280 -> ['280'], 12.5 -> ['12.5', '12.50']."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return []
+    if float(value).is_integer():
+        return [str(int(value))]
+    return sorted({repr(float(value)), f'{value:.2f}'})
+
+
 # --- 화면 조작 -------------------------------------------------------------------
 def _leave(survey) -> dict:
     """저장하지 않고 리포트로 돌아간다. 브라우저가 '나가시겠습니까'를 물으면 나간다."""
@@ -610,7 +690,7 @@ def confirmation_text(p: dict, today: date) -> str:
         f'{TEST_ORIGIN} → {TEST_DESTINATION}, {TEST_DISTANCE} km, 탑승자 {TEST_PASSENGERS}명, 코멘트 \'{MARK}\'',
         '     (금액은 Concur 가 요율로 계산합니다. 저장할 때 화면이 보내는 요청을 기록합니다)',
         '  2. API 로 새 경비가 정확히 한 건이고 코멘트가 맞는지 확인',
-        "  3. 그 경비를 화면의 삭제 단추로 지우기 - 삭제 확인 창이 확인될 때만 '삭제'를 누릅니다",
+        "  3. 리포트 목록에서 그 경비 줄 하나만 체크해 화면의 삭제 단추로 지우기 - 삭제 확인 창이 확인될 때만 '삭제'를 누릅니다",
         '  4. 경비 수가 처음과 같아졌는지 API 로 확인',
         '  리포트 상태: 제출 전으로 읽혔습니다.',
         '  어느 단계든 확실하지 않으면 멈추고, 손으로 지우는 순서를 알려 드립니다.'])
@@ -736,16 +816,29 @@ def create_and_delete(survey, p: dict, today: date) -> dict:
                    new_form=[survey._field(f) for f in fields])
         _say('시험 경비를 만들었습니다. 이제 지웁니다.')
         step, survey.phase = '지우기 준비', 'open_created'
-        page.goto(ar.expense_url(survey.report_url, new_id), wait_until='domcontentloaded')
-        button = survey._until(20, lambda: (survey._js(DELETE_BUTTON_JS) or {}).get('selector'))
+        page.goto(survey.report_url, wait_until='domcontentloaded')  # 지우기는 리포트 목록에서 한다(아홉 번째 실측)
+        q = {'id': new_id, 'date': str(entry.get('transactionDate') or today.isoformat())[:10],
+             'amounts': _amount_texts((entry.get('transactionAmount') or {}).get('value'))}
+        survey._until(20, lambda: (survey._js(ROW_PICK_JS, q) or {}).get('selector'))
         _quiet(survey, 10, calm=2)
+        row = survey._js(ROW_PICK_JS, q) or {}
+        out['delete_row'] = {k: row.get(k) for k in ('tables', 'rows', 'checked_before', 'by_id', 'mileage_today',
+                                                      'matching', 'how')}
+        if not row.get('selector'):
+            raise Stop('리포트 목록에서 시험 경비의 줄을 하나로 정하지 못했습니다'
+                       f"(표 {row.get('tables')}개, 줄 {row.get('rows')}개, ID 로 {row.get('by_id')}줄, "
+                       f"오늘 마일리지 {row.get('mileage_today')}줄, 금액까지 맞는 줄 {row.get('matching')}줄, "
+                       f"이미 체크된 것 {row.get('checked_before')}개) - 아무것도 체크하지 않았습니다")
+        step = '줄 체크'
+        page.click(row['selector'])
+        if not survey._until(10, lambda: (survey._js(ROW_CHECKED_JS) or {}).get('ok')):
+            raise Stop(f'시험 경비 줄 하나만 체크됐는지 확인하지 못했습니다({survey._js(ROW_CHECKED_JS)}) - 지우지 않았습니다')
+        button = survey._until(10, lambda: (survey._js(DELETE_BUTTON_JS) or {}).get('selector'))
         if not button:
-            raise Stop(f"지우기 단추(delete-expense)를 하나로 찾지 못했습니다({(survey._js(DELETE_BUTTON_JS) or {}).get('count')}개)")
-        if new_id not in page.url:
-            raise Stop('열린 화면이 시험 경비의 것인지 주소로 확인하지 못했습니다')
-        shown = survey._js(COMMENT_VALUES_JS)
-        if isinstance(shown, list) and any(v.strip() for v in shown) and MARK not in shown:
-            raise Stop('열린 경비의 코멘트가 시험 표시와 다릅니다')
+            raise Stop('줄을 체크했지만 지우기 단추(delete-expense)를 하나로 찾지 못했습니다'
+                       f"({(survey._js(DELETE_BUTTON_JS) or {}).get('count')}개) - 누르지 않았습니다")
+        if not (survey._js(ROW_CHECKED_JS) or {}).get('ok'):  # 누르기 직전에 한 번 더
+            raise Stop('누르기 직전에 체크된 줄이 시험 경비 하나가 아니었습니다 - 지우지 않았습니다')
         survey._js(MARK_OLD_DIALOGS_JS)
         step, survey.phase = '지우기', 'delete'
         page.click(button)
@@ -765,6 +858,8 @@ def create_and_delete(survey, p: dict, today: date) -> dict:
         step, survey.phase = '지운 뒤 확인', 'after_delete'
         final = _wait_ids(survey, lambda ids: ids == before)
         out['count_after'] = None if final is None else len(final)
+        if final is None or new_id in final:
+            raise Stop('지운 뒤에도 시험 경비가 목록 API 에 남아 있습니다(또는 읽지 못했습니다)')
         if final != before:
             raise Stop('지운 뒤 경비 수가 처음과 같지 않습니다')
         out['deleted'] = True
@@ -784,7 +879,7 @@ def create_and_delete(survey, p: dict, today: date) -> dict:
             pass
     out['calls_by_phase'] = _by_phase(out['calls'])
     out['save_requests'] = _save_keys(out['calls'], ('save', 'after_save'))
-    out['delete_requests'] = _save_keys(out['calls'], ('delete', 'after_delete'))
+    out['delete_requests'] = _delete_keys(out['calls'], ('delete', 'after_delete'))
     if not out['deleted']:  # 저장을 누르지 않았어도 새 경비가 생겼는지 본다
         try:
             left = expense_ids(survey) - before

@@ -60,7 +60,7 @@ MODAL_GONE_JS = "() => {" + s.PANEL_FN + " return !panel(); }"
 # 이어지지 않은 채 새로 생긴 목록: 2026-12-10 여덟 번째 실측에서 결과 목록이 aria 로 이어지지 않은 곳(포털로 보임)에
 # 그려졌다. 그래서 이런 목록은 다음을 **모두** 만족할 때만 받는다 - 이어진 목록·팝오버·창 안의 결과가 하나도 없고,
 # 치기 전에 없던(새로 생긴) 이어지지 않은 목록이 **딱 하나**이고, 초점이 참석자 창 안에 있고, 그 목록 안에서
-# 후보와 맞는 결과가 **딱 하나**이며, 그 목록이 경비 상세 폼 밑에 있지 않고, 초점 있는 검색창 **바로 밑**(상자 위치)일 때.
+# 후보와 맞는 결과가 **딱 하나**이며, 그 목록이 경비 상세 폼(폼 칸들을 품은 가장 작은 틀·field-* 칸 틀) 안에 있지 않고, 초점 있는 검색창 **바로 밑**(상자 위치)일 때.
 # role="option" 이 없는 줄(div·li·button)도 새로 생긴 목록 틀의 줄 글자로 맞춘다. 아니면 세기만 한다(`unlinked_fresh`).
 # 진단에는 글자를 남기지 않는다: 결과마다 어디서 찾았는지, 메일·성·이름이 들어 있는지(참/거짓), 글자 수뿐.
 OPTION_FN = s.PANEL_FN + fe.REAL_ATTENDEE_FN + r"""
@@ -90,6 +90,28 @@ OPTION_FN = s.PANEL_FN + fe.REAL_ATTENDEE_FN + r"""
   const underForm = (o) => {
     for (let n = o.parentElement; n && n !== document.body; n = n.parentElement) if (isForm(n)) return true;
     return false;
+  };
+  // 새로 생긴 목록이 **경비 상세 폼 자체** 안에 있는가. 2026-12-10 아홉 번째 실측: 참석자 창과 경비 폼이 같은
+  // 전체 화면 덮개(full-page-overlay-content) 안에 있어서, '폼 칸을 품은 조상이 있나'로 보면 창 밑의 결과도 걸렸다.
+  // 그래서 폼 = 폼 칸들을 모두 품은 가장 작은 틀. 그 틀이 목록을 품고 참석자 창·초점 입력창은 품지 않을 때,
+  // 또는 목록 위에 칸 틀(field-* 훅)·<form>·폼 칸이 있을 때, 또는 목록이 폼 칸을 품을 때 '폼 밑'으로 본다.
+  const formBox = () => {
+    const fs = [...document.querySelectorAll(FORM)];
+    if (!fs.length) return null;
+    let n = fs[0];
+    while (n && !fs.every(f => n.contains(f))) n = n.parentElement;
+    return n;
+  };
+  const inForm = (root, rows) => {
+    if (isForm(root)) return true;
+    for (let n = root; n && n !== document.body; n = n.parentElement) {
+      const h = (n.getAttribute && n.getAttribute('data-nuiexp')) || '';
+      if (h.startsWith('field-') || n.tagName === 'FORM' || n.matches(FORM)) return true;
+    }
+    const f = formBox(), p = panel(), a = document.activeElement;
+    if (!f || f === document.body || f === document.documentElement) return false;
+    if (![root, ...rows].some(x => f.contains(x))) return false;
+    return !(p && f.contains(p)) && !(a && a !== document.body && f.contains(a));
   };
   const scan = (c) => {
     const who = person(c), p = panel(), a = document.activeElement;
@@ -158,7 +180,7 @@ OPTION_FN = s.PANEL_FN + fe.REAL_ATTENDEE_FN + r"""
       return {below_input: gap >= -8 && gap <= 300 && b.left < i.right && b.right > i.left, gap_px: gap};
     };
     const fresh = [...lists.entries()].map(([root, rows]) => Object.assign({root,
-      under_form: [...rows].some(underForm) || isForm(root),
+      under_form: inForm(root, rows),
       judged: [...rows].map(o => Object.assign({el: o}, judge(who, o.innerText)))}, belowOf(root)));
     let verdict = 'none', hits = [];
     if (fresh.length) {

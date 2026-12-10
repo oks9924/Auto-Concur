@@ -35,12 +35,14 @@ def summary(eid, code='MILEG', name='Personal Car Mileage'):
 
 class Concur:
     def __init__(self, monkeypatch, draft_on_open=False, confirm_dialog=True, options=VEHICLES, vehicles=('12가3456',),
-                 auto_match=False, screen_cars=('12가3456', '34나5678')):
+                 auto_match=False, screen_cars=('12가3456', '34나5678'), list_rows=None, delete_button=True):
         self.rows = [summary('M1'), summary('P1', 'PARK', 'Parking')]
         self.comments = {'M1': '사람이 쓴 코멘트'}
         self.state, self.draft_on_open, self.confirm_dialog, self.options = 'list', draft_on_open, confirm_dialog, options
         self.clicked, self.keys, self.visited, self.filled, self.handlers = [], [], [], [], {}
         self.url = URL
+        self.ticked, self.delete_button, self.row_args = None, delete_button, []
+        self.list_rows = list_rows  # 목록 줄 고르기의 답(None 이면 시험 경비 줄 하나를 고른다)
         self.auto_match, self.screen_cars, self.car_open, self.car_shown, self.values = auto_match, screen_cars, False, None, {}
         self.keyboard = SimpleNamespace(press=self.keys.append)
         self.context = SimpleNamespace(request=SimpleNamespace(post=lambda *a, **k: pytest.fail('API 로 쓰면 안 된다')))
@@ -55,8 +57,10 @@ class Concur:
             m.PICK_TEXT_JS: self.pick,
             m.FORM_READY_JS: lambda a: self.state == 'form',
             m.DELETE_BUTTON_JS: lambda a: ({'selector': '[data-auto-m-del="1"]', 'count': 1}
-                                           if self.state == 'detail' else {'count': 0}),
-            m.COMMENT_VALUES_JS: lambda a: [m.MARK] if self.state == 'detail' else [],
+                                           if self.state == 'list' and self.ticked and self.delete_button
+                                           else {'count': 0}),
+            m.ROW_PICK_JS: self.row_pick,
+            m.ROW_CHECKED_JS: lambda a: {'ok': self.ticked == 'NEW1', 'checked': int(bool(self.ticked))},
             m.CONFIRM_JS: lambda a: ({'selector': 'CONFIRM', 'title': 'Delete Expense', 'button': 'Delete'}
                                      if self.state == 'confirm' and self.confirm_dialog else None),
             m.HOOK_INPUT_JS: lambda a: ({'selector': 'HOOK:' + a['hook'], 'tag': 'input'} if self.state == 'form'
@@ -91,6 +95,7 @@ class Concur:
         self.visited.append(url)
         self.url = url
         self.state = 'detail' if '/expenses/' in url else 'list'
+        self.ticked = None
         if self.auto_match and self.state == 'list':  # 리포트 화면이 열릴 때마다 화면이 스스로 보낸다
             self.emit({'operationName': 'MatchAvailableExpensesToReport', 'query': MATCH_DOC,
                        'variables': {'reportId': 'R1'}}, {'data': {'matchAvailableExpensesToReport': {'ok': True}}})
@@ -132,13 +137,27 @@ class Concur:
             self.filled.append(('차량', self.car_shown))
         elif selector == 'SAVEBTN':
             self.save()
+        elif selector == '[data-auto-m-tick="1"]':
+            assert self.state == 'list'
+            self.ticked = 'NEW1'
         elif selector == '[data-auto-m-del="1"]':
+            assert self.ticked == 'NEW1', '시험 경비 줄 하나만 체크한 뒤에 지운다'
             self.state = 'confirm'
         elif selector == 'CONFIRM':
             self.emit({'operationName': 'RemoveEntries', 'query': REMOVE_DOC, 'variables': {'ids': ['NEW1']}},
                       {'data': {'removeEntries': {'ok': True}}})
             self.rows = [r for r in self.rows if r['expenseId'] != 'NEW1']
             self.state = 'list'
+
+    def row_pick(self, q):
+        self.row_args.append(q)
+        if self.state != 'list':
+            return {'tables': 0}
+        if self.list_rows is not None:
+            return dict(self.list_rows)
+        found = any(r['expenseId'] == q['id'] for r in self.rows)
+        return dict({'tables': 1, 'rows': len(self.rows), 'checked_before': 0, 'by_id': 0, 'mileage_today': 1,
+                     'matching': 1, 'how': 'mileage_date_amount'}, **({'selector': '[data-auto-m-tick="1"]'} if found else {}))
 
     def fill(self, selector, value):
         assert self.state == 'form' and selector.startswith('HOOK:'), '새 마일리지 폼의 훅 칸에만 친다'
@@ -237,7 +256,10 @@ def test_start_creates_one_test_expense_records_the_save_and_deletes_it(monkeypa
     assert page.filled[1:] == [('거래 날짜', date.today().isoformat()), ('출발지', 'TEST A'), ('도착지', 'TEST B'),
                                ('거리', '1'), ('탑승자 수', '1'), ('설명(코멘트)', m.MARK)]
     assert ('차량', '12가3456') in page.filled
-    assert page.clicked[-4:] == ['SAVEBTN', 'SAVE', '[data-auto-m-del="1"]', 'CONFIRM']
+    assert page.clicked[-5:] == ['SAVEBTN', 'SAVE', '[data-auto-m-tick="1"]', '[data-auto-m-del="1"]', 'CONFIRM']
+    assert page.visited[-2] == URL and '/expenses/' not in page.visited[-2]   # 지우기는 리포트 목록에서
+    assert page.row_args[-1] == {'id': 'NEW1', 'date': '2026-12-01', 'amounts': ['4700']}
+    assert test['delete_row']['how'] == 'mileage_date_amount' and test['delete_row']['matching'] == 1
     assert [f['hook'] for f in test['filled']] == ['field-carKey__input', 'field-transactionDate', 'field-fromLocation',
                                                    'field-toLocation', 'field-businessDistance', 'field-passengerCount',
                                                    'field-comment']
@@ -249,7 +271,8 @@ def test_start_creates_one_test_expense_records_the_save_and_deletes_it(monkeypa
     assert save['fields']['carKey'] == '=vehicleOptionId'
     assert test['calls']['documents']['SaveNewExpenseEntry'] == s.strip_literals(SAVE_DOC)
     remove = test['delete_requests'][0]
-    assert remove['call'] == 'RemoveEntries' and remove['variable_names'] == ['ids']
+    assert remove['call'] == 'RemoveEntries' and remove['variable_names'] == ['ids'] and remove['kind'] == 'graphql'
+    assert remove['variables'] == {'ids': {'[n]': 1, '[*]': '=newExpenseId'}}   # 값 대신 이름
     assert test['confirm_dialog'] == {'title': 'Delete Expense', 'button': 'Delete'}
     assert 'NEW1' not in [r['expenseId'] for r in page.rows]
     assert '시험 경비를 지웠습니다' in capsys.readouterr().out
@@ -566,3 +589,91 @@ def test_vehicle_option_must_match_uniquely_inside_the_linked_list(show):
     assert 'selector' not in two and two['prefix'] == 2                       # 둘과 맞으면 고르지 않는다
     other = page.evaluate(m.VEHICLE_OPTION_JS, {'name': '99다0000', 'popper': m.VEHICLE_POPPER})
     assert 'selector' not in other                                             # 차량 칸과 이어지지 않은 목록
+
+
+# --- 아홉 번째 실측: 지우기는 리포트 목록에서 그 줄 하나만 체크하고 ----------------------------
+def test_ambiguous_rows_in_the_list_stop_before_ticking_anything(monkeypatch, capsys):
+    rows = {'tables': 1, 'rows': 4, 'checked_before': 0, 'by_id': 0, 'mileage_today': 2, 'matching': 2,
+            'how': 'mileage_date_amount'}
+    page = Concur(monkeypatch, list_rows=rows)
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: True)
+    test = m.run(survey_of(page))['test']
+    assert test['saved'] and not test['deleted'] and not test['pressed_delete']
+    assert '[data-auto-m-tick="1"]' not in page.clicked and '[data-auto-m-del="1"]' not in page.clicked
+    assert test['failed_at'] == '지우기 준비' and '금액까지 맞는 줄 2줄' in test['stopped']
+    assert test['delete_row'] == rows and test['left_behind'] == 1 and test['manual_steps'] == list(m.CLEANUP_STEPS)
+    assert '손으로 지워 주세요' in capsys.readouterr().out
+
+
+def test_missing_delete_button_after_ticking_stops_without_deleting(monkeypatch, capsys):
+    page = Concur(monkeypatch, delete_button=False)
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: True)
+    test = m.run(survey_of(page))['test']
+    assert '[data-auto-m-tick="1"]' in page.clicked and '[data-auto-m-del="1"]' not in page.clicked
+    assert 'CONFIRM' not in page.clicked and not test['deleted'] and not test['pressed_delete']
+    assert test['failed_at'] == '줄 체크' and '지우기 단추(delete-expense)를 하나로 찾지 못했습니다(0개)' in test['stopped']
+    assert test['left_behind'] == 1 and test['manual_steps'] == list(m.CLEANUP_STEPS)
+    assert '손으로 지워 주세요' in capsys.readouterr().out
+
+
+def test_amount_texts():
+    assert m._amount_texts(280) == ['280'] and m._amount_texts(280.0) == ['280']
+    assert m._amount_texts(12.5) == ['12.5', '12.50'] and m._amount_texts(None) == [] and m._amount_texts(True) == []
+
+
+def _row(label, extra=''):
+    return (f'<div role="row" {extra}><div role="gridcell"><input type="checkbox" aria-label="{label}"></div>'
+            f'<div role="gridcell">{label}</div></div>')
+
+
+def _table(*rows, all_on=False):
+    head = (f'<div role="row"><span data-nuiexp="exp-chk-all-entries"><input type="checkbox"'
+            f'{" checked" if all_on else ""} aria-label="모든 행 선택"></span></div>')
+    return ('<button data-nuiexp="delete-expense" disabled>삭제</button>'
+            '<div role="grid" data-nuiexp="report-entries-table">' + head + ''.join(rows) + '</div>')
+
+
+NEW_ROW = '경비, 자동차 마일리지, KRW 280, 날짜, 2026-12-10 선택'
+Q = {'id': 'NEWID123456789', 'date': '2026-12-10', 'amounts': ['280']}
+
+
+def test_row_pick_ticks_only_the_new_mileage_row(show):
+    page = show(_table(_row('경비, 주차비, KRW 280, 날짜, 2026-12-10 선택'), _row(NEW_ROW),
+                       _row('경비, 자동차 마일리지, KRW 2,800, 날짜, 2026-12-10 선택'),
+                       _row('경비, 자동차 마일리지, KRW 28,000, 날짜, 2026-11-03 선택')))
+    found = page.evaluate(m.ROW_PICK_JS, Q)
+    assert found['selector'] == '[data-auto-m-tick="1"]' and found['how'] == 'mileage_date_amount'
+    assert found['rows'] == 4 and found['mileage_today'] == 2 and found['matching'] == 1 and found['checked_before'] == 0
+    assert page.locator('[data-auto-m-row="1"]').inner_text() == NEW_ROW
+    assert page.evaluate(m.ROW_CHECKED_JS)['ok'] is False                  # 아직 아무것도 체크하지 않았다
+    page.click(found['selector'])
+    assert page.evaluate(m.ROW_CHECKED_JS) == {'ok': True, 'checked': 1, 'ours': True, 'all': False}
+    page.click('[role="grid"] [role="row"]:nth-child(2) input')             # 다른 줄도 체크되면 지우지 않는다
+    assert page.evaluate(m.ROW_CHECKED_JS)['ok'] is False
+
+
+def test_row_pick_prefers_the_row_that_carries_the_expense_id(show):
+    page = show(_table(_row(NEW_ROW), _row(NEW_ROW, f'data-expense-id="{Q["id"]}"')))
+    found = page.evaluate(m.ROW_PICK_JS, Q)
+    assert found['how'] == 'expense_id' and found['by_id'] == 1 and found['matching'] == 2 and found['selector']
+    assert page.locator('[data-auto-m-row="1"]').get_attribute('data-expense-id') == Q['id']
+
+
+@pytest.mark.parametrize('body', [
+    _table(_row(NEW_ROW), _row(NEW_ROW)),                                    # 같은 줄이 둘
+    _table(_row('경비, 자동차 마일리지, KRW 300, 날짜, 2026-12-10 선택')),      # 금액이 다르다
+    _table(_row(NEW_ROW), all_on=True),                                      # 모두 선택이 이미 켜져 있다
+    _table(_row(NEW_ROW)) + _table(_row(NEW_ROW)),                           # 목록 표가 둘
+    _table(_row('경비, 주차비, KRW 280, 날짜, 2026-12-10 선택', f'data-expense-id="{Q["id"]}"')),  # ID 줄이 마일리지가 아니다
+])
+def test_row_pick_refuses_when_not_unique(show, body):
+    page = show(body)
+    found = page.evaluate(m.ROW_PICK_JS, Q)
+    assert 'selector' not in found and page.locator('[data-auto-m-tick]').count() == 0
+
+
+def test_row_pick_already_checked_row_refuses(show):
+    page = show(_table(_row(NEW_ROW), _row('경비, 주차비, KRW 1, 날짜, 2026-12-01 선택')))
+    page.click('[role="grid"] [role="row"]:nth-child(3) input')
+    found = page.evaluate(m.ROW_PICK_JS, Q)
+    assert found['checked_before'] == 1 and 'selector' not in found
