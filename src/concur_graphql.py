@@ -1128,27 +1128,15 @@ EXISTING_FORM = '''query GetExistingExpenseEntry($expenseIdAsID: ID!, $reportIdA
 }'''
 
 
-# 2026-12-10 실측: mainForm 에 `attendeesLinkAccessMode` 가 있다. 참석자 UI 가 아예 없는 유형
-# (Individual Meals, Parking, Public Transport)은 전부 "HIDDEN" 이었다. 그런 경비에는 참석자를
-# 넣을 자리가 없다 - 화면에도 참석자 링크가 없고 `?modal=attendees` 도 아무것도 열지 않는다.
-EXISTING_FORM_LINK = EXISTING_FORM.replace(
-    'mainForm(showAttendeeField: $showAttendeeField) {',
-    'mainForm(showAttendeeField: $showAttendeeField) {\n      attendeesLinkAccessMode')
-ATTENDEES_HIDDEN = 'HIDDEN'
+# 참석자를 넣을 수 있는 유형인가는 **폼에 `attendees` 칸이 있는가**로 가른다(2026-12-10 네 번째 실측).
+# Business Meals (Staff Only) 폼에는 {id: attendees, label: Attendees, TEXT_AREA, 필수} 가 있고,
+# Individual Meals·Parking·Public Transport·Hotel·Personal Car Mileage 폼에는 없다.
+# `mainForm.attendeesLinkAccessMode` 는 쓰지 않는다 - 참석자가 2명 든 경비에서도 "HIDDEN" 이었다.
+ATTENDEES_FIELD = 'attendees'
 
 
-def attendees_link_mode(page, expense_id: str):
-    """이 경비(지금 유형)의 참석자 링크 상태. 읽지 못하면 None - 그때는 막지 않는다."""
-    try:
-        report_id, user_id, role = ids(page)
-        data = call(page.context, 'GetExistingExpenseEntry', EXISTING_FORM_LINK,
-                    {'expenseIdAsID': expense_id, 'reportIdAsID': report_id, 'userIdAsID': user_id,
-                     'contextRole': role, 'showAttendeeField': True})
-    except Exception:
-        return None
-    form = (data.get('existingExpenseForm') or {}).get('mainForm') if isinstance(data, dict) else None
-    mode = form.get('attendeesLinkAccessMode') if isinstance(form, dict) else None
-    return mode if isinstance(mode, str) and mode else None
+def has_attendee_field(fields) -> bool:
+    return any(isinstance(f, dict) and f.get('id') == ATTENDEES_FIELD for f in (fields or []))
 
 
 def existing_form_fields(page, expense_id: str) -> list[dict]:

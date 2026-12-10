@@ -22,7 +22,7 @@ def entry(eid='E1', when=DAY, amount=9600, vendor='Shop', receipt=False, image='
 def api(monkeypatch, tmp_path):
     """가짜 Concur: 목록·상세 폼·쓰기 호출을 기록한다."""
     state = SimpleNamespace(entries=[entry()], calls=[], fail=None, form={
-        'businessPurpose': {'stringValue': ''}, 'comment': {'stringValue': ''},
+        'businessPurpose': {'stringValue': ''}, 'attendees': {'stringValue': ''}, 'comment': {'stringValue': ''},
         'expenseType': {'code': 'OTHER', 'id': 'OTHER', 'listItemValue': '기타'}})
     monkeypatch.setattr(gq, '_report_id_of', lambda page: 'R1')
     monkeypatch.setattr(gq, 'ids', lambda page: ('R1', 'U1', 'TRAVELER'))
@@ -169,6 +169,7 @@ def test_attendees_saved_and_verified_by_api_count(api, monkeypatch):
     monkeypatch.setattr(Driver, '_attendees_by_api', by_api)
     plan = fx.Plan(row(), None, '내부 직원간 식음료', comment='회의', attendee='me, kim')
     state.form['comment'] = {'stringValue': '회의'}
+    state.form['attendees'] = {'stringValue': ''}             # 참석자를 넣을 수 있는 유형의 폼
     assert driver.verify_edit(plan) is False                  # 이번에 API로 보낸 적 없음 → 저장하게
     driver.apply_edit(plan)
     assert 'attendees' in state.calls
@@ -351,31 +352,63 @@ def test_idempotent_edit_retries_after_needs_review_but_receipt_does_not(tmp_pat
     assert execute([receipt], journal, lambda: None) == 1 and 'r' not in applied
 
 
-def test_attendee_is_held_when_the_type_has_no_attendee_link(monkeypatch):
-    """2026-12-10 실측: 참석자 UI 가 없는 유형은 attendeesLinkAccessMode 가 HIDDEN 이다. 쓰기 전에 보류한다."""
-    asked = []
-
-    def call(ctx, name, query, variables):
-        asked.append(name)
-        assert 'attendeesLinkAccessMode' in query and variables['expenseIdAsID'] == 'E1'
-        return {'existingExpenseForm': {'mainForm': {'attendeesLinkAccessMode': 'HIDDEN', 'fields': []}}}
-    monkeypatch.setattr(gq, 'ids', lambda page: ('R1', 'U1', 'TRAVELER'))
-    monkeypatch.setattr(gq, 'call', call)
-    page = SimpleNamespace(context=None)
-    assert gq.attendees_link_mode(page, 'E1') == 'HIDDEN' and asked == ['GetExistingExpenseEntry']
-
-    def refused(*a):
-        raise gq.GraphQLError('HTTP 400')
-    monkeypatch.setattr(gq, 'call', refused)
-    assert gq.attendees_link_mode(page, 'E1') is None            # 못 읽으면 막지 않는다
+ATTENDEES = {'id': 'attendees', 'label': 'Attendees', 'control': 'TEXT_AREA', 'dataType': 'STRING', 'isRequired': True}
 
 
-def test_attendee_plan_is_held_before_any_write_when_link_is_hidden(api, monkeypatch):
+def test_attendee_plan_is_held_before_any_write_when_form_has_no_attendee_field(api):
+    """2026-12-10 실측: 참석자를 넣을 수 있는 유형의 폼에는 `attendees` 칸이 있다. 없으면 쓰기 전에 보류한다."""
     driver, state = api
-    monkeypatch.setattr(gq, 'attendees_link_mode', lambda page, eid: 'HIDDEN')
+    del state.form['attendees']                                # 이 유형의 폼에는 참석자 칸이 없다
     with pytest.raises(ar.AttachError, match='이 경비 유형은 참석자 입력란이 없습니다'):
-        driver.apply_edit(fx.Plan(row(), None, '내부 직원간 식음료', comment='회의', attendee='me'))
+        driver.apply_edit(fx.Plan(row(), None, 'Individual Meals', comment='회의', attendee='me'))
     assert not any(isinstance(c, tuple) and c[0] == 'save' for c in state.calls) and state.screen == []
-    # 참석자가 없는 계획은 묻지도 막지도 않는다
+    # 참석자가 없는 계획은 막지 않는다
     driver.apply_edit(fx.Plan(row(), None, '기타', comment='x'))
     assert ('save', {'comment': 'x'}) in state.calls
+
+
+def test_attendee_field_present_is_not_held_even_when_link_mode_is_hidden(api, monkeypatch):
+    """회귀(fbd4701): attendeesLinkAccessMode 는 참석자가 2명 든 Business Meals 에서도 HIDDEN 이었다.
+    그 값으로 막으면 안 된다 - 폼에 attendees 칸이 있으면 참석자를 넣는다."""
+    driver, state = api
+    from src.concur_driver import Driver
+    monkeypatch.setattr(Driver, '_attendees_by_api',
+                        lambda self, plan: state.calls.append('attendees') or setattr(self, 'saved_attendees', 1) or '참석자 1명')
+    state.form['attendees'] = {'stringValue': ''}
+    state.form['attendeesLinkAccessMode'] = 'HIDDEN'           # 있어도 보지 않는다
+    assert not hasattr(gq, 'attendees_link_mode') and not hasattr(gq, 'EXISTING_FORM_LINK')
+    driver.apply_edit(fx.Plan(row(), None, 'Business Meals (Staff Only) (taxable)', comment='회의', attendee='me'))
+    assert 'attendees' in state.calls
+    assert gq.has_attendee_field([ATTENDEES]) and not gq.has_attendee_field([{'id': 'comment'}])
+
+
+@pytest.mark.parametrize('problem', ['unreadable', 'empty'])
+def test_attendee_plan_proceeds_when_the_form_cannot_be_read(api, monkeypatch, problem):
+    driver, state = api
+    from src.concur_driver import Driver
+    monkeypatch.setattr(Driver, '_attendees_by_api',
+                        lambda self, plan: state.calls.append('attendees') or setattr(self, 'saved_attendees', 1) or '참석자 1명')
+    real = gq.existing_form_fields
+    asked = []
+
+    def form(page, eid):
+        asked.append(eid)
+        if len(asked) > 1:
+            return real(page, eid)                            # 보류 판단 뒤의 읽기는 평소대로
+        if problem == 'unreadable':
+            raise gq.NotSent('경비 상세 폼의 입력 칸을 받지 못했습니다')
+        return []
+    monkeypatch.setattr(gq, 'existing_form_fields', form)
+    driver.apply_edit(fx.Plan(row(), None, '기타', comment='회의', attendee='me'))
+    assert asked and 'attendees' in state.calls              # 못 읽었으면 전과 같이 진행한다
+
+
+def test_type_changing_plan_is_not_checked_for_attendee_field(api, monkeypatch):
+    """유형을 함께 바꾸는 계획은 바꾼 뒤의 폼을 아직 읽을 수 없다. 지금 폼에 칸이 없다고 막지 않는다."""
+    driver, state = api
+    from src.concur_driver import Driver
+    monkeypatch.setattr(Driver, '_attendees_by_api',
+                        lambda self, plan: state.calls.append('attendees') or setattr(self, 'saved_attendees', 1) or '참석자 1명')
+    del state.form['attendees']
+    driver.apply_edit(fx.Plan(row(), '01182', '내부 직원간 식음료', comment='회의', attendee='me'))
+    assert 'attendees' in state.calls

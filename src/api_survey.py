@@ -440,8 +440,10 @@ FULL = '''query SurveyEntries($userId: String!, $reportId: String!, $contextRole
 FORM = gq.EXISTING_FORM
 # 2026-12-10 실측: mainForm 은 showAttendeeField 를 켜도 꺼도 칸이 같고 참석자 칸이 없다. 대신
 # mainForm 에 attendeesLinkAccessMode(짧은 문자열)가 있다 - 참석자/할당 링크를 쓸 수 있는지로 보인다.
-FORM_LINK = gq.EXISTING_FORM_LINK
-HIDDEN = gq.ATTENDEES_HIDDEN
+FORM_LINK = FORM.replace('mainForm(showAttendeeField: $showAttendeeField) {',
+                         'mainForm(showAttendeeField: $showAttendeeField) {\n      attendeesLinkAccessMode')
+assert FORM_LINK != FORM
+HIDDEN = 'HIDDEN'
 NO_VISIBLE_LINK = '참석자 링크가 보이는 경비가 없습니다(attendeesLinkAccessMode 가 HIDDEN 이거나 읽지 못함)'
 # 2026-12-10 세 번째 실측: 리포트의 세 유형(Individual Meals, Parking, Public Transport)이 모두 HIDDEN
 # 이었다. 참석자 UI 가 있는 유형의 경비를 손으로 하나 만들어야 조사할 수 있다.

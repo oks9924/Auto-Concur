@@ -149,6 +149,23 @@ class ApiDetailDriver(DetailDriver):
         self._attached[row.expense_id] = image_id
         print('        → API 첨부')
 
+    def _no_attendee_field(self, expense_id: str) -> bool:
+        """이 경비의 폼을 **읽었고** 거기에 참석자 칸(`attendees`)이 없다. 못 읽으면 False - 막지 않는다.
+
+        2026-12-10 실측: 참석자를 넣을 수 있는 유형(Business Meals)의 폼에는 `attendees` 칸이 있고,
+        없는 유형(Individual Meals·Parking·Hotel …)에는 없다. 넣을 자리가 없으면 쓰기 전에 보류한다.
+        유형을 함께 바꾸는 계획은 보지 않는다 - 바꾼 뒤의 폼은 아직 읽을 수 없다.
+        (전에는 attendeesLinkAccessMode == HIDDEN 으로 막았는데, 그 값은 참석자가 든 경비에서도
+        HIDDEN 이라 Business Meals 의 참석자 입력을 막았다. 그 판단은 버렸다.)
+        """
+        try:
+            fields = gq.existing_form_fields(self.page, expense_id)
+        except Exception:
+            return False
+        if not isinstance(fields, list) or not fields:
+            return False
+        return not gq.has_attendee_field(fields)
+
     def apply_edit(self, plan):
         reason = plan.hold_reason()
         if reason:
@@ -159,11 +176,7 @@ class ApiDetailDriver(DetailDriver):
         except gq.NotSent as why:
             self._fallback(why)
             return super().apply_edit(plan)
-        if plan.attendee and not plan.type_code \
-                and gq.attendees_link_mode(self.page, plan.row.expense_id) == gq.ATTENDEES_HIDDEN:
-            # 2026-12-10 실측: 참석자 UI 가 없는 유형은 attendeesLinkAccessMode 가 HIDDEN 이다. 넣을 자리가
-            # 없으니 쓰기 전에 보류한다. 유형을 함께 바꾸는 계획은 바꾼 뒤의 유형을 읽을 방법이 없어
-            # 여기서 막지 않는다(지금 유형이 HIDDEN 이어도 바꾼 뒤에는 보일 수 있다).
+        if plan.attendee and not plan.type_code and self._no_attendee_field(plan.row.expense_id):
             raise ar.AttachError('이 경비 유형은 참석자 입력란이 없습니다')
         if plan.lodging:
             return self._apply_lodging(plan)
