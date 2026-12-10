@@ -140,6 +140,11 @@ class Concur:
         self.itemizations = None                                    # 숙박 명세 자식 행
         self.posts, self.clicked, self.typed, self.visited, self.handlers, self.keys = [], [], [], [], {}, []
         self.saved_attendee = self.option_picked = False
+        self.current = None            # 지금 열린 경비
+        self.table = self.ours = 0     # 열린 참석자 창의 표: 줄 수, 그중 넣은 그 사람
+        self.checked = self.modal_gone = False
+        self.ready = {}                # 버튼 셀렉터 -> 누를 수 있는가(없으면 True)
+        self.where_clicked = []        # (경비, 셀렉터)
         self.context = SimpleNamespace(request=SimpleNamespace(post=self.post))
         self.url = URL
         self.keyboard = SimpleNamespace(press=self.keys.append)
@@ -147,11 +152,15 @@ class Concur:
             s.FIND_SEARCH_JS: lambda arg: search_box,
             s.FOCUS_OK_JS: lambda arg: search_box is not None,
             s.FORM_VALUES_JS: lambda arg: {'vendorName': 'X'},
-            td.ROWS_IN_PANEL_JS: lambda arg: {'rows': int(self.option_picked), 'matching': int(self.option_picked)},
+            td.ROWS_IN_PANEL_JS: lambda arg: {'rows': self.table, 'matching': self.ours},
             td.COUNT_OPTIONS_JS: lambda arg: 1,
             td.SELECT_OPTION_JS: lambda arg: 'OPTION',
-            td.SAVE_READY_JS: lambda arg: True,
-            td.MODAL_GONE_JS: lambda arg: self.saved_attendee,
+            td.BUTTON_READY_JS: lambda arg: self.ready.get(arg, True),
+            td.MODAL_GONE_JS: lambda arg: self.modal_gone,
+            td.DIALOG_OK_JS: lambda arg: True,
+            td.MARK_DIALOG_JS: lambda arg: True,
+            td.PICK_ROW_JS: lambda arg: 'ROWBOX' if (self.table, self.ours) == (1, 1) else None,
+            td.CHECKED_JS: lambda arg: {'checked': int(self.checked), 'matching': int(self.checked and self.ours == 1)},
         }
         monkeypatch.setattr(gq, 'ids', lambda page: ('R1', 'U1', 'TRAVELER'))
         monkeypatch.setattr(gq, 'call', self.call)
@@ -178,27 +187,45 @@ class Concur:
             self.handlers['request'](req)
             self.handlers['response'](SimpleNamespace(url=url, request=req, json=lambda: body))
 
+    def row(self, expense_id):
+        return next(r['summary'] for r in self.rows if r['expenseId'] == expense_id)
+
     def goto(self, url, **kw):
         self.visited.append(url)
+        self.current = url.split('/expenses/')[1].split('?')[0] if '/expenses/' in url else None
         if 'modal=attendees' not in url:
             return
+        count = self.row(self.current).get('attendeeCount') or 0
+        self.table, self.ours = count, int(self.saved_attendee and self.current == 'B0' and count == 1)
+        self.checked = self.modal_gone = False
         self.emit('https://eu2.concursolutions.com' + gq.LEGACY_PATH,
                   {'action': 'Attendee', 'method': 'GetAttendeeTypes', 'data': {}},
                   {'attendee_GetAttendeeTypes': {'records': [{'atnTypeKey': 3}]}})
         self.emit(gq.ENDPOINT, {'operationName': 'GetExpenseAttendees', 'query': EXISTING,
-                                'variables': {'entryId': url.split('/expenses/')[1].split('?')[0]}},
-                  {'data': {'expenseAttendees': [PERSON] if self.saved_attendee else []}})
+                                'variables': {'entryId': self.current}},
+                  {'data': {'expenseAttendees': [PERSON] * count}})
+        self.emit('https://eu2.concursolutions.com' + gq.LEGACY_PATH,
+                  {'action': 'Attendee', 'method': 'GetAttendeesForProdCode', 'data': ['', 'Y', 4]},
+                  {'attendee_GetAttendeesForProdCode': {'records': [PERSON] * count}})
 
     def click(self, selector):
         self.clicked.append(selector)
+        self.where_clicked.append((self.current, selector))
         if selector == td.SAVE_IN_PANEL:
             self.saved_attendee = True
-            self.rows[0]['summary']['attendeeCount'] = 1
+            self.modal_gone = True
+            summary = self.row(self.current)
+            summary['attendeeCount'], summary['meta']['hasAttendees'] = self.table, self.table > 0
             self.emit(gq.ENDPOINT, {'operationName': 'SaveExpenseAttendees', 'query': SAVE_DOC, 'variables': {
-                'params': {'entryId': 'M1', 'attendees': [{'atnKey': PERSON['atnKey'], 'transactionAmount': 5000}]}}},
+                'params': {'entryId': self.current, 'attendees': [{'atnKey': PERSON['atnKey'], 'transactionAmount': 5000}] * self.table}}},
                 {'data': {'saveAttendees': {'status': 'OK'}}})
         elif selector == 'OPTION':
             self.option_picked = True
+            self.table, self.ours = self.table + 1, self.ours + 1
+        elif selector == 'ROWBOX':
+            self.checked = True
+        elif selector == td.REMOVE_IN_PANEL and self.checked:
+            self.table, self.ours, self.checked = self.table - 1, 0, False
 
     def press(self, selector, key):
         assert selector == BOX['selector']                    # 확인된 창 안의 입력창에만
@@ -258,7 +285,12 @@ class Concur:
         self.posts.append((url, kw))
         data = kw.get('data') or {}
         if url.endswith(gq.LEGACY_PATH):
-            return SimpleNamespace(ok=True, json=lambda: {'attendee_GetAttendeeTypes': {'records': [{'atnTypeKey': 3}]}})
+            if data.get('method') == 'GetAttendeesForProdCode':      # 화면이 보낸 모양 그대로 다시 물었을 때
+                count = self.row('B0').get('attendeeCount') or 0 if any(r['expenseId'] == 'B0' for r in self.rows) else 0
+                return SimpleNamespace(ok=True, json=lambda: {'attendee_GetAttendeesForProdCode': {'records': [PERSON] * count}})
+            return SimpleNamespace(ok=True, json=lambda: {'attendee_GetAttendeeTypes': {'records': [
+                {'atnTypeKey': 3, 'atnTypeCode': 'BUSGUEST', 'isIncluded': 'Y', 'isPublic': 'Y', 'permitAdds': 'N',
+                 'systemRecord': 'N', 'name': 'Business Guest'}]}})
         body = {'data': {}}
         return SimpleNamespace(ok=True, json=lambda: body)
 
@@ -307,12 +339,16 @@ def test_full_run_against_fake_concur(monkeypatch):
     assert '$loginId: String = "<str>"' in screen['documents']['GetAttendeesByPredictiveSearch']
     # 창을 열 때 이미 들어간 참석자를 읽는 호출
     assert calls['GetExpenseAttendees']['phase'] == 'open' and calls['GetExpenseAttendees']['variables'] == {'entryId': '=expenseId'}
-    assert screen['attendee_calls_on_open'] == ['Attendee.GetAttendeeTypes', 'GetExpenseAttendees']
+    assert screen['attendee_calls_on_open'] == ['Attendee.GetAttendeeTypes', 'Attendee.GetAttendeesForProdCode', 'GetExpenseAttendees']
     variants = out['attendee_search_variants']
     assert variants['our_saved_query']['ok'] and variants['our_saved_query']['type_keys'] == 1
     resent = variants['page_request_resent']
-    assert resent['ok'] and resent['candidates'] == 1 and resent['picked_uniquely'] is True
+    assert resent['same_type_keys'] == {'ok': True, 'candidates': 1, 'picked_uniquely': True}      # 결과 수만
+    assert resent['all_GetAttendeeTypes_keys'] == {'type_keys': 1, 'ok': True, 'candidates': 1, 'picked_uniquely': True}
     assert resent['document_differs_from_ours'] and resent['variable_names'] == ['loginId', 'searchTerms']
+    assert out['attendee_types']['type_records'] == [{'atnTypeKey': 3, 'atnTypeCode': 'BUSGUEST', 'isIncluded': 'Y',
+                                                     'isPublic': 'Y', 'permitAdds': 'N', 'systemRecord': 'N',
+                                                     'name': 'Business Guest'}]
     assert 'skipped' in out['test_data'] and page.writes() == []
 
 
@@ -324,7 +360,7 @@ def test_our_search_error_is_recorded_and_page_document_is_resent(monkeypatch):
     assert 'HTTP 400' in out['attendee_search']['people'][0]['error']
     ours = out['attendee_search_variants']['our_saved_query']
     assert ours['ok'] is False and 'An error occurred' in ours['error'] and '<term>' in ours['error']
-    assert out['attendee_search_variants']['page_request_resent']['ok'] is True
+    assert out['attendee_search_variants']['page_request_resent']['same_type_keys']['ok'] is True
 
 
 def test_screen_calls_survive_when_search_box_is_missing(monkeypatch):
@@ -337,9 +373,9 @@ def test_screen_calls_survive_when_search_box_is_missing(monkeypatch):
     assert screen['search_box'] == {'found': False, 'hooks_on_page': None, 'url_route': '참석자 창이 열리지 않았습니다', 'openers_tried': [],
                                     'screen': {'dialogs': [], 'expenseFormVisible': True, 'hooks': []}}
     assert page.keys == [] and page.clicked == []           # 아무것도 누르지도 치지도 않았다
-    assert [c['call'] for c in screen['calls']] == ['Attendee.GetAttendeeTypes', 'GetExpenseAttendees']
+    assert [c['call'] for c in screen['calls']] == ['Attendee.GetAttendeeTypes', 'GetExpenseAttendees', 'Attendee.GetAttendeesForProdCode']
     assert 'skipped' in out['attendee_search_variants']['page_request_resent']
-    assert out['test_data']['attendee']['reason'] == '설정에 기본 참석자가 없습니다'
+    assert out['test_data']['attendee']['ready'] is False and out['test_data']['attendee']['candidates'] == 0
 
 
 def test_no_screen_route_when_no_form_has_an_attendees_field(monkeypatch, capsys):
@@ -354,7 +390,7 @@ def test_no_screen_route_when_no_form_has_an_attendees_field(monkeypatch, capsys
     assert not any('/expenses/' in url for url in page.visited) and page.clicked == [] and page.typed == []
     assert 'Business Meals (Staff Only) (taxable)' in capsys.readouterr().out
     attendee = out['test_data']['attendee']
-    assert attendee['ready'] is False and attendee['reason'] == s.NO_ATTENDEE_FIELD and page.writes() == []
+    assert attendee['ready'] is False and attendee['reason'] == td.NO_TARGET and page.writes() == []
 
 
 def test_picks_the_expense_whose_form_has_an_attendees_field_even_when_link_mode_is_hidden(monkeypatch):
@@ -476,7 +512,7 @@ def test_search_request_is_recognised_by_the_typed_term_not_only_by_name(monkeyp
     calls = {c['call']: c for c in out['attendee_screen_calls']['calls']}
     assert calls['FindPeople']['is_search'] and calls['FindPeople']['variables'] == {'q': '=searchTerm'}
     assert out['attendee_screen_calls']['calls_after_typing'] == ['FindPeople']
-    assert out['attendee_search_variants']['page_request_resent']['ok'] is True
+    assert out['attendee_search_variants']['page_request_resent']['same_type_keys']['ok'] is True
 
 
 def test_positional_legacy_args_and_type_key_relations_are_recorded(monkeypatch):
@@ -501,20 +537,24 @@ def test_positional_legacy_args_and_type_key_relations_are_recorded(monkeypatch)
         page.emit(gq.ENDPOINT, {'operationName': 'GetMRUAttendees', 'query': 'query GetMRUAttendees($includeAtnTypeKeys: [Int!]!) { mru(keys: $includeAtnTypeKeys) { atnKey } }',
                                 'variables': {'includeAtnTypeKeys': [3, 7], 'excludeKeys': []}}, {'data': {'mru': [PERSON]}})
         page.emit(legacy, {'action': 'Attendee', 'method': 'GetAttendeesForProdCode',
-                           'data': ['RPE0000000000001', '', 'Y', 87, 'EMP0000000000001', 'gildong.hong@x.com', None]},
+                           'data': ['RPE0000000000001', '', 'Y', 87, 'EMP0000000000001', 'gildong.hong@x.com', None, '0087']},
                   {'attendee_GetAttendeesForProdCode': {'records': [PERSON]}})
     page.goto = goto
     out = run(page)
     screen = out['attendee_screen_calls']
-    call = next(c for c in screen['calls'] if c['call'] == 'Attendee.GetAttendeesForProdCode')
+    call = next(c for c in screen['calls'] if c['call'] == 'Attendee.GetAttendeesForProdCode' and len(c['args']) == 8)
     assert call['args'] == [
-        {'type': 'str', 'length': 16, 'relation': '=rpeKey'}, {'type': 'str', 'length': 0, 'literal': ''},
-        {'type': 'str', 'length': 1, 'literal': 'Y'}, {'type': 'int', 'length': 2, 'relation': '=crnKey'},
-        {'type': 'str', 'length': 16, 'relation': '=empKey'}, {'type': 'str', 'length': 18, 'kind': 'str:email'},
-        {'type': 'null', 'literal': None}]
+        {'type': 'str', 'length': 16, 'relation': '=rpeKey|rpeKey(meta)'}, {'type': 'str', 'length': 0, 'literal': ''},
+        {'type': 'str', 'length': 1, 'literal': 'Y'}, {'type': 'int', 'length': 2, 'relation': '=crnKey|crnKey(meta)'},
+        {'type': 'str', 'length': 16, 'relation': '=empKey|empKey(data)'}, {'type': 'str', 'length': 18, 'kind': 'str:email'},
+        {'type': 'null', 'literal': None},
+        {'type': 'str', 'length': 4, 'relation': '=crnKey|crnKey(meta)'}]          # 숫자를 문자열로 보내도 같은 키로 본다
     types = next(c for c in screen['calls'] if c['call'] == 'Attendee.GetAttendeeTypes' and c['data'] != {})
     assert types['data'] == {'forEmpKey': '=empKey'}                       # userId 가 아니라 empKey 였다
-    assert screen['type_key_relations'] == {
+    relations = dict(screen['type_key_relations'])
+    assert [r['atnTypeKey'] for r in relations.pop('type_records')] == [3, 7, 9]      # 유형의 설정값도 남긴다
+    assert set(relations.pop('sent_equals_types_where')) == {'isIncluded', 'isPublic', 'permitAdds', 'systemRecord'}
+    assert relations == {
         'includeAtnTypeKeys': [3, 7], 'GetAttendeeTypes_keys': [3, 7, 9], 'sent_is_subset_of_types': True,
         'sent_equals_types': False, 'policy_types_matching_this_expense': 1, 'unallowAtnTypeKeys': [9],
         'defaultAtnTypeKey': 3, 'sent_excludes_unallowed': True, 'sent_has_default': True,
@@ -527,51 +567,191 @@ def test_test_data_is_the_only_place_that_writes():
     survey_source = Path(s.__file__).read_text(encoding='utf-8')
     assert survey_source.count('api_survey_testdata.run(') == 1
     source = inspect.getsource(td.run)
-    assert source.index("status['state'] != 'unsubmitted'") < source.index('confirm_action') < source.index('add_attendee(')
+    assert source.index("status['state'] != 'unsubmitted'") < source.index('confirm_action') < source.index('add_then_remove(')
     whole = Path(td.__file__).read_text(encoding='utf-8')
     for name in ('_write', 'save_fields', 'create_mileage', 'save_attendees', 'CREATE_EXPENSE'):
-        assert f'gq.{name}' not in whole                    # API 로는 쓰지 않는다. 화면의 참석자 저장 하나뿐이다
+        assert f'gq.{name}' not in whole                    # API 로는 쓰지 않는다. 화면의 참석자 창 하나뿐이다
 
 
-def test_declined_confirmation_writes_nothing(monkeypatch):
-    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals'), entry('P1', 'OTHER', 'Parking')])
+BMEAL = 'Business Meals (Staff Only) (taxable)'
+SELECT, SAVE, REMOVE = 'OPTION', td.SAVE_IN_PANEL, td.REMOVE_IN_PANEL
+
+
+def meals(monkeypatch, *extra, confirm=True, asked=None):
+    """여섯 번째 실측의 리포트: 참석자 2명 든 Business Meals, 0명인 Business Meals(시험 자료), 주차."""
+    rows = [entry('B2', 'BMEAL', BMEAL, count=2, hasAttendees=True),
+            entry('B0', 'BMEAL', BMEAL, count=0, hasAttendees=False),
+            entry('P1', 'OTHER', 'Parking', count=0, hasAttendees=False), *extra]
+    page = Concur(monkeypatch, rows)
+    page.has_field = lambda expense_id: expense_id.startswith('B')
+
+    def answer(message, action):
+        if asked is not None:
+            asked.append(message)
+        return confirm
+    monkeypatch.setattr(console, 'confirm_action', answer)
+    return page
+
+
+def writes_on(page, expense_id):
+    return [sel for where, sel in page.where_clicked if where == expense_id and sel in (SELECT, 'ROWBOX', SAVE, REMOVE)]
+
+
+def test_start_adds_one_attendee_records_the_save_then_removes_it(monkeypatch, capsys):
     asked = []
-    monkeypatch.setattr(console, 'confirm_action', lambda message, action: asked.append((message, action)) and False)
+    page = meals(monkeypatch, asked=asked)
     out = run(page)
     data = out['test_data']
-    assert data['confirmed'] is False and len(asked) == 1 and asked[0][1] == td.ACTION
-    message = asked[0][0]
-    assert "'gildong.hong'" in message and '2026-11-20 · 5,000 KRW' in message      # 어느 경비를 바꿀지 (콘솔에만)
-    assert '제출 전으로 읽혔습니다' in message and 'THB' not in message
-    assert page.writes() == [] and td.SAVE_IN_PANEL not in page.clicked
-    assert sum('modal=attendees' in url for url in page.visited) == 1   # 조사가 연 한 번뿐
-    assert data['report_status']['state'] == 'unsubmitted'
-
-
-def test_accepted_confirmation_adds_one_attendee_and_records_the_save_call(monkeypatch, capsys):
-    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals'), entry('P1', 'OTHER', 'Parking')])
-    monkeypatch.setattr(console, 'confirm_action', lambda message, action: True)
-    out = run(page)
-    data = out['test_data']
-    assert page.writes() == []                                             # API 로는 아무것도 쓰지 않는다
-    # 참석자: 검색 -> 유일한 결과 -> 저장 -> 목록 API 확인 -> 창을 다시 열어 읽기 호출 기록
-    assert page.typed == ['gildong.hong', 'gildong.hong'] and page.clicked[-1] == td.SAVE_IN_PANEL
+    assert data['confirmed'] is True and page.writes() == []               # API 로는 아무것도 쓰지 않는다
+    # 묻는 글: 날짜·금액·유형은 보이고 사람 이름은 없다
+    assert len(asked) == 1 and f'2026-11-20 · 5,000 KRW · {BMEAL}' in asked[0]
+    assert 'gildong' not in asked[0].casefold() and '제출 전으로 읽혔습니다' in asked[0]
     attendee = data['attendee']
-    assert attendee['saved'] and attendee['attendeeCount_before'] == 0 and attendee['attendeeCount_after'] == 1
-    assert attendee['list_api_shows_attendee'] is True
-    # 저장을 누를 때 화면이 보낸 호출: 이름·문서·변수 꼴 (값은 없다)
-    assert attendee['calls']['calls_after_save'] == ['SaveExpenseAttendees']
-    save = next(c for c in attendee['calls']['calls'] if c['call'] == 'SaveExpenseAttendees')
-    assert save['is_read'] is False and 'is_search' not in save
-    assert save['variables']['params']['entryId'] == '=expenseId'
+    assert attendee['candidates'] == 1 and attendee['target'] == {'type': f'BMEAL · {BMEAL}', 'attendeeCount': 0}
+    # 넣기: 검색 -> 이름이 맞는 결과 하나 -> 창 안의 저장. 저장 직전부터의 요청은 phase 'save'
+    add = attendee['add']
+    assert add['saved'] and add['matching_options'] == 1 and add['modal_closed_after_save']
+    assert add['attendeeCount_before'] == 0 and add['attendeeCount_after'] == 1 and add['list_api_count_ok'] is True
+    assert add['calls']['calls_after_save'] == ['SaveExpenseAttendees']
+    save = next(c for c in add['calls']['calls'] if c['phase'] == 'save')
+    assert save['is_read'] is False and save['variables']['params']['entryId'] == '=expenseId'
     assert save['variables']['params']['attendees']['[*]'] == {'atnKey': 'str:len9-32', 'transactionAmount': 'int'}
-    assert attendee['calls']['documents']['SaveExpenseAttendees'].startswith('mut')
-    reopened = {c['call']: c for c in attendee['reopen']['calls']}
-    assert reopened['GetExpenseAttendees']['response']['data']['expenseAttendees']['[n]'] == 1
-    assert 'GetExpenseAttendees' in attendee['reopen']['documents']
-    assert len(data['cleanup']) == 1
+    assert add['calls']['documents']['SaveExpenseAttendees'].startswith('mut')
+    # 창이 열릴 때 화면이 보낸 GetAttendeesForProdCode 를 같은 모양으로 다시 보냈다 -> 1건
+    assert add['GetAttendeesForProdCode_resent'] == {'ok': True, 'records': 1, 'records_equal_1': True}
+    sent = [kw for url, kw in page.posts if url.endswith(gq.LEGACY_PATH) and kw['data'].get('method') == 'GetAttendeesForProdCode']
+    assert sent[0]['data'] == {'action': 'Attendee', 'method': 'GetAttendeesForProdCode', 'data': ['', 'Y', 4]}
+    assert sent[0]['headers']['camelcase'] == 'Y'
+    # 빼기: 다시 열고 그 한 줄만 체크 -> 제거 -> 창 안의 저장. phase 'remove'
+    remove = attendee['remove']
+    assert remove['saved'] and remove['restored'] and remove['rows_on_reopen'] == 1
+    assert remove['attendeeCount_after_remove'] == 0 and remove['calls']['calls_after_remove'] == ['SaveExpenseAttendees']
+    reopened = next(c for c in remove['calls']['calls'] if c['call'] == 'Attendee.GetAttendeesForProdCode')
+    assert reopened['phase'] == 'reopen' and reopened['response']['attendee_GetAttendeesForProdCode']['records']['[n]'] == 1
+    assert attendee['restored'] is True and 'manual_fix' not in attendee
+    assert writes_on(page, 'B0') == [SELECT, SAVE, 'ROWBOX', REMOVE, SAVE]
+    assert writes_on(page, 'B2') == [] and page.row('B2')['attendeeCount'] == 2          # 다른 경비는 그대로
+    assert page.row('B0')['attendeeCount'] == 0
+    assert '다시 빼고 저장했습니다' in capsys.readouterr().out
+
+
+def test_start_is_not_offered_when_two_empty_business_meals_exist(monkeypatch, capsys):
+    page = meals(monkeypatch, entry('B9', 'BMEAL', BMEAL, count=0, hasAttendees=False))
+    monkeypatch.setattr(console, 'confirm_action', lambda *a: pytest.fail('물으면 안 된다'))
+    data = run(page)['test_data']
+    assert data['attendee']['ready'] is False and data['attendee']['candidates'] == 2
+    assert '2건' in data['skipped'] and writes_on(page, 'B0') == writes_on(page, 'B9') == []
+    assert '2건' in capsys.readouterr().out
+
+
+def test_unknown_attendee_flag_is_not_a_target(monkeypatch):
+    """hasAttendees 를 읽지 못한(없음) 경비는 '0명'으로 보지 않는다."""
+    rows = [entry('B0', 'BMEAL', BMEAL, count=0)]
+    page = Concur(monkeypatch, rows)
+    monkeypatch.setattr(console, 'confirm_action', lambda *a: pytest.fail('물으면 안 된다'))
+    assert run(page)['test_data']['attendee']['candidates'] == 0
+
+
+def test_ambiguous_option_match_is_refused(monkeypatch):
+    page = meals(monkeypatch)
+    page.answers[td.COUNT_OPTIONS_JS] = lambda arg: 2
+    attendee = run(page)['test_data']['attendee']
+    add = attendee['add']
+    assert add['saved'] is False and '하나가 아닙니다(2건)' in add['reason'] and add['calls']['calls_after_save'] == []
+    assert writes_on(page, 'B0') == [] and attendee['restored'] is True and 'remove' not in attendee
+
+
+def test_save_button_outside_the_dialog_is_refused(monkeypatch):
+    page = meals(monkeypatch)
+    page.ready[SAVE] = False                    # 창 안에는 저장 버튼이 없다(밖에 있는 것은 누르지 않는다)
+    add = run(page)['test_data']['attendee']['add']
+    assert add['saved'] is False and 'sat-btn-save' in add['reason']
+    assert writes_on(page, 'B0') == [SELECT] and page.row('B0')['attendeeCount'] == 0
+
+
+def test_cleanup_failure_prints_what_to_fix_by_hand(monkeypatch, capsys):
+    page = meals(monkeypatch)
+    page.ready[REMOVE] = False                  # 넣기는 됐는데 제거 버튼을 확인하지 못한다
+    attendee = run(page)['test_data']['attendee']
+    assert attendee['add']['saved'] is True and attendee['restored'] is False
+    assert 'sat-btn-remove-attendee' in attendee['remove']['reason'] and attendee['remove']['saved'] is False
+    assert writes_on(page, 'B0') == [SELECT, SAVE, 'ROWBOX']                # 제거도 두 번째 저장도 누르지 않았다
+    assert attendee['manual_fix'][0].startswith('멈춘 이유:') and '"제거" → "저장"' in attendee['manual_fix'][3]
     shown = capsys.readouterr().out
-    assert '2026-11-20 · 5,000 KRW' in shown                               # 되돌릴 것을 콘솔에 알린다
+    assert f'손으로 정리해 주세요 - 대상 경비: 2026-11-20 · 5,000 KRW · {BMEAL}' in shown
+    assert writes_on(page, 'B2') == []
+
+
+def test_count_not_one_after_save_stops_before_removing(monkeypatch, capsys):
+    """저장 뒤 목록의 참석자 수가 1 이 아니면(예: 본인이 기본 참석자로 같이 들어감) 빼지 않고 멈춘다."""
+    page = meals(monkeypatch)
+    real = page.click
+
+    def click(selector):
+        real(selector)
+        if selector == SAVE:
+            page.row('B0')['attendeeCount'] = 2
+    page.click = click
+    attendee = run(page)['test_data']['attendee']
+    assert attendee['add']['saved'] and attendee['add']['list_api_count_ok'] is False and 'remove' not in attendee
+    assert '1 이 아닙니다(2)' in attendee['manual_fix'][0] and '손으로 정리해 주세요' in capsys.readouterr().out
+
+
+def test_read_only_mode_never_selects_saves_or_removes(monkeypatch):
+    asked = []
+    page = meals(monkeypatch, confirm=False, asked=asked)
+    out = run(page)
+    assert out['test_data']['confirmed'] is False and len(asked) == 1
+    assert not set(page.clicked) & {SELECT, 'ROWBOX', SAVE, REMOVE} and page.writes() == []
+    assert page.typed == ['gildong.hong']                                # 조사의 검색 한 번뿐
+    assert sum('modal=attendees' in url for url in page.visited) == 1
+
+
+@pytest.mark.parametrize('submitted, word', [(True, '제출된 것으로'), (None, '확인하지 못해')])
+def test_writes_are_refused_unless_the_report_reads_as_unsubmitted(monkeypatch, submitted, word):
+    """제출된 리포트는 물론이고, 상태를 읽지 못해도 묻지 않고 그만둔다."""
+    page = meals(monkeypatch)
+    page.submitted = submitted
+    monkeypatch.setattr(console, 'confirm_action', lambda *a: pytest.fail('물으면 안 된다'))
+    data = run(page)['test_data']
+    assert data['report_status']['state'] == ('submitted' if submitted else 'unknown') and word in data['skipped']
+    assert page.writes() == [] and not set(page.clicked) & {SELECT, 'ROWBOX', SAVE, REMOVE}
+
+
+def test_page_search_document_that_starts_with_a_fragment_is_a_read():
+    """여섯 번째 실측: 화면의 검색 문서는 fragment 로 시작한다. 그래서 잡고도 다시 보내지 못했다."""
+    doc = 'fragment F on A { atnKey }\nquery GetAttendeesByPredictiveSearch($q: String!) { s(q: $q) { ...F } }'
+    assert s._is_read(doc) is True
+    assert s._is_read('fragment F on A { atnKey }\n' + 'mut' + 'ation Save { save { ...F } }') is False
+    assert s._is_read('{ me { id } }') is True
+
+
+def test_type_records_explain_which_keys_the_page_sends():
+    records = [{'atnTypeKey': 1, 'atnTypeCode': 'SPOUSE', 'isIncluded': 'N', 'isPublic': 'Y', 'permitAdds': 'N', 'systemRecord': 'Y', 'name': 'Spouse'},
+               {'atnTypeKey': 2, 'atnTypeCode': 'EMPLOYEE', 'isIncluded': 'Y', 'isPublic': 'Y', 'permitAdds': 'N', 'systemRecord': 'Y', 'name': 'Employee'},
+               {'atnTypeKey': 2001, 'atnTypeCode': 'BUSGUEST', 'isIncluded': 'Y', 'isPublic': 'N', 'permitAdds': 'Y', 'systemRecord': 'N', 'name': 'Business Guest', 'firstName': 'x'}]
+    rows = s.type_records(records)
+    assert rows[2] == {'atnTypeKey': 2001, 'atnTypeCode': 'BUSGUEST', 'isIncluded': 'Y', 'isPublic': 'N',
+                       'permitAdds': 'Y', 'systemRecord': 'N', 'name': 'Business Guest'}   # 그 밖의 칸은 남기지 않는다
+    where = s.keys_where(rows, [2, 2001])
+    assert where['isIncluded'] == {'keys_on': [2, 2001], 'sent_equals': True}
+    assert where['isPublic']['sent_equals'] is False
+
+
+def test_positional_args_are_compared_with_config_keys_as_strings():
+    """GetAttendeesForProdCode 의 3번 자리(4자리 문자열)·12번 자리(6글자)가 무엇인지: 숫자는 문자열로도 견준다."""
+    bodies = [{'data': {'attendeesMetaData': {'crnKey': 87, 'rpeKey': 'RPE1'}}},
+              {'data': {'legacyReportDetails': {'policyKey': 1234, 'policyExpenseTypes': {'expenseTypesList': [
+                  {'expKey': 'BMEALS', 'expCode': 'BMEALS', 'formKey': 9, 'itemizeFormKey': 11, 'name': 'Business'}] + [
+                  {'expKey': f'T{n}', 'formKey': 100 + n, 'name': f'T{n}'} for n in range(5)]}}}}]
+    known = s.relation_keys(bodies, {'BMEALS'})
+    assert known['crnKey(attendeesMetaData)'] == 87 and known['policyKey(legacyReportDetails)'] == 1234
+    assert known['formKey(expenseTypesList[이 경비유형])'] == 9                   # 긴 목록에서는 이 경비유형 것만
+    assert not any(k.startswith('formKey') and v == 100 for k, v in known.items())
+    assert s.describe_arg('0087', known)['relation'] == '=crnKey(attendeesMetaData)'
+    assert s.describe_arg('1234', known)['relation'] == '=policyKey(legacyReportDetails)'
+    assert s.describe_arg('BMEALS', known)['relation'] == '=expCode(expenseTypesList[이 경비유형])|expKey(expenseTypesList[이 경비유형])'
+    assert 'relation' not in s.describe_arg('5678', known)
 
 
 def test_foreign_expense_is_never_created_only_explained(monkeypatch, capsys):
@@ -584,23 +764,3 @@ def test_foreign_expense_is_never_created_only_explained(monkeypatch, capsys):
     assert 'THB' in capsys.readouterr().out
     page = Concur(monkeypatch, [entry('F1', 'OTHER', 'Parking', currency='THB', value=300, count=1)])
     assert run(page)['test_data']['foreign'] == {'needed': False, 'reason': '해외 통화 경비가 이미 있습니다'}
-
-
-def test_attendee_is_not_saved_when_result_is_not_unique(monkeypatch):
-    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals')])
-    page.answers[td.COUNT_OPTIONS_JS] = lambda arg: 2
-    monkeypatch.setattr(console, 'confirm_action', lambda message, action: True)
-    data = run(page)['test_data']
-    assert data['attendee']['saved'] is False and '유일하지 않습니다(2건)' in data['attendee']['reason']
-    assert td.SAVE_IN_PANEL not in page.clicked and data['cleanup'] == []
-    assert data['attendee']['calls']['calls_after_save'] == []
-
-
-@pytest.mark.parametrize('submitted, word', [(True, '제출된 것으로'), (None, '확인하지 못해')])
-def test_writes_are_refused_unless_the_report_reads_as_unsubmitted(monkeypatch, submitted, word):
-    """제출된 리포트는 물론이고, 상태를 읽지 못해도 묻지 않고 그만둔다."""
-    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals')], submitted=submitted)
-    monkeypatch.setattr(console, 'confirm_action', lambda *a: pytest.fail('물으면 안 된다'))
-    data = run(page)['test_data']
-    assert data['report_status']['state'] == ('submitted' if submitted else 'unknown') and word in data['skipped']
-    assert page.writes() == [] and td.SAVE_IN_PANEL not in page.clicked

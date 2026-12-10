@@ -741,3 +741,35 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
     비면 전의 순서(`{}` → `{forEmpKey: null}` → `{forEmpKey: userId}`, `x-nui` 있음)로 물러선다.
   - 같은 문서에 `attendeeTypes @include(if: $includeAttendeeTypes)` 가 있다. 유형 목록을 GraphQL 만으로
     받을 수 있을지도 모른다 - 아직 켜서 불러 보지 않았다.
+
+- **2026-12-10 여섯 번째 조사(8e287fc): 화면의 검색을 잡았다. 다음 실행은 START 를 받으면 저장 호출을 잡는다.**
+  안전장치는 지켜졌다(아무것도 저장하지 않음, `form_changed=false`). 리포트는 제출 전이고 Business Meals 가
+  둘이다: 참석자 2명 든 것, 사용자가 시험용으로 만든 참석자 0명인 것(바꿔도 된다고 함).
+  - **화면의 검색 문서.** `GetAttendeesByPredictiveSearch` 는 `fragment ...` 들로 시작하고 변수는
+    `searchTerms, includeInactiveEmp, includeAtnTypeKeys, allowedAtnTypeKeys, excludeKeys, includeAttendeeDetails,
+    userId(기본값 리터럴 있음)` 다. `includeAtnTypeKeys` 는 `[2, 2001]` 이었다(GetAttendeeTypes 의 키는 10개).
+  - **조사 도구의 버그.** `_is_read` 가 문서의 맨 앞 낱말이 `query` 인지만 봐서 fragment 로 시작하는 문서를
+    읽기가 아니라고 봤다 → 검색 요청을 `calls_after_typing` 에 잡고도 `page_request_resent` 가 '잡지 못했습니다'
+    였다. 이제 맨 바깥의 작전 종류를 모두 본다(쓰기 작전이 없고 query 가 있으면 읽기).
+  - `page_request_resent` 는 잡은 검색을 (a) 화면과 같은 유형 키, (b) GetAttendeeTypes 의 유형 키 전부로 다시
+    보내고 **결과 수만** 남긴다(`same_type_keys`, `all_GetAttendeeTypes_keys`).
+  - `attendee_types.type_records` / `type_key_relations.type_records`: 유형마다 `atnTypeKey, atnTypeCode,
+    isIncluded, isPublic, permitAdds, systemRecord, name`(설정값). `sent_equals_types_where` 는 화면이 보낸 키가
+    어느 깃발이 켜진 유형과 같은지 본다 - 왜 `[2, 2001]` 인지 가르려는 것.
+  - `GetAttendeesForProdCode` 의 3번 자리(4자리 문자열)·12번 자리(6글자 문자열)는 모른다. 자리 인자를 이제 응답
+    속 설정 키(`crnKey, policyKey, currencyKey, atnListFormKey, formKey, itemizeFormKey, expKey, expCode …`,
+    이름은 `키(부모)`, 긴 목록은 이 경비유형의 항목만)와 경비유형 `id`·`code` 와도 견주고, **숫자를 문자열로
+    보내도 같은 수면 같다**고 본다(`'0087'` = 87).
+  - **START 흐름(`api_survey_testdata`).** 대상은 폼에 `attendees` 칸이 있고 `attendeeCount == 0`,
+    `meta.hasAttendees is False` 인 Business Meals 경비 **딱 한 건**(없거나 여럿이면 묻지 않는다). 리포트가 제출
+    전으로 읽혀야 묻는다. 묻는 글에는 날짜·금액·유형만 있고 사람 이름은 없다. START 를 받으면:
+    1. 참석자 창(`?modal=attendees`)을 열고, 검색창이 `attendees-dialog` 훅을 단 창의 것이고 표가 비어 있을 때만
+       기본 참석자 첫 항목을 친다(팝오버 규칙은 조사와 같다). 화면의 검색 응답을 기다린다.
+    2. 이름이 맞는 결과가 딱 하나일 때만 고른다. 표에 그 한 사람만 올라오고 경비 상세 폼 값이 그대로일 때만
+       창 안의 `sat-btn-save` 를 누른다. 누르기 직전부터 창이 닫힐 때까지의 요청이 phase `save`.
+    3. 목록 API 의 `attendeeCount` 가 표 줄 수(1)가 됐는지, 창이 열릴 때 화면이 보낸
+       `Attendee.GetAttendeesForProdCode` 를 같은 본문·스위치 헤더로 다시 보내 records 가 1건인지 본다.
+    4. 창을 다시 열어(phase `reopen`) 표가 그 사람 한 줄일 때만 그 줄을 체크 → 창 안의
+       `sat-btn-remove-attendee` → 표가 비면 창 안의 `sat-btn-save`(phase `remove`). 목록 API 의 수가 0 인지 본다.
+    하나라도 확실하지 않으면 멈추고(저장하지 않고 나온다) 손으로 고칠 것을 콘솔에 한국어로 적는다
+    (`manual_fix`). 저장 뒤 수가 1 이 아니면(예: 본인이 기본 참석자로 같이 들어감) 빼지 않고 멈춘다.

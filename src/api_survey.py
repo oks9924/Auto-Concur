@@ -26,7 +26,8 @@ GraphQL 문서(문자열·숫자 리터럴을 지운 것 - 문서는 스키마�
      우리가 저장해 둔 검색 문서는 HTTP 400 이었다
   7. 6에서 얻은 방법으로 기본 참석자를 검색(찾았나만) - 우리 문서와 화면 문서를 나란히
   8. 가맹점이 빈 경비·음수 금액(취소) 경비 수 - 호텔 예약·취소 건
-  9. (START 를 받았을 때만) 시험 자료: 참석자 한 명 저장(그때 화면이 보내는 저장 호출)과 그 뒤의 읽기 호출
+  9. (START 를 받았을 때만) 시험 자료: 참석자 0명인 Business Meals 경비 한 건에 참석자 한 명을 화면으로
+     저장하고(저장 호출을 잡는다), API 로 1명인지 확인한 뒤 다시 빼고 저장한다(빼는 호출도 잡는다)
  10. 리포트가 제출됐는지(meta.isSubmitted), 경비유형별 참석자 설정, 폼의 attendeesLinkAccessMode
  11. 폼의 attendees 칸: 어느 유형에 있는지, 참석자가 든 경비에서 그 값이 어떤 꼴인지(읽는 길이 되는가)
  12. 숙박: 명세 자식 행을 상세 질의(entry.itemizations)로 읽어 박 수·합계와 맞는지, 날짜(travel)
@@ -142,10 +143,37 @@ def strip_literals(document):
     return _LITERALS.sub(swap, document)
 
 
+def _top_level_words(text: str) -> list[str]:
+    """중괄호·괄호 밖(맨 바깥)의 낱말. 작전 종류(query 등)와 fragment 정의가 여기 있다."""
+    depth, out = 0, []
+    for m in re.finditer(r'[{}()]|[A-Za-z_]\w*', text):
+        token = m.group(0)
+        if token in '{(':
+            depth += 1
+        elif token in '})':
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(token)
+    return out
+
+
+WRITE_OPERATIONS = {'mut' + 'ation', 'subscription'}
+
+
 def _is_read(document) -> bool:
-    """읽기 질의인가. 다시 보내도 되는 것은 이것뿐이다."""
+    """읽기 질의인가. 다시 보내도 되는 것은 이것뿐이다.
+
+    2026-12-10 여섯 번째 실측: 화면의 GetAttendeesByPredictiveSearch 문서는 `fragment ...` 로 시작한다.
+    맨 앞 낱말만 보고 읽기 질의가 아니라고 판단해 검색 요청을 잡고도 다시 보내지 못했다.
+    이제 맨 바깥의 작전 종류를 모두 본다: 쓰기 작전이 하나도 없고 query 가 있어야 한다.
+    """
     head = strip_literals(document)
-    return bool(head) and head.lstrip().startswith(('query', '{'))
+    if not head:
+        return False
+    words = _top_level_words(head)
+    if WRITE_OPERATIONS & set(words):
+        return False
+    return 'query' in words or head.lstrip().startswith('{')
 
 
 # --- 참석자 창을 열 경비 고르기 ---------------------------------------------------
@@ -560,6 +588,16 @@ def _find_any(value, key: str, depth: int = 0):
     return None
 
 
+def _same_value(known, text: str) -> bool:
+    """아는 값과 같은가. 숫자는 문자열로 와도 같은 수면 같다('0087' = 87)."""
+    if known in (None, '') or isinstance(known, bool):
+        return False
+    if str(known) == text:
+        return True
+    digits = re.compile(r'-?\d{1,18}')
+    return bool(digits.fullmatch(text) and digits.fullmatch(str(known))) and int(text) == int(str(known))
+
+
 def describe_arg(value, known: dict) -> dict:
     """자리로 넘기는 인자 하나: 형, 길이, 아는 ID 와 같은가. 3글자 이하의 코드(Y/N/숫자)는 그대로 남긴다."""
     if value is None or isinstance(value, bool):
@@ -569,13 +607,92 @@ def describe_arg(value, known: dict) -> dict:
     text = str(value)
     out = {'type': 'int' if isinstance(value, int) else 'float' if isinstance(value, float) else 'str',
            'length': len(text)}
-    same = sorted(name for name, k in known.items() if k not in (None, '') and str(k) == text)
+    same = sorted(name for name, k in known.items() if _same_value(k, text))
     if same:
         out['relation'] = '=' + '|'.join(same)
     elif len(text) <= 3 and re.fullmatch(r'[A-Za-z0-9_-]*', text):
         out['literal'] = value
     else:
         out['kind'] = shape(value)
+    return out
+
+
+# 구형 라우터 자리 인자와 견줄 설정 키(여섯 번째 실측: GetAttendeesForProdCode 의 3번 자리 4자리 문자열,
+# 12번 자리 6글자 문자열이 무엇인지 모른다). 화면이 받은 응답 어디에 있든 모은다. 이름은 '키(그 부모)'.
+RELATION_KEYS = ('crnKey', 'crnCode', 'policyKey', 'polKey', 'currencyKey', 'atnListFormKey', 'formKey',
+                 'itemizeFormKey', 'expKey', 'expCode', 'rpeKey', 'rptKey', 'empKey', 'areKey', 'uiParentRpeKey',
+                 'ledgerKey', 'countryCode')
+
+
+def relation_keys(bodies: list, wanted: set) -> dict:
+    """응답 속 설정 키(이름 -> 값). 긴 목록(경비유형 목록 등)에서는 이 경비유형의 항목만 본다.
+
+    `wanted` 는 이 경비유형의 id·code·name 문자열. 값은 메모리에만 두고 파일에는 이름만 남는다.
+    """
+    found: dict = {}
+
+    def walk(value, parent: str, depth: int) -> None:
+        if depth > 10:
+            return
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                if (key in RELATION_KEYS and isinstance(inner, (str, int)) and not isinstance(inner, bool)
+                        and str(inner) != ''):
+                    bucket = found.setdefault(f'{key}({parent})', [])
+                    if inner not in bucket and len(bucket) < 5:
+                        bucket.append(inner)
+                walk(inner, str(key), depth + 1)
+        elif isinstance(value, list):
+            items = value[:300]
+            if len(items) <= 3:
+                for inner in items:
+                    walk(inner, parent, depth + 1)
+                return
+            for inner in items:  # 긴 목록: 이 경비유형을 가리키는 항목만
+                if isinstance(inner, dict) and wanted & {str(v) for v in inner.values() if isinstance(v, (str, int))}:
+                    walk(inner, parent + '[이 경비유형]', depth + 1)
+    for body in bodies:
+        walk(body, '', 0)
+    out = {}
+    for name, values in found.items():
+        if len(values) == 1:
+            out[name] = values[0]
+        else:
+            out.update({f'{name}#{n}': v for n, v in enumerate(values, 1)})
+    return out
+
+
+TYPE_RECORD_FIELDS = ('atnTypeKey', 'atnTypeCode', 'isIncluded', 'isPublic', 'permitAdds', 'systemRecord', 'name')
+
+
+def type_records(records) -> list[dict]:
+    """GetAttendeeTypes 의 행. 설정값이지 개인 자료가 아니라 그대로 남긴다(이름은 60자까지)."""
+    rows = []
+    for r in records if isinstance(records, list) else []:
+        if not isinstance(r, dict):
+            continue
+        row = {}
+        for key in TYPE_RECORD_FIELDS:
+            value = r.get(key)
+            if isinstance(value, str):
+                value = value[:60]
+            elif not (value is None or isinstance(value, (bool, int, float))):
+                value = shape(value)
+            row[key] = value
+        rows.append(row)
+    return rows
+
+
+def _truthy_flag(value) -> bool:
+    return value is True or (isinstance(value, str) and value.strip().upper() in ('Y', 'TRUE', '1'))
+
+
+def keys_where(records: list[dict], sent: list) -> dict:
+    """화면이 보낸 유형 키가 '어느 깃발이 켜진 유형'과 같은가(왜 [2, 2001] 인가)."""
+    out = {}
+    for flag in ('isIncluded', 'isPublic', 'permitAdds', 'systemRecord'):
+        on = sorted(r['atnTypeKey'] for r in records if isinstance(r.get('atnTypeKey'), int) and _truthy_flag(r.get(flag)))
+        out[flag] = {'keys_on': on, 'sent_equals': sorted(sent) == on}
     return out
 
 
@@ -644,6 +761,8 @@ class Survey:
         self.link_modes: dict = {}  # 경비 ID -> attendeesLinkAccessMode (메모리에만)
         self.entry_forms: dict = {}  # 경비 ID -> 상세 폼의 칸 목록 또는 오류 문구 (메모리에만)
         self.type_fields: dict = {}  # '코드 · 이름' -> 폼에 attendees 칸이 있는가
+        self.page_legacy: dict = {}  # 화면이 보낸 구형 라우터 Get* 요청(호출 이름 -> 본문·헤더). 메모리에만
+        self.atn_type_records: list = []  # GetAttendeeTypes 의 행(설정값)
 
     # 각 절은 실패해도 다음 절로 간다. 실패 사유가 곧 조사 결과다.
     def section(self, name: str, fn) -> None:
@@ -1042,6 +1161,9 @@ class Survey:
                     result[key] = {'records': len(records) if isinstance(records, list) else shape(records),
                                    'top_keys': [k for k in body if not k.startswith('(')][:10],
                                    'strict_json': '(엄격한 JSON 아님)' not in body}
+                    if records and 'type_records' not in result:  # 유형의 설정값(왜 화면이 [2, 2001] 을 보내는가)
+                        result['type_records'] = type_records(records)
+                        self.atn_type_records = self.atn_type_records or result['type_records']
                 except Exception as exc:
                     result[key] = 'error: ' + _clean_error(exc)
         return result
@@ -1065,6 +1187,30 @@ class Survey:
                 raise gq.GraphQLError('응답이 엄격한 JSON 이 아니고 느슨하게도 읽지 못했습니다') from None
             body['(엄격한 JSON 아님)'] = True
             return body
+
+    def resend_page_legacy(self, call: str) -> dict:
+        """화면이 보낸 구형 라우터 읽기 호출(Get*)을 같은 본문·스위치 헤더로 다시 보낸다. records 수만 남긴다."""
+        from urllib.parse import urlsplit
+        sent = self.page_legacy.get(call)
+        if not sent:
+            return {'skipped': f'화면이 보낸 {call} 을(를) 잡지 못했습니다'}
+        payload = sent['payload']
+        if not str(payload.get('method') or '').startswith('Get'):
+            return {'skipped': '읽기(Get*) 호출이 아니라 보내지 않았습니다'}
+        host = urlsplit(self.page.url).netloc
+        if not host.endswith('.concursolutions.com'):
+            return {'skipped': '예상 밖의 호스트라 보내지 않았습니다'}
+        headers = {k: v for k, v in sent['headers'].items() if v is not None}
+        try:
+            res = self.page.context.request.post(f'https://{host}{gq.LEGACY_PATH}', data=payload,
+                                                  headers=headers, timeout=30000)
+            if not res.ok:
+                return {'ok': False, 'error': f'HTTP {res.status}'}
+            body = res.json() or {}
+        except Exception as exc:
+            return {'ok': False, 'error': type(exc).__name__}
+        found = _find_any(body, 'records')
+        return {'ok': True, 'records': len(found) if isinstance(found, list) else shape(found)}
 
     # --- 참석자 창 ---------------------------------------------------------------
     def search_term(self) -> tuple[str, str]:
@@ -1289,6 +1435,11 @@ class Survey:
             found = next((x for x in (_find_any(b, key) for _, b in bodies) if isinstance(x, (str, int))), None)
             if found not in (None, ''):
                 self.known.setdefault(key, found)
+        kind = (getattr(self, 'current_expense', None) or {}).get('expenseType') or {}
+        wanted = {str(v) for v in (kind.get('id'), kind.get('code'), kind.get('name')) if v}
+        # 자리 인자는 아는 ID 와 더불어 응답 속 설정 키(crnKey·policyKey·formKey …)와 경비유형 id·code 와도 견준다
+        arg_known = dict(relation_keys([b for _, b in bodies], wanted), **self.known)
+        arg_known.update({'expenseType.id': kind.get('id'), 'expenseType.code': kind.get('code')})
         rows, documents = [], {}
         for c in captured:
             headers = c['headers']
@@ -1305,7 +1456,9 @@ class Survey:
                     data = payload.get('data')
                     row['data'] = shape(data, self.known)
                     if isinstance(data, list):  # 자리로 넘기는 인자: 자리마다 무엇인지
-                        row['args'] = [describe_arg(v, self.known) for v in data[:60]]
+                        row['args'] = [describe_arg(v, arg_known) for v in data[:60]]
+                    if str(payload.get('method') or '').startswith('Get'):  # 읽기 호출만. 같은 모양으로 다시 물을 때 쓴다
+                        self.page_legacy[row['call']] = {'payload': payload, 'headers': dict(row['switch_headers'])}
                     if isinstance(data, dict):
                         row['data_sources'] = {k: sources.get(str(v), '모름') for k, v in data.items()
                                                if isinstance(v, (str, int)) and len(str(v)) >= 8}
@@ -1345,7 +1498,8 @@ class Survey:
                 'attendee_calls_on_open': named('open'),
                 'attendee_calls_after_route': named('route'),
                 'calls_after_typing': sorted({str(r['call']) for r in rows if r['phase'] == 'search'}),
-                'calls_after_save': sorted({str(r['call']) for r in rows if r['phase'] == 'save'})}
+                'calls_after_save': sorted({str(r['call']) for r in rows if r['phase'] == 'save'}),
+                'calls_after_remove': sorted({str(r['call']) for r in rows if r['phase'] == 'remove'})}
 
     def _type_key_relations(self, captured: list[dict], bodies: list):
         """화면이 최근 참석자(GetMRUAttendees)에 넘긴 유형 키가 어디서 오는가.
@@ -1365,11 +1519,15 @@ class Survey:
             return None
         out = {'includeAtnTypeKeys': sent}
         answers = [x for x in (_find_any(b, 'attendee_GetAttendeeTypes') for _, b in bodies) if isinstance(x, dict)]
-        types = max((keys_of([r.get('atnTypeKey') for r in (a.get('records') or []) if isinstance(r, dict)])
-                     for a in answers), key=len, default=[])  # 여러 번 불렀으면 가장 많이 받은 것
+        records = max(([r for r in (a.get('records') or []) if isinstance(r, dict)] for a in answers),
+                      key=len, default=[])  # 여러 번 불렀으면 가장 많이 받은 것
+        types = keys_of([r.get('atnTypeKey') for r in records])
         if types:
             out.update(GetAttendeeTypes_keys=types, sent_is_subset_of_types=set(sent) <= set(types),
                        sent_equals_types=sent == types)
+            detail = type_records(records)
+            self.atn_type_records = self.atn_type_records or detail
+            out.update(type_records=detail, sent_equals_types_where=keys_where(detail, sent))
         kind = (getattr(self, 'current_expense', None) or {}).get('expenseType') or {}
         wanted = {str(v) for v in (kind.get('id'), kind.get('code'), kind.get('name')) if v}
         policies = next((x for x in (_find_any(b, 'policyExpenseTypes') for _, b in bodies) if isinstance(x, list)), [])
@@ -1462,13 +1620,24 @@ class Survey:
             variables = sent.get('variables') if isinstance(sent.get('variables'), dict) else {}
             page = {'variable_names': sorted(variables),
                     'document_differs_from_ours': strip_literals(sent['query']) != strip_literals(gq.SEARCH_ATTENDEES)}
-            try:
-                data = gq.call(self.page.context, sent.get('operationName'), sent['query'],
-                               _with_term(variables, term, self.known.get('searchTerm')))
-                page.update(ok=True, **self._found(term, [a for a in _attendees_in(data) if a.get('atnKey')]),
-                            response=shape(data, self.known))
-            except gq.GraphQLError as exc:
-                page.update(ok=False, error=scrub(exc))
+            same = _with_term(variables, term, self.known.get('searchTerm'))
+            every = sorted({r['atnTypeKey'] for r in self.atn_type_records if isinstance(r.get('atnTypeKey'), int)})
+            lists = ('includeAtnTypeKeys', 'allowedAtnTypeKeys')
+            tries = [('same_type_keys', same, {k: len(v) for k, v in same.items() if k in lists and isinstance(v, list)})]
+            if every:
+                widened = dict(same, **{k: every for k in lists if k in same})
+                tries.append(('all_GetAttendeeTypes_keys', widened, {'type_keys': len(every)}))
+            else:
+                page['all_GetAttendeeTypes_keys'] = {'skipped': 'GetAttendeeTypes 의 행을 받지 못했습니다'}
+            for label, values, info in tries:  # 결과 수만 남긴다
+                one = dict(info)
+                try:
+                    data = gq.call(self.page.context, sent.get('operationName'), sent['query'], values)
+                    found = [a for a in _attendees_in(data) if a.get('atnKey')]
+                    one.update(ok=True, candidates=len(found), picked_uniquely=gq.pick_attendee(term, found) is not None)
+                except gq.GraphQLError as exc:
+                    one.update(ok=False, error=scrub(exc))
+                page[label] = one
         return {'search_term': origin, 'our_saved_query': ours, 'page_request_resent': page}
 
     def test_data(self):

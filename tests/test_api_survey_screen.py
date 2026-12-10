@@ -20,6 +20,7 @@ function spawn() {
 }
 document.addEventListener('input', e => {
   if (!['srch', 'popin'].includes(e.target.id) || e.target.value.length < 3) return;
+  fetch('/graphql', {method: 'POST', body: '{}'}).catch(() => {});   // 화면의 검색 요청(조사는 응답을 기다린다)
   const one = '<li role="option" onmousedown="pick()">Hong Gildong</li>';
   document.getElementById(e.target.id === 'popin' ? 'popopts' : 'opts').innerHTML = one.repeat(window.OPTIONS || 1);
 });
@@ -240,14 +241,33 @@ def test_new_panel_without_a_name_search_is_not_typed_into(screen):
 # --- 시험 자료: 저장은 확인된 참석자 창 안에서만 -------------------------------
 
 PLAN = {'term': TERM, 'expense': {'expenseId': 'E1', 'attendeeCount': 0, 'transactionDate': '2026-11-20',
+                                  'expenseType': {'code': 'BMEAL', 'name': 'Business Meals (Staff Only) (taxable)'},
                                   'transactionAmount': {'value': 1000, 'currencyCode': 'KRW'}}}
 
 
 def add(survey):
     survey.vars = {'reportId': 'R1'}
     survey.load_entries = lambda: [{'expenseId': 'E1', 'attendeeCount': 1}]
-    survey.watch_modal = lambda expense, term=None: {'calls': []}
     return td.add_attendee(survey, PLAN)
+
+
+def remove(survey):
+    survey.vars = {'reportId': 'R1'}
+    survey.load_entries = lambda: [{'expenseId': 'E1', 'attendeeCount': 0}]
+    return td.remove_attendee(survey, PLAN)
+
+
+ROW = ('<div role="row" data-testid="data-row"><input type="checkbox" onclick="note(\'check\')">'
+       '<span data-nuiexp="name">%s</span></div>')
+REMOVE_BUTTON = ('<button data-nuiexp="sat-btn-remove-attendee" onclick="note(\'remove\'); '
+                 'document.querySelectorAll(\'#rows [role=row]\').forEach(r => { if (r.querySelector(\'input\').checked) r.remove(); })">'
+                 '제거</button>')
+REMOVE_DIALOG = '''<div role="dialog" data-nuiexp="attendees-dialog" style="position:fixed;top:5px;left:520px;width:400px;height:400px">
+ <h2>참석자</h2>
+ <div id="rows">%s</div>
+ %s
+ <button data-nuiexp="sat-btn-save" onclick="note('save-inside'); this.closest('[role=dialog]').remove()">저장</button>
+</div>'''
 
 
 def test_test_data_saves_only_inside_the_attendee_dialog(screen):
@@ -289,4 +309,26 @@ def test_test_data_refuses_to_save_when_the_expense_form_changed(screen):
 def test_test_data_refuses_when_the_result_is_not_unique(screen):
     show, notes = screen
     out = add(show(FORM % '' + KO_DIALOG % SAVE_INSIDE, OPTIONS=2))
-    assert out['saved'] is False and '유일하지 않습니다(2건)' in out['reason'] and 'save-inside' not in notes
+    assert out['saved'] is False and '하나가 아닙니다(2건)' in out['reason'] and 'save-inside' not in notes
+
+
+def test_remove_checks_only_that_row_then_removes_and_saves_inside_the_dialog(screen):
+    show, notes = screen
+    out = remove(show(FORM % '' + REMOVE_DIALOG % (ROW % 'Hong Gildong', REMOVE_BUTTON)))
+    clicks = [n for n in notes if not n.startswith('input:')]          # 체크박스는 input 이벤트도 낸다
+    assert clicks == ['check', 'remove', 'save-inside'] and out['saved'] is True and out['restored'] is True
+    assert out['rows_on_reopen'] == 1 and out['attendeeCount_after_remove'] == 0 and 'save-outside' not in notes
+
+
+def test_remove_refuses_when_the_table_is_not_that_one_row(screen):
+    """다른 사람이 함께 있으면(예: 참석자 2명 든 경비) 아무것도 체크하지 않는다."""
+    show, notes = screen
+    out = remove(show(FORM % '' + REMOVE_DIALOG % (ROW % 'Hong Gildong' + ROW % 'Kim Chulsoo', REMOVE_BUTTON)))
+    assert notes == [] and out['saved'] is False and out['restored'] is False and '2줄' in out['reason']
+
+
+def test_remove_refuses_when_the_remove_button_is_outside_the_dialog(screen):
+    show, notes = screen
+    out = remove(show(FORM % REMOVE_BUTTON + REMOVE_DIALOG % (ROW % 'Hong Gildong', '')))
+    assert 'remove' not in notes and 'save-inside' not in notes and out['saved'] is False
+    assert 'sat-btn-remove-attendee' in out['reason']
