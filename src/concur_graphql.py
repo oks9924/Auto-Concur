@@ -145,6 +145,7 @@ class Entry:
     has_receipt: bool | None = None
     has_itemizations: bool | None = None
     parent_expense_id: str | None = None
+    receipt_image_id: str = ''
     raw_date: str = ''
     raw_amount: str = ''
     note: str = ''
@@ -200,6 +201,7 @@ def entries(ctx, report_id: str, user_id: str, context_role: str) -> list[Entry]
             has_receipt=meta.get('hasReceiptImage'),
             has_itemizations=meta.get('hasItemizations'),
             parent_expense_id=summary.get('parentExpenseId'),
+            receipt_image_id=str(summary.get('receiptImageId') or ''),
             raw_date=str(summary.get('transactionDate') or ''),
             raw_amount=str((summary.get('transactionAmount') or {}).get('value', '')),
             note='; '.join(x for x in (why_date, why_amount) if x)))
@@ -493,15 +495,25 @@ def _write(ctx, name: str, query: str, variables: dict, *, dry: bool) -> dict:
     return data
 
 
+_IDS: dict[tuple[int, str], tuple[str, str]] = {}  # (세션, 리포트) -> (userId, contextRole)
+
+
 def ids(page) -> tuple[str, str, str]:
-    """(reportId, userId, contextRole). 실패는 NotSent 다 - 아직 안 보냈다."""
+    """(reportId, userId, contextRole). 실패는 NotSent 다 - 아직 안 보냈다.
+
+    같은 세션·리포트에서는 한 번만 묻는다. 경비마다 쓰기 전에 부르므로, 매번 물으면
+    API로 바꾼 의미가 줄어든다. 사람은 같은 세션에서 바뀌지 않는다.
+    """
     report_id = _report_id_of(page)
     if not report_id:
         raise NotSent('지금 화면에서 리포트 ID를 알 수 없습니다')
-    try:
-        user_id, role = identify(page.context, report_id)
-    except GraphQLError as exc:
-        raise NotSent(str(exc)) from exc
+    key = (id(page.context), report_id)
+    if key not in _IDS:
+        try:
+            _IDS[key] = identify(page.context, report_id)
+        except GraphQLError as exc:
+            raise NotSent(str(exc)) from exc
+    user_id, role = _IDS[key]
     return report_id, user_id, role
 
 

@@ -121,6 +121,8 @@ def setup(monkeypatch,tmp_path,slips,entries,rows,details=None,confirm=True):
     monkeypatch.setattr(sw.console,'confirm_action',lambda *a:confirm)
     driver=FakeDriver(details if details is not None else rows)
     monkeypatch.setattr(sw,'DetailDriver',lambda *a:driver)
+    from src import api_driver
+    monkeypatch.setattr(api_driver,'ApiDetailDriver',lambda *a:driver)
     report=Report(URL,report_key(URL),'Synthetic report',tuple(rows))
     page=SimpleNamespace(url=URL)
     def run(apply=True,limit=None,again=False):

@@ -133,7 +133,12 @@ def run(page, report, folder, cfg, sheet_path, apply, limit=None, again=False, c
 
 def _walk(page, report, folder, cfg, apply, limit, tolerance, targets, queue):
     from .timing import RunClock, TimedDriver
-    driver = TimedDriver(DetailDriver(page, report.url, folder))
+    from . import concur_graphql as gq
+    from .api_driver import ApiDetailDriver
+    # API 우선. 끄면(AUTO_CONCUR_NO_GRAPHQL=1) 예전처럼 화면으로 한 건씩 처리한다.
+    kind = DetailDriver if gq.disabled() else ApiDetailDriver
+    print('  (처리 방식: ' + ('화면' if kind is DetailDriver else 'API 우선 · 안 되는 단계만 화면') + ')')
+    driver = TimedDriver(kind(page, report.url, folder))
     clock = RunClock(driver)
     journal = Journal(folder / 'concur-progress.json') if apply else None
     owners = binding_owners(journal, report.url)
