@@ -741,3 +741,45 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
     비면 전의 순서(`{}` → `{forEmpKey: null}` → `{forEmpKey: userId}`, `x-nui` 있음)로 물러선다.
   - 같은 문서에 `attendeeTypes @include(if: $includeAttendeeTypes)` 가 있다. 유형 목록을 GraphQL 만으로
     받을 수 있을지도 모른다 - 아직 켜서 불러 보지 않았다.
+
+- **2026-12-10 마일리지 조사(`src/api_survey_mileage.py`, survey.bat 의 `mileage` 절).**
+  짐작한 문서(`GetNewExpenseEntry` 400, 입력 키 `vehicleId`/`startLocation`/`endLocation`)를 더 고치지 않고
+  화면이 보내는 것을 잡는다.
+  - **읽기(늘).** 리포트 화면에서 `add-expense-menu-button` → 새 경비(New Expense/Create New Expense/
+    수동으로 경비 생성) → Personal Car Mileage 를 누른다. 누를 것은 훅이나 **정확한 글자**가 하나일 때만,
+    그리고 누르기 전에 없던 것만(목록의 기존 'Personal Car Mileage' 행은 받지 않는다). 폼이 뜨는 동안의
+    요청을 `phase` 로 나눠 남긴다(`menu` / `type_list` / `form_load` / `leave`). 아무것도 치지 않고 주소로
+    리포트에 돌아간다(브라우저가 물으면 나간다 = 저장 안 함). 앞뒤로 API 로 경비 ID 집합을 대조하고, 바뀌었으면
+    멈추고 손으로 확인하는 순서를 보여 준다. 그동안 화면이 쓰기 요청을 보냈으면 `writes_seen` 에 남기고 시험을
+    하지 않는다. 폼의 칸 라벨·ID·훅(값 없음)은 `screen` 에 남는다.
+  - **사람이 만든 마일리지 경비**를 `concur_entry_document.DOCUMENT`(숙박 확인이 쓰는 화면 문서,
+    `shouldFetchExpenseForm=true`)로 다시 읽어 칸 ID·라벨·control·값의 형(`__typename`)과 `entry` 의 꼴을 남긴다
+    (`existing_entry.page_document`). 우리 질의(`EXISTING_FORM`+`__typename`)로 읽은 것도 나란히 둔다.
+  - **시험(START).** 조건: 읽기 단계에서 폼을 열었고, 경비 수가 그대로이고, 쓰기 요청이 없었고, 리포트가
+    `meta.isSubmitted=false` 로 읽혔고, 기본 차량이 차량 선택지(`carKey`/`vehicleId` 의 options)와 **유일하게**
+    맞고, 지난 시험 경비(코멘트 `Auto-Concur 시험용 - 삭제하세요`)가 남아 있지 않을 것. 기본 차량은 설정
+    `mileage_default_vehicle`, 없으면 `mileage-vehicles.json` 에 차량이 하나일 때 그 차량(둘 이상이면 거절).
+    화면으로 한 건 만든다(오늘, TEST A → TEST B, 1 km, 1명, 그 코멘트 - 입력은 `mileage_concur` 의 찾기 규칙,
+    저장은 `SAVE_BUTTONS_JS`). API 로 새 경비가 정확히 하나이고 코멘트가 맞는지 본 뒤 그 경비 주소를 열어
+    `delete-expense` 를 누르고, **누른 뒤 새로 뜬 확인 창**(경비 폼 칸 없음, 글에 삭제/delete, 창 안의 단추가
+    정확히 Delete/삭제 하나)일 때만 확인을 누른다. 경비 ID 집합이 처음과 같아졌는지 API 로 본다. 어디서든
+    확실하지 않으면 멈추고 손으로 지우는 순서를 콘솔과 `test.manual_steps` 에 남긴다. API 로는 아무것도 쓰지
+    않는다(테스트가 막는다).
+  - **다음 실행이 알려 줄 것**(결과 파일 `mileage`):
+    1. 화면이 새 마일리지 폼을 읽는 작전의 이름·문서·변수(`read_only.calls`, `calls_by_phase.form_load`,
+       `calls.documents`). 그 응답에 차량 선택지가 든 폼 칸이 있었는지(`new_form_vehicle_options`).
+    2. 저장 작전의 이름·문서·변수 이름과 `fields` 입력 키 전부(`test.save_requests[].fields_keys`). 값 대신
+       우리가 친 값의 이름이 남는다: `=testOrigin`, `=testDestination`, `=testComment`, `=today`,
+       `=vehicleOptionId`(차량 선택지 id), `=testDistance|testPassengers`(1). 즉 **어느 키가 출발지·도착지·
+       차량·거리인지** 바로 읽힌다. 화면이 일부러 보내는 기본값 칸(국가·결제수단·환율 …)도 같은 목록에 있다.
+    3. 저장 응답의 꼴(`calls[].response`) - 새 경비 id 가 어느 필드에 오는지, 금액이 계산돼 오는지.
+    4. 지우기 작전(`test.delete_requests`). 이관하지 않는다 - 기록만 한다.
+  - **그 다음에 바꿀 것**(`concur_graphql.py` 의 '화면의 문서를 잡으면 바꿀 자리'):
+    `MILEAGE_FORM`(작전 이름·문서 - 화면 문서를 그대로), `mileage_form_variables`(화면이 보낸 변수 이름),
+    `MILEAGE_SAVE`(저장 문서 - `@skip(if: $skip)` 를 붙여 사전검증 유지), `MILEAGE_SAVE_RESULT`(응답에서 새 경비를
+    든 필드), `MILEAGE_VEHICLE_FIELD`(폼에서 차량 선택지를 읽는 칸, 아마 `carKey`), `MILEAGE_KEYS`(우리 값 →
+    입력 키). `create_mileage` 의 나머지(필수 칸은 폼 값을 쓰고 못 채우면 안 보냄, 금액은 보내지 않음, `MaybeSent`
+    면 화면으로 또 만들지 않음)는 그대로다. 저장 `args` 의 모양(`dataContext`/`userContext`)이 다르면 그 한 줄도
+    바꾼다. 새 문서를 넣으면 `tests/test_graphql_scope.py` 의 `ALLOWED` 도 고친다.
+  - 덤: 이 계정은 영어 화면이라 화면 경로(`mileage_concur.MILEAGE_TYPE_JS`)의 유형 이름 '자동차 마일리지'가
+    'Personal Car Mileage' 와 맞지 않을 수 있다 - 조사의 `type_item` 으로 확인한 뒤 고친다(이번에는 손대지 않았다).

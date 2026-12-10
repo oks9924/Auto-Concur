@@ -1123,6 +1123,40 @@ CREATE_EXPENSE = '''mutation SaveNewExpenseEntry($reportId: ID!, $contextRole: C
 }'''
 
 
+# --- 화면의 문서를 잡으면 바꿀 자리 (2026-12-10) ---------------------------------
+# 아래 값들은 2026-11-05 에 본 것과 짐작한 것이다. 이 계정에서 GetNewExpenseEntry 는 HTTP 400 이라
+# 마일리지는 늘 화면 경로로 넘어간다. 입력 키도 기존 경비 폼의 칸 ID(carKey·fromLocation·toLocation)와
+# 다르다. survey.bat 의 mileage 절이 화면의 새 폼 문서·저장 문서·`fields` 입력 키를 잡아 오면
+# **이것들만** 바꾼다(docs/concur-api-20261105.md 의 '마일리지 조사' 참고). 짐작으로 바꾸지 않는다.
+MILEAGE_FORM = ('GetNewExpenseEntry', NEW_EXPENSE_FORM)    # (작전 이름, 문서): 새 경비 폼
+MILEAGE_SAVE = ('SaveNewExpenseEntry', CREATE_EXPENSE)     # (작전 이름, 문서): 저장. 문서에 @skip(if: $skip) 필수
+MILEAGE_SAVE_RESULT = 'createExpense'                      # 저장 응답에서 {id, entry, entryExceptions} 를 든 필드
+MILEAGE_VEHICLE_FIELD = 'vehicleId'                        # 폼에서 차량 선택지를 읽는 칸
+MILEAGE_KEYS = {                                           # 우리 값 -> `fields` 입력 키
+    'vehicle': 'vehicleId', 'date': 'transactionDate', 'origin': 'startLocation',
+    'destination': 'endLocation', 'distance': 'totalDistance',
+    'passengers': 'passengerCount', 'description': 'comment',
+}
+
+
+def mileage_form_variables(report_id: str, user_id: str, role: str, type_id: str) -> dict:
+    """새 경비 폼 문서의 변수. 화면 문서로 바꾸면 화면이 보낸 변수 이름을 따른다."""
+    return {'reportId': report_id, 'userId': user_id, 'contextRole': role, 'expenseTypeId': type_id}
+
+
+def _main_form_fields(data):
+    """응답 어디에 있든 mainForm.fields. 문서가 바뀌어도 경로를 다시 짜지 않게."""
+    if isinstance(data, dict):
+        form = data.get('mainForm')
+        if isinstance(form, dict) and isinstance(form.get('fields'), list):
+            return form['fields']
+        for inner in data.values():
+            found = _main_form_fields(inner)
+            if found is not None:
+                return found
+    return None
+
+
 def policy_id(page, report_id: str, user_id: str, role: str) -> str:
     data = call(page.context, 'GetReportIdAndKey', REPORT_POLICY,
                 {'userId': user_id, 'contextRole': role, 'reportId': report_id})
@@ -1160,12 +1194,10 @@ def expense_type_id(page, name: str, report_id: str, user_id: str, role: str) ->
 
 def new_form_fields(page, expense_type_id_: str, report_id: str,
                     user_id: str, role: str) -> list[dict]:
-    data = call(page.context, 'GetNewExpenseEntry', NEW_EXPENSE_FORM,
-                {'reportId': report_id, 'userId': user_id, 'contextRole': role,
-                 'expenseTypeId': expense_type_id_})
-    form = ((((data.get('employee') or {}).get('expenseReport') or {})
-             .get('newExpenseForm') or {}).get('mainForm') or {})
-    fields = form.get('fields')
+    name, document = MILEAGE_FORM
+    data = call(page.context, name, document,
+                mileage_form_variables(report_id, user_id, role, expense_type_id_))
+    fields = _main_form_fields(data)
     if not isinstance(fields, list) or not fields:
         raise NotSent('새 경비 폼의 입력 칸을 받지 못했습니다')
     return fields
@@ -1217,18 +1249,19 @@ def create_mileage(page, type_name: str, vehicle: str, when, origin: str,
     type_id = expense_type_id(page, type_name, report_id, user_id, role)
     fields = new_form_fields(page, type_id, report_id, user_id, role)
 
+    key = MILEAGE_KEYS
     ours = {
         'expenseTypeId': type_id,
-        'vehicleId': option_of(fields, 'vehicleId', vehicle),
-        'transactionDate': when.isoformat() if hasattr(when, 'isoformat') else str(when),
-        'startLocation': origin,
-        'endLocation': destination,
-        'totalDistance': int(distance),
+        key['vehicle']: option_of(fields, MILEAGE_VEHICLE_FIELD, vehicle),
+        key['date']: when.isoformat() if hasattr(when, 'isoformat') else str(when),
+        key['origin']: origin,
+        key['destination']: destination,
+        key['distance']: int(distance),
     }
     if passengers not in (None, ''):
-        ours['passengerCount'] = int(passengers)
+        ours[key['passengers']] = int(passengers)
     if description:
-        ours['comment'] = description
+        ours[key['description']] = description
     # 폼이 '저장에 필요하다'고 한 칸은 폼의 값을 그대로 쓴다. 하나라도 값을
     # 만들지 못하면 반쯤 만든 경비를 남기지 않도록 여기서 멈춘다.
     missing = []
@@ -1245,11 +1278,11 @@ def create_mileage(page, type_name: str, vehicle: str, when, origin: str,
         raise NotSent('새 경비 폼의 필수 칸을 채우지 못했습니다: ' + ', '.join(missing[:6]))
 
     args = {'reportId': report_id, 'userId': user_id, 'contextRole': role, 'fields': ours}
-    _write(page.context, 'SaveNewExpenseEntry', CREATE_EXPENSE, args, dry=True)
-    data = _write(page.context, 'SaveNewExpenseEntry', CREATE_EXPENSE, args, dry=False)
-    made = data.get('createExpense')
+    _write(page.context, *MILEAGE_SAVE, args, dry=True)
+    data = _write(page.context, *MILEAGE_SAVE, args, dry=False)
+    made = data.get(MILEAGE_SAVE_RESULT)
     if not isinstance(made, dict) or not made.get('id'):
-        raise MaybeSent('생성 응답에 createExpense.id 가 없습니다')
+        raise MaybeSent(f'생성 응답에 {MILEAGE_SAVE_RESULT}.id 가 없습니다')
     forget(report_id)
     result = _exceptions(made.get('entryExceptions'))
     result.expense_id = made['id']

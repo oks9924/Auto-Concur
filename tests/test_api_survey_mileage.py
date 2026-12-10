@@ -1,0 +1,377 @@
+"""조사의 마일리지 절: 읽기 단계는 저장하지 않고, START 시험은 한 건을 만들고 확인된 창에서만 지운다.
+
+가짜 Concur(화면과 API 가 같은 상태를 본다). 화면 안 JS 의 찾기 규칙은 맨 아래에서 머리 없는 브라우저로 본다.
+"""
+import itertools
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from src import api_survey as s
+from src import api_survey_mileage as m
+from src import concur_graphql as gq
+from src import concur_ui as ui
+from src import console
+from src import mileage_concur as mc
+
+URL = 'https://eu2.concursolutions.com/nui/expense/reports/R1'
+VEHICLES = [{'id': '11', 'value': '12가3456'}, {'id': '22', 'value': '34나5678'}]
+FORM_DOC = 'query GetMileageFormSomehow($reportId: String!) { newForm(reportId: $reportId) { fields { id options { id value } } } }'
+SAVE_DOC = 'mut' + 'ation SaveNewExpenseEntry($fields: F!) { createExpense(dataContext: {fields: $fields}) { id } }'
+REMOVE_DOC = 'mut' + 'ation RemoveEntries($ids: [ID!]!) { removeEntries(ids: $ids) { ok } }'
+
+
+def summary(eid, code='MILEG', name='Personal Car Mileage'):
+    return {'expenseId': eid, 'summary': {'transactionDate': '2026-12-01', 'expenseType': {'code': code, 'name': name},
+                                          'transactionAmount': {'value': 4700, 'currencyCode': 'KRW'},
+                                          'vendor': {'description': ''}, 'meta': {}}}
+
+
+class Concur:
+    def __init__(self, monkeypatch, draft_on_open=False, confirm_dialog=True, options=VEHICLES, vehicles=('12가3456',)):
+        self.rows = [summary('M1'), summary('P1', 'PARK', 'Parking')]
+        self.comments = {'M1': '사람이 쓴 코멘트'}
+        self.state, self.draft_on_open, self.confirm_dialog, self.options = 'list', draft_on_open, confirm_dialog, options
+        self.clicked, self.keys, self.visited, self.filled, self.handlers = [], [], [], [], {}
+        self.url = URL
+        self.keyboard = SimpleNamespace(press=self.keys.append)
+        self.context = SimpleNamespace(request=SimpleNamespace(post=lambda *a, **k: pytest.fail('API 로 쓰면 안 된다')))
+        monkeypatch.setattr(gq, 'call', self.call)
+        monkeypatch.setattr(gq, '_write', lambda *a, **k: pytest.fail('API 로 쓰면 안 된다'))
+        monkeypatch.setattr(s.time, 'monotonic', itertools.count(0, 20).__next__)
+        monkeypatch.setattr(m, 'registered_vehicles', lambda: list(vehicles))
+        monkeypatch.setattr(mc, '_fill', lambda page, labels, value, what: self.fill(what, value))
+        monkeypatch.setattr(mc, '_select_vehicle', lambda page, vehicle: self.fill('차량', vehicle))
+        monkeypatch.setattr(ui, 'click_target', self.click_target)
+        self.answers = {
+            m.ADD_BUTTON_JS: lambda a: '[data-auto-m-add="1"]' if self.state == 'list' else None,
+            m.PICK_TEXT_JS: self.pick,
+            m.FORM_READY_JS: lambda a: self.state == 'form',
+            m.DELETE_BUTTON_JS: lambda a: ({'selector': '[data-auto-m-del="1"]', 'count': 1}
+                                           if self.state == 'detail' else {'count': 0}),
+            m.COMMENT_VALUES_JS: lambda a: [m.MARK] if self.state == 'detail' else [],
+            m.CONFIRM_JS: lambda a: ({'selector': 'CONFIRM', 'title': 'Delete Expense', 'button': 'Delete'}
+                                     if self.state == 'confirm' and self.confirm_dialog else None),
+        }
+
+    # --- 화면
+    def on(self, name, fn):
+        self.handlers[name] = fn
+
+    def remove_listener(self, name, fn):
+        self.handlers.pop(name, None)
+
+    def wait_for_timeout(self, ms):
+        pass
+
+    def evaluate(self, script, arg=None):
+        answer = self.answers.get(script)
+        return answer(arg) if answer else None
+
+    def emit(self, payload, body):
+        req = SimpleNamespace(url=gq.ENDPOINT, post_data_json=payload, headers={'Cookie': 'session-secret'})
+        if 'request' in self.handlers:
+            self.handlers['request'](req)
+            self.handlers['response'](SimpleNamespace(url=gq.ENDPOINT, request=req, json=lambda: body))
+
+    def goto(self, url, **kw):
+        self.visited.append(url)
+        self.url = url
+        self.state = 'detail' if '/expenses/' in url else 'list'
+
+    def pick(self, opt):
+        names = opt['names']
+        if self.state == 'menu' and 'New Expense' in names:
+            assert not opt.get('many')                     # 메뉴 항목은 하나여야 한다
+            return {'selector': 'NEW', 'name': 'New Expense', 'count': 1}
+        if self.state == 'types' and 'Personal Car Mileage' in names:
+            assert opt.get('many') is True                 # 유형은 같은 글자가 여럿이어도 같은 유형이다
+            return {'selector': 'TYPE', 'name': 'Personal Car Mileage', 'count': 1}
+        return None
+
+    def click(self, selector):
+        self.clicked.append(selector)
+        if selector == '[data-auto-m-add="1"]':
+            self.state = 'menu'
+        elif selector == 'NEW':
+            self.state = 'types'
+        elif selector == 'TYPE':
+            self.state = 'form'
+            if self.draft_on_open:
+                self.rows.append(summary('DRAFT'))
+            self.emit({'operationName': 'GetMileageFormSomehow', 'query': FORM_DOC, 'variables': {'reportId': 'R1'}},
+                      {'data': {'newForm': {'fields': [{'id': 'carKey', 'options': self.options}]}}})
+        elif selector == '[data-auto-m-del="1"]':
+            self.state = 'confirm'
+        elif selector == 'CONFIRM':
+            self.emit({'operationName': 'RemoveEntries', 'query': REMOVE_DOC, 'variables': {'ids': ['NEW1']}},
+                      {'data': {'removeEntries': {'ok': True}}})
+            self.rows = [r for r in self.rows if r['expenseId'] != 'NEW1']
+            self.state = 'list'
+
+    def fill(self, what, value):
+        assert self.state == 'form', '새 마일리지 폼에만 친다'
+        self.filled.append((what, value))
+
+    def click_target(self, page, script, what, arg=None, timeout=15000):
+        assert script == ui.SAVE_BUTTONS_JS and self.state == 'form'
+        self.clicked.append('SAVE')
+        self.emit({'operationName': 'SaveNewExpenseEntry', 'query': SAVE_DOC, 'variables': {'fields': {
+            'fromLocation': m.TEST_ORIGIN, 'toLocation': m.TEST_DESTINATION, 'carKey': '11',
+            'businessDistance': 1, 'comment': m.MARK}}}, {'data': {'createExpense': {'id': 'NEW1'}}})
+        self.rows.append(summary('NEW1'))
+        self.comments['NEW1'] = m.MARK
+        self.state = 'list'
+
+    # --- API (읽기만)
+    def call(self, ctx, name, query, variables):
+        if name == 'GetExistingExpenseEntry':
+            eid = variables['expenseIdAsID']
+            fields = [{'id': 'comment', 'label': 'Comment', 'value': {'__typename': 'StringValue',
+                                                                       'stringValue': self.comments.get(eid, '')}},
+                      {'id': 'carKey', 'label': 'Vehicle ID', 'control': 'PICK_LIST', 'options': self.options},
+                      {'id': 'fromLocation', 'label': 'From Location', 'value': {'__typename': 'StringValue',
+                                                                                  'stringValue': '서울 본사'}}]
+            return {'employee': {'expenseReport': {'entry': {'id': eid, 'transactionAmount': {'value': 4700}}}},
+                    'existingExpenseForm': {'mainForm': {'fields': fields}}}
+        if name == 'SurveyReportPage':
+            return {'employee': {'expenseReport': {'reportDetails': {'id': 'D', 'meta': {'isSubmitted': False}}}}}
+        assert name == 'SurveyEntries', name
+        return {'reportEntriesDetails': {'reportId': 'R1', 'entries': self.rows}}
+
+
+def survey_of(page, cfg=None):
+    survey = s.Survey(page, URL, None, cfg or {})
+    survey.patience = 0.01
+    survey.vars = {'userId': 'U1', 'reportId': 'R1', 'contextRole': 'TRAVELER'}
+    survey.known.update(userId='U1', reportId='R1')
+    survey.entries = survey.load_entries()
+    return survey
+
+
+def never(*a):
+    pytest.fail('물으면 안 된다')
+
+
+def test_read_only_opens_the_new_form_records_calls_and_never_saves(monkeypatch):
+    page = Concur(monkeypatch)
+    asked = []
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: asked.append(message) and False)
+    out = m.run(survey_of(page))
+    ro = out['read_only']
+    assert page.clicked == ['[data-auto-m-add="1"]', 'NEW', 'TYPE']          # 저장도 삭제도 누르지 않았다
+    assert page.filled == [] and page.visited[-1] == URL                       # 아무것도 치지 않고 리포트로
+    assert ro['opened'] and ro['form_ready'] and ro['count_unchanged'] and ro['writes_seen'] == []
+    assert ro['new_expense_item'] == 'New Expense' and ro['type_item'] == 'Personal Car Mileage'
+    assert ro['calls_by_phase'] == {'form_load': ['GetMileageFormSomehow']}
+    assert ro['calls']['documents']['GetMileageFormSomehow'] == s.strip_literals(FORM_DOC)
+    assert ro['new_form_vehicle_options'] == 2
+    # 사람이 만든 마일리지를 화면 문서로 다시 읽었다. 값은 꼴만
+    existing = out['existing_entry']
+    assert existing['page_document']['ok'] and existing['vehicle_field'] == {'id': 'carKey', 'options': 2}
+    ids = {f['id']: f for f in existing['page_document']['fields']}
+    assert ids['fromLocation']['value_type'] == 'StringValue' and ids['carKey']['options'] == 2
+    # 묻기는 한 번, 무엇을 할지 보여 준다. 거절했으니 아무것도 하지 않았다
+    assert len(asked) == 1 and "'12가3456'" in asked[0] and m.MARK in asked[0] and '지웁니다' in asked[0]
+    assert out['test']['confirmed'] is False
+    text = json.dumps(out, ensure_ascii=False)
+    for secret in ('서울 본사', '사람이 쓴 코멘트', '12가3456', 'session-secret', '4700'):
+        assert secret not in text
+
+
+def test_count_change_during_read_only_stops_before_asking(monkeypatch, capsys):
+    page = Concur(monkeypatch, draft_on_open=True)
+    monkeypatch.setattr(console, 'confirm_action', never)
+    out = m.run(survey_of(page))
+    ro = out['read_only']
+    assert ro['count_unchanged'] is False and ro['count_before'] == 2 and ro['count_after'] == 3
+    assert ro['manual_steps'] == list(m.COUNT_CHANGED_STEPS)
+    assert '경비 수가 바뀌었습니다' in out['test']['skipped'] and page.filled == []
+    shown = capsys.readouterr().out
+    assert '경비가 바뀌었습니다(2건 → 3건)' in shown and '손으로 확인해 주세요' in shown
+
+
+def test_start_creates_one_test_expense_records_the_save_and_deletes_it(monkeypatch, capsys):
+    page = Concur(monkeypatch)
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: True)
+    out = m.run(survey_of(page))
+    test = out['test']
+    assert test['confirmed'] and test['saved'] and test['deleted'] and 'stopped' not in test
+    assert test['count_before'] == test['count_after'] == 2 and 'manual_steps' not in test
+    assert [w for w, _ in page.filled] == ['거래 날짜', '출발지', '도착지', '차량', '거리', '탑승자 수', '코멘트']
+    assert ('차량', '12가3456') in page.filled and ('코멘트', m.MARK) in page.filled
+    assert page.clicked[-3:] == ['SAVE', '[data-auto-m-del="1"]', 'CONFIRM']
+    # 저장 요청: 문서와 fields 의 입력 키, 그리고 어느 키에 우리가 친 값이 갔는지(값 대신 이름)
+    save = test['save_requests'][0]
+    assert save['call'] == 'SaveNewExpenseEntry'
+    assert save['fields_keys'] == ['businessDistance', 'carKey', 'comment', 'fromLocation', 'toLocation']
+    assert save['fields']['fromLocation'] == '=testOrigin' and save['fields']['comment'] == '=testComment'
+    assert save['fields']['carKey'] == '=vehicleOptionId'
+    assert test['calls']['documents']['SaveNewExpenseEntry'] == s.strip_literals(SAVE_DOC)
+    remove = test['delete_requests'][0]
+    assert remove['call'] == 'RemoveEntries' and remove['variable_names'] == ['ids']
+    assert test['confirm_dialog'] == {'title': 'Delete Expense', 'button': 'Delete'}
+    assert 'NEW1' not in [r['expenseId'] for r in page.rows]
+    assert '시험 경비를 지웠습니다' in capsys.readouterr().out
+    assert '12가3456' not in json.dumps(out, ensure_ascii=False)
+
+
+@pytest.mark.parametrize('options, vehicles, word', [
+    (VEHICLES + [{'id': '33', 'value': '12가3456'}], ('12가3456',), '2개와 맞습니다'),   # 같은 이름의 선택지가 둘
+    (VEHICLES, ('12가3456', '34나5678'), '2대라'),                                     # 기본 차량을 정할 수 없다
+    (VEHICLES, ('99다0000',), '0개와 맞습니다'),
+])
+def test_ambiguous_vehicle_refuses_without_asking(monkeypatch, options, vehicles, word):
+    page = Concur(monkeypatch, options=options, vehicles=vehicles)
+    monkeypatch.setattr(console, 'confirm_action', never)
+    out = m.run(survey_of(page))
+    assert out['test']['ready'] is False and word in out['test']['skipped']
+    assert page.filled == [] and 'SAVE' not in page.clicked
+
+
+def test_explicit_default_vehicle_is_used(monkeypatch):
+    page = Concur(monkeypatch, vehicles=('12가3456', '34나5678'))
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: False)
+    out = m.run(survey_of(page, {'mileage_default_vehicle': '34나5678'}))
+    assert out['test']['vehicle_match'] == '선택지와 유일하게 맞음' and out['test']['confirmed'] is False
+
+
+def test_delete_is_not_confirmed_outside_a_verified_dialog(monkeypatch, capsys):
+    page = Concur(monkeypatch, confirm_dialog=False)
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: True)
+    test = m.run(survey_of(page))['test']
+    assert test['saved'] and not test['deleted'] and 'CONFIRM' not in page.clicked
+    assert '확인 단추를 누르지 않았습니다' in test['stopped'] and test['failed_at'] == '지우기'
+    assert page.keys == ['Escape'] and test['left_behind'] == 1
+    assert test['manual_steps'] == list(m.CLEANUP_STEPS)
+    shown = capsys.readouterr().out
+    assert '손으로 지워 주세요' in shown and m.MARK in shown
+
+
+def test_leftover_test_expense_blocks_a_new_one(monkeypatch):
+    page = Concur(monkeypatch)
+    page.comments['M1'] = m.MARK
+    monkeypatch.setattr(console, 'confirm_action', never)
+    out = m.run(survey_of(page))
+    assert '지난 시험 경비' in out['test']['skipped'] and out['test']['manual_steps'] == list(m.LEFTOVER_STEPS)
+
+
+def test_submitted_report_is_never_written(monkeypatch):
+    page = Concur(monkeypatch)
+    original = page.call
+
+    def submitted(ctx, name, query, variables):
+        if name == 'SurveyReportPage':
+            return {'employee': {'expenseReport': {'reportDetails': {'id': 'D', 'meta': {'isSubmitted': True}}}}}
+        return original(ctx, name, query, variables)
+    monkeypatch.setattr(gq, 'call', submitted)
+    monkeypatch.setattr(console, 'confirm_action', never)
+    out = m.run(survey_of(page))
+    assert '제출된 것으로' in out['test']['skipped'] and page.filled == []
+
+
+def test_module_never_writes_by_api():
+    from pathlib import Path
+    text = Path(m.__file__).read_text(encoding='utf-8')
+    body = text.split('"""', 2)[2]
+    assert 'mutation' not in body
+    for name in ('gq._write', 'save_fields', 'create_mileage', 'save_attendees', 'CREATE_EXPENSE', 'request.post'):
+        assert name not in body
+    source = Path(s.__file__).read_text(encoding='utf-8')
+    assert source.count('api_survey_mileage.run(') == 1
+
+
+# --- 화면 안 JS (머리 없는 브라우저) ---------------------------------------------
+@pytest.fixture(scope='module')
+def browser():
+    try:
+        from playwright.sync_api import sync_playwright
+        pw = sync_playwright().start()
+        chrome = pw.chromium.launch()
+    except Exception as exc:
+        pytest.skip(f'브라우저를 띄우지 못했습니다: {type(exc).__name__}')
+    yield chrome
+    chrome.close()
+    pw.stop()
+
+
+@pytest.fixture
+def show(browser):
+    page = browser.new_page()
+
+    def render(body):
+        page.set_content('<html><body>' + body + '</body></html>')
+        return page
+    yield render
+    page.close()
+
+
+BOX = 'style="position:fixed;top:10px;left:10px;width:400px;height:200px"'
+
+
+def test_confirm_only_inside_a_new_delete_dialog(show):
+    page = show(f'<div role="dialog" {BOX}><p>Delete this expense?</p><button>Cancel</button></div>'
+                '<button>Delete</button>')
+    page.evaluate(m.MARK_OLD_DIALOGS_JS)
+    assert page.evaluate(m.CONFIRM_JS) is None                         # 원래 떠 있던 창, 단추도 창 밖
+    page = show(f'<div role="dialog" {BOX}><p>Delete this expense?</p><button>Cancel</button></div>'
+                '<button>Delete</button>')
+    assert page.evaluate(m.CONFIRM_JS) is None                         # 창 안에 삭제 단추가 없다
+    page = show(f'<div role="dialog" {BOX}><p>Delete?</p><textarea name="comment"></textarea>'
+                '<button>Delete</button></div>')
+    assert page.evaluate(m.CONFIRM_JS) is None                         # 경비 상세 폼을 품은 창
+    page = show(f'<div role="dialog" {BOX}><p>Delete this expense?</p><button>Cancel</button>'
+                '<button>Delete</button></div>')
+    found = page.evaluate(m.CONFIRM_JS)
+    assert found['button'] == 'Delete'
+    assert page.locator(found['selector']).inner_text() == 'Delete'
+
+
+def test_type_pick_skips_existing_rows_and_old_text(show):
+    types = {'names': list(m.TYPE_NAMES), 'many': True}
+    page = show('<table><tr><td><a href="#">Personal Car Mileage</a></td></tr></table>'
+                f'<div role="dialog" {BOX}><button>Parking</button></div>')
+    page.evaluate(m.MARK_OLD_TEXT_JS, list(m.TYPE_NAMES))
+    assert page.evaluate(m.PICK_TEXT_JS, types) is None                 # 목록의 기존 경비 행은 누르지 않는다
+    add = ("() => { const b = document.createElement('button'); b.innerText = 'Personal Car Mileage';"
+           " document.querySelector('[role=dialog]').appendChild(b); }")
+    page.evaluate(add)
+    found = page.evaluate(m.PICK_TEXT_JS, types)
+    assert found['name'] == 'Personal Car Mileage' and found['count'] == 1
+    assert page.locator(found['selector']).inner_text() == 'Personal Car Mileage'
+    page.evaluate(add)                                                  # 최근 사용 + 전체 목록: 같은 유형이다
+    assert page.evaluate(m.PICK_TEXT_JS, types)['count'] == 2
+
+
+def test_menu_item_must_be_unique_and_new(show):
+    menu = {'names': list(m.NEW_EXPENSE_TEXTS)}
+    page = show('<h1>New Expense</h1>')
+    page.evaluate(m.MARK_OLD_TEXT_JS, list(m.NEW_EXPENSE_TEXTS))
+    page.evaluate("() => document.body.insertAdjacentHTML('beforeend',"
+                  " '<div role=\"menu\"><button>New Expense</button><button>New Expense</button></div>')")
+    assert page.evaluate(m.PICK_TEXT_JS, menu) == {'ambiguous': 'New Expense', 'count': 2}
+
+
+def test_add_and_delete_buttons_must_be_unique(show):
+    page = show('<button data-nuiexp="add-expense-menu-button">Add</button>'
+                '<button data-nuiexp="delete-expense">Delete</button><button data-nuiexp="delete-expense">Delete</button>')
+    assert page.evaluate(m.ADD_BUTTON_JS) == '[data-auto-m-add="1"]'
+    assert page.evaluate(m.DELETE_BUTTON_JS) == {'count': 2}
+    dump = page.evaluate(m.FORM_DUMP_JS)
+    assert 'add-expense-menu-button' in dump['hooks']
+
+
+def test_screen_error_in_read_only_still_checks_the_count(monkeypatch):
+    page = Concur(monkeypatch)
+    real = page.click
+
+    def broken(selector):
+        if selector == 'NEW':
+            raise RuntimeError('Timeout 15000ms exceeded')
+        real(selector)
+    page.click = broken
+    monkeypatch.setattr(console, 'confirm_action', never)
+    ro = m.run(survey_of(page))['read_only']
+    assert 'RuntimeError' in ro['stopped'] and ro['opened'] is False
+    assert ro['count_unchanged'] is True and page.visited[-1] == URL      # 리포트로 돌아와 경비 수를 대조했다

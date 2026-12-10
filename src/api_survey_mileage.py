@@ -1,0 +1,649 @@
+"""Concur API 조사 · 마일리지 절. 화면이 새 마일리지 경비를 **어떻게 읽고 저장하고 지우는지** 기록한다.
+
+왜: `concur_graphql.create_mileage` 는 우리가 짐작한 문서(GetExpenseTypesForReport ·
+GetNewExpenseEntry · SaveNewExpenseEntry)를 쓴다. 2026-12-10 실측에서 새 경비 폼 질의가 HTTP 400 이라
+마일리지는 늘 느린 화면 경로로 넘어간다. 입력 키(vehicleId/startLocation/endLocation)도 기존 경비 폼의
+칸 ID(carKey/fromLocation/toLocation)와 다르다. **문서를 짐작하지 않는다** - 화면이 보내는 것을 잡는다.
+
+  1. 읽기(늘 한다). 저장하지 않는다.
+     - 리포트 화면에서 경비 추가(`add-expense-menu-button`) → 새 경비 → Personal Car Mileage 를 골라
+       새 경비 폼이 뜨는 동안 화면이 보내는 GraphQL·구형 라우터 요청을 전부 잡는다(문서와 변수 꼴).
+     - 아무것도 치지 않고 리포트로 돌아간다(브라우저가 '나가시겠습니까'를 물으면 나간다 - 저장 안 함).
+     - 앞뒤로 리포트의 경비 수를 API 로 센다. 바뀌었으면 멈추고 손으로 확인하는 순서를 알려 준다.
+     - 사람이 만든 마일리지 경비 하나를 화면의 GetExistingExpenseEntry 문서(숙박 확인이 쓰는 그 문서)로
+       다시 읽어 칸 ID·값의 형을 남긴다(값은 꼴만).
+  2. 시험(START 를 받았을 때만, 리포트가 제출 전으로 읽혔을 때만).
+     - 화면으로 시험 경비 **한 건**을 만든다: 설정의 기본 차량(폼의 선택지와 유일하게 맞을 때만), 오늘,
+       TEST A → TEST B, 1 km, 1명, 코멘트 MARK. 저장할 때 화면이 보내는 요청(`fields` 의 입력 키까지)을 잡는다.
+     - API 로 새 경비가 정확히 한 건이고 코멘트가 MARK 인지 확인한다.
+     - 화면의 삭제(`delete-expense`)로 지운다. 확인 단추는 **확인된 삭제 확인 창 안의 것만** 누른다.
+       그때 화면이 보내는 삭제 요청도 잡는다. 경비 수가 처음과 같아졌는지 API 로 확인한다.
+     - 하나라도 확실하지 않으면 멈추고 손으로 지우는 순서를 콘솔과 결과 파일에 남긴다.
+
+**API 로는 쓰지 않는다.** 만들기·지우기는 화면의 단추로만 하고, 우리는 화면이 보낸 것을 기록할 뿐이다.
+결과 파일에는 값을 남기지 않는다(`api_survey.shape`). 차량 이름·날짜·금액은 콘솔에만 쓴다.
+"""
+from __future__ import annotations
+
+import re
+import time
+from datetime import date
+
+from . import api_survey as s
+from . import attach_receipts as ar
+from . import concur_entry_document as entry_doc
+from . import concur_graphql as gq
+from . import console
+
+MARK = 'Auto-Concur 시험용 - 삭제하세요'
+ACTION = '마일리지 시험 경비 만들기·지우기'
+TEST_ORIGIN, TEST_DESTINATION, TEST_DISTANCE, TEST_PASSENGERS = 'TEST A', 'TEST B', 1, 1
+
+# 이 계정은 영어 화면이다(2026-12-10: 'Personal Car Mileage'). 한글 화면 이름도 둔다.
+TYPE_NAMES = ('Personal Car Mileage', '자동차 마일리지', '개인 차량 마일리지', '차량 마일리지')
+MILEAGE_RE = re.compile(r'mileage|마일리지', re.I)
+NEW_EXPENSE_TEXTS = ('Create New Expense', 'New Expense', 'Create Expense Manually', 'Create Manually',
+                     '수동으로 경비 생성', '새 경비', '새 경비 생성')
+VEHICLE_FIELDS = ('carKey', 'vehicleId')  # 기존 경비 폼은 carKey(실측), 우리 짐작은 vehicleId
+
+# 시험 경비 입력칸. 라벨(한/영)과 기존 경비 폼의 칸 ID. mileage_concur 의 찾기 규칙이 하나로 정해질 때만 친다.
+DATE_LABELS = ['거래 날짜', 'Transaction Date', 'Date', 'transactionDate']
+ORIGIN_LABELS = ['출발지', '출발 위치', 'From Location', 'From', 'Origin', 'fromLocation']
+DESTINATION_LABELS = ['도착지', '도착 위치', 'To Location', 'To', 'Destination', 'toLocation']
+DISTANCE_LABELS = ['업무 거리', 'Business Distance', '거리', 'Distance', 'businessDistance']
+PASSENGER_LABELS = ['탑승자 수', 'Number of Passengers', 'Passengers', 'Passenger Count', 'passengerCount']
+COMMENT_LABELS = ['코멘트', 'Comment', 'Comments', 'comment']
+SAVE_TEXTS = '경비 저장,저장,Save Expense,Save'
+
+COUNT_CHANGED_STEPS = (
+    '리포트를 새로 고쳐 경비 목록을 봅니다',
+    '오늘 날짜의 마일리지(Personal Car Mileage) 경비 가운데 직접 만들지 않은 것이 있는지 봅니다',
+    '있으면 그 경비를 열어 Delete(삭제)를 누르고 확인합니다',
+    '이 결과 파일을 보내 주세요 - 그동안 화면이 보낸 요청이 mileage.read_only.calls 에 남아 있습니다',
+)
+CLEANUP_STEPS = (
+    '제출하지 않은 그 리포트를 엽니다',
+    f"코멘트가 '{MARK}' 인 마일리지 경비(오늘 날짜, {TEST_ORIGIN} → {TEST_DESTINATION}, 1 km)를 찾습니다",
+    '그 경비를 열고 Delete(삭제)를 누른 뒤 확인합니다',
+    '리포트에 그 경비가 남아 있지 않은지 확인합니다',
+)
+LEFTOVER_STEPS = (
+    f"리포트에 코멘트가 '{MARK}' 인 마일리지 경비가 이미 있습니다(지난 시험의 것)",
+    '그 경비를 열고 Delete(삭제)를 누른 뒤 확인합니다',
+    'survey.bat 을 다시 돌립니다',
+)
+
+# --- 화면 ----------------------------------------------------------------------
+_HELPERS = s.PANEL_FN + r"""
+  const norm = (t) => (t || '').replace(/\s+/g, ' ').trim();
+  const usable = (el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+  const onlyText = (el, want) => norm(el.innerText) === want
+    && ![...el.children].some(c => visible(c) && norm(c.innerText) === want);
+  const inList = (el) => !!el.closest('[role="row"], tr, [role="grid"], table');
+"""
+
+# 경비 추가 단추: 훅이 정확히 하나 보일 때만.
+ADD_BUTTON_JS = "() => {" + _HELPERS + """
+  const hits = [...document.querySelectorAll('[data-nuiexp="add-expense-menu-button"]')].filter(usable);
+  if (hits.length !== 1) return null;
+  document.querySelectorAll('[data-auto-m-add]').forEach(e => e.removeAttribute('data-auto-m-add'));
+  hits[0].setAttribute('data-auto-m-add', '1');
+  return '[data-auto-m-add="1"]';
+}"""
+
+# 지금 보이는 '그 글자'의 요소를 표시한다. 누른 뒤에 새로 생긴 것만 받는다 - 목록의 기존 경비 행
+# ('Personal Car Mileage' 라고 적힌 행)을 누르면 기존 경비가 열린다.
+MARK_OLD_TEXT_JS = "(names) => {" + _HELPERS + """
+  [...document.querySelectorAll('*')].filter(e => names.some(n => onlyText(e, n)))
+    .forEach(e => e.setAttribute('data-auto-m-old', '1'));
+  return true;
+}"""
+
+# 새로 나타난, 그 글자가 정확히 하나인 누를 것. 목록의 행·표 안의 것과 경비 상세 폼 안의 것은 받지 않는다.
+# names 는 앞의 것부터 본다. 그 이름이 정확히 하나일 때만 고른다(여럿이면 고르지 않고 다음 이름도 보지 않는다).
+# many=true(경비유형): 같은 글자가 여럿이면(최근 사용 + 전체 목록) 모두 같은 유형이라 첫 것을 고른다.
+PICK_TEXT_JS = "(opt) => {" + _HELPERS + """
+  const names = opt.names, many = !!opt.many;
+  const clickable = (e) => e.closest('button, a, [role="button"], [role="menuitem"], [role="option"], li') || e;
+  for (const name of names) {
+    const found = [...document.querySelectorAll('*')].filter(e => visible(e) && onlyText(e, name));
+    const fresh = found.filter(e => !e.hasAttribute('data-auto-m-old') && !inList(e)
+      && !e.closest('[data-auto-m-old]'));
+    const targets = [...new Set(fresh.map(clickable))].filter(t => usable(t) && !inList(t)
+      && ![...document.querySelectorAll(FORM)].some(f => t.contains(f)));
+    if (!targets.length) continue;
+    if (targets.length !== 1 && !many) return {ambiguous: name, count: targets.length};
+    document.querySelectorAll('[data-auto-m-pick]').forEach(e => e.removeAttribute('data-auto-m-pick'));
+    targets[0].setAttribute('data-auto-m-pick', '1');
+    return {selector: '[data-auto-m-pick="1"]', name, count: targets.length};
+  }
+  return null;
+}"""
+
+# 새 마일리지 폼이 떴는가: 차량·거리·출발/도착 라벨 가운데 둘 이상과 입력칸 둘 이상.
+FORM_READY_JS = "() => {" + _HELPERS + """
+  const text = norm(document.body.innerText).toLowerCase();
+  const labels = ['vehicle id', '차량', 'distance', '거리', 'from location', '출발', 'to location', '도착'];
+  const hits = labels.filter(x => text.includes(x)).length;
+  const controls = [...document.querySelectorAll('input, textarea, [role="combobox"]')].filter(visible);
+  return hits >= 2 && controls.length >= 2;
+}"""
+
+# 폼에 무엇이 있었는지(라벨·ID·훅만, 값은 남기지 않는다). 다음에 화면 경로를 고칠 근거.
+FORM_DUMP_JS = "() => {" + _HELPERS + """
+  const fields = [...document.querySelectorAll('input, textarea, select, [role="combobox"]')].filter(visible)
+    .slice(0, 60).map(el => ({tag: el.tagName.toLowerCase(), type: el.getAttribute('type'), id: el.id || null,
+      name: el.getAttribute('name'), hook: el.getAttribute('data-nuiexp'), label: cut(labelOf(el), 60) || null,
+      required: el.required || el.getAttribute('aria-required') === 'true'}));
+  const hooks = [...new Set([...document.querySelectorAll('[data-nuiexp]')].filter(visible)
+    .map(el => el.getAttribute('data-nuiexp')))].slice(0, 80);
+  const errors = [...document.querySelectorAll('[role="alert"], [class*="error"], [class*="invalid"]')]
+    .filter(visible).map(el => cut(el.innerText, 120)).filter(Boolean).slice(0, 10);
+  return {path: location.pathname.replace(/[0-9A-Za-z$]{16,}/g, '<id>'), fields, hooks, errors};
+}"""
+
+# 지우기 단추: 훅이 정확히 하나 보일 때만.
+DELETE_BUTTON_JS = "() => {" + _HELPERS + """
+  const hits = [...document.querySelectorAll('[data-nuiexp="delete-expense"]')].filter(usable);
+  if (hits.length !== 1) return {count: hits.length};
+  document.querySelectorAll('[data-auto-m-del]').forEach(e => e.removeAttribute('data-auto-m-del'));
+  hits[0].setAttribute('data-auto-m-del', '1');
+  return {selector: '[data-auto-m-del="1"]', count: 1};
+}"""
+
+# 지금 화면의 코멘트 칸 값들(메모리에서만 견준다). 지울 경비가 우리 시험 경비인지 한 번 더 본다.
+COMMENT_VALUES_JS = "() => {" + _HELPERS + """
+  return [...document.querySelectorAll('#comment, [name="comment"], textarea[id*="comment" i]')]
+    .filter(visible).map(el => String(el.value || ''));
+}"""
+
+MARK_OLD_DIALOGS_JS = "() => {" + _HELPERS + """
+  dialogs().forEach(d => d.setAttribute('data-auto-m-old-dialog', '1'));
+  return true;
+}"""
+
+# 확인된 삭제 확인 창과 그 안의 확인 단추. 아니면 null 이고 누르지 않는다.
+#   창: 지우기를 누른 뒤 새로 뜬 role=dialog/alertdialog 하나, 경비 상세 폼의 칸을 품지 않을 것,
+#       글(제목·본문)에 삭제/delete 가 있을 것
+#   단추: 그 창 **안의** 보이는 단추 가운데 글자가 정확히 삭제/Delete 류인 것이 하나(없으면 예/OK 류가 하나)
+CONFIRM_JS = "() => {" + _HELPERS + """
+  const fresh = dialogs().filter(d => !d.hasAttribute('data-auto-m-old-dialog'));
+  if (fresh.length !== 1) return null;
+  const d = fresh[0];
+  if (isForm(d) || !/삭제|delete|remove|제거/i.test(norm(d.innerText))) return null;
+  const buttons = [...d.querySelectorAll('button, [role="button"]')].filter(usable);
+  const pick = (re) => buttons.filter(b => re.test(norm(b.innerText)) || re.test(norm(b.getAttribute('aria-label'))));
+  let hit = pick(/^(삭제|delete|delete expense|경비 삭제|yes, delete|remove|제거)$/i);
+  if (hit.length === 0) hit = pick(/^(예|yes|확인|ok)$/i);
+  if (hit.length !== 1) return null;
+  document.querySelectorAll('[data-auto-m-confirm]').forEach(e => e.removeAttribute('data-auto-m-confirm'));
+  document.querySelectorAll('[data-auto-m-confirm-btn]').forEach(e => e.removeAttribute('data-auto-m-confirm-btn'));
+  d.setAttribute('data-auto-m-confirm', '1');
+  hit[0].setAttribute('data-auto-m-confirm-btn', '1');
+  return {selector: '[data-auto-m-confirm="1"] [data-auto-m-confirm-btn="1"]', title: titleOf(d) || null,
+          button: cut(hit[0].innerText, 30)};
+}"""
+
+
+class Stop(Exception):
+    """확실하지 않아 멈춘다. 문구가 곧 결과다."""
+
+
+def _say(text: str) -> None:
+    print('    ' + text)
+
+
+def _steps(title: str, steps) -> None:
+    _say(title)
+    for n, line in enumerate(steps, 1):
+        _say(f'  {n}. {line}')
+
+
+# --- 자료 -----------------------------------------------------------------------
+def is_mileage(entry: dict) -> bool:
+    kind = entry.get('expenseType') or {}
+    return bool(MILEAGE_RE.search(f"{kind.get('code') or ''} {kind.get('name') or ''}"))
+
+
+def expense_ids(survey) -> set:
+    """지금 리포트의 경비 ID 전부(명세 자식 행 포함). API 읽기 질의."""
+    return {e.get('expenseId') for e in survey.load_entries() if e.get('expenseId')}
+
+
+def registered_vehicles() -> list[str]:
+    from .mileage import vehicles_store
+    return [r['vehicle'] for r in vehicles_store().rows]
+
+
+def default_vehicle(cfg: dict) -> tuple[str | None, str]:
+    """(설정의 기본 차량 이름, 어디서 왔나). 정할 수 없으면 (None, 사유)."""
+    explicit = str(cfg.get('mileage_default_vehicle') or '').strip()
+    if explicit:
+        return explicit, '설정(mileage_default_vehicle)'
+    try:
+        names = registered_vehicles()
+    except (ValueError, OSError) as exc:
+        return None, '차량 목록(mileage-vehicles.json)을 읽지 못했습니다: ' + s._clean_error(exc)
+    if len(names) == 1:
+        return names[0], '등록된 차량이 하나'
+    return None, f'등록된 차량이 {len(names)}대라 기본 차량을 하나로 정할 수 없습니다'
+
+
+def vehicle_options(fields) -> list[dict]:
+    one = next((f for f in fields or [] if isinstance(f, dict) and f.get('id') in VEHICLE_FIELDS), None)
+    return [o for o in ((one or {}).get('options') or []) if isinstance(o, dict)]
+
+
+def match_vehicle(name: str | None, options: list[dict]) -> tuple[dict | None, str]:
+    """폼의 차량 선택지 가운데 그 이름과 **유일하게** 맞는 것. 아니면 (None, 사유)."""
+    if not name:
+        return None, '기본 차량이 없습니다'
+    want = name.strip().casefold()
+    hits = [o for o in options if want and want in {str(o.get(k) or '').strip().casefold() for k in ('value', 'code')}]
+    if len(hits) == 1:
+        return hits[0], '선택지와 유일하게 맞음'
+    return None, f'기본 차량이 차량 선택지 {len(options)}개 가운데 {len(hits)}개와 맞습니다(하나여야 합니다)'
+
+
+def comment_of(fields) -> str | None:
+    one = next((f for f in fields or [] if isinstance(f, dict) and f.get('id') == 'comment'), None)
+    value = (one or {}).get('value')
+    if isinstance(value, dict):
+        text = next((v for k, v in value.items() if k != '__typename' and isinstance(v, str)), None)
+        return text
+    return value if isinstance(value, str) else None
+
+
+def _form_fields(data) -> list[dict]:
+    form = s._find_any(data, 'existingExpenseForm') or {}
+    fields = ((form.get('mainForm') or {}).get('fields')) if isinstance(form, dict) else None
+    return [f for f in (fields or []) if isinstance(f, dict)]
+
+
+def _new_form_fields(bodies) -> list[dict]:
+    """잡은 응답 가운데 차량 칸이 든 폼의 칸 목록(메모리에서만 쓴다)."""
+    for body in bodies:
+        fields = s._find_any(body, 'fields')
+        if isinstance(fields, list) and vehicle_options(fields):
+            return fields
+    return []
+
+
+# --- 요청 잡기 -------------------------------------------------------------------
+def _bodies(survey) -> list:
+    cap = getattr(survey, '_cap', None) or {}
+    out = []
+    for res in cap.get('responses') or []:
+        try:
+            out.append(res.json())
+        except Exception:
+            pass
+    return out
+
+
+def _quiet(survey, seconds: float, calm: float = 3.0) -> None:
+    """화면이 요청을 그만 보낼 때까지(calm 초 동안 새 요청 없음) 기다린다. 길어도 seconds 초."""
+    cap = getattr(survey, '_cap', None) or {'captured': []}
+    last = {'n': -1, 'at': time.monotonic()}
+
+    def calm_now():
+        n = len(cap['captured'])
+        if n != last['n']:
+            last.update(n=n, at=time.monotonic())
+        return time.monotonic() - last['at'] >= calm * survey.patience
+    survey._until(seconds, calm_now, step=500)
+
+
+def _writes_seen(calls: dict, phases=None) -> list[str]:
+    """잡은 요청 가운데 읽기가 아닌 것(GraphQL 쓰기 작전·구형 라우터의 저장류)의 이름."""
+    out = []
+    for row in calls.get('calls') or []:
+        if phases and row.get('phase') not in phases:
+            continue
+        if row.get('kind') == 'graphql' and row.get('is_read') is False:
+            out.append(str(row.get('call')))
+        elif row.get('kind') == 'legacy' and re.search(r'save|create|delete|update|remove|insert', str(row.get('call')), re.I):
+            out.append(str(row.get('call')))
+    return out
+
+
+def _by_phase(calls: dict) -> dict:
+    out = {}
+    for row in calls.get('calls') or []:
+        out.setdefault(row.get('phase'), [])
+        if row.get('call') not in out[row.get('phase')]:
+            out[row.get('phase')].append(row.get('call'))
+    return out
+
+
+def _save_keys(calls: dict, phases) -> list[dict]:
+    """저장 요청마다 `fields` 입력 키와 그 값의 꼴(=testOrigin 처럼 우리가 친 값과 같은지)."""
+    out = []
+    for row in calls.get('calls') or []:
+        if row.get('phase') not in phases or row.get('kind') != 'graphql' or row.get('is_read') is not False:
+            continue
+        variables = row.get('variables') if isinstance(row.get('variables'), dict) else {}
+        fields = s._find_key(variables, 'fields')
+        out.append({'call': row.get('call'), 'document': row.get('document'),
+                    'variable_names': sorted(variables), 'fields_keys': sorted(fields) if fields else None,
+                    'fields': fields})
+    return out
+
+
+# --- 화면 조작 -------------------------------------------------------------------
+def _leave(survey) -> dict:
+    """저장하지 않고 리포트로 돌아간다. 브라우저가 '나가시겠습니까'를 물으면 나간다."""
+    asked = []
+
+    def on_dialog(dialog):
+        asked.append(dialog.type)
+        dialog.accept()
+    survey.page.on('dialog', on_dialog)
+    try:
+        survey.page.goto(survey.report_url, wait_until='domcontentloaded')
+    finally:
+        survey.page.remove_listener('dialog', on_dialog)
+    return {'browser_asked_on_leave': asked}
+
+
+def open_new_form(survey, out: dict) -> None:
+    """경비 추가 → 새 경비 → 마일리지 유형. 하나라도 확실하지 않으면 Stop. 아무것도 치지 않는다."""
+    page = survey.page
+    survey.phase = 'menu'
+    add = survey._until(15, lambda: survey._js(ADD_BUTTON_JS))
+    if not add:
+        raise Stop("경비 추가 단추(add-expense-menu-button)를 하나로 찾지 못했습니다")
+    survey._js(MARK_OLD_TEXT_JS, list(NEW_EXPENSE_TEXTS))
+    out['clicked'] = True
+    page.click(add)
+    item = survey._until(10, lambda: survey._js(PICK_TEXT_JS, {'names': list(NEW_EXPENSE_TEXTS)}))
+    if not item or not item.get('selector'):
+        raise Stop('경비 추가 메뉴에서 새 경비 항목을 하나로 찾지 못했습니다' + (f' ({item})' if item else ''))
+    out['new_expense_item'] = item['name']
+    survey._js(MARK_OLD_TEXT_JS, list(TYPE_NAMES))  # 목록의 기존 마일리지 행은 받지 않는다
+    page.click(item['selector'])
+    survey.phase = 'type_list'
+    kind = survey._until(15, lambda: survey._js(PICK_TEXT_JS, {'names': list(TYPE_NAMES), 'many': True}))
+    if not kind or not kind.get('selector'):
+        raise Stop('경비유형 목록에서 마일리지 유형을 하나로 찾지 못했습니다' + (f' ({kind})' if kind else ''))
+    out['type_item'] = kind['name']
+    out['type_item_count'] = kind.get('count')
+    survey.phase = 'form_load'  # 여기서부터 나가는 요청이 새 마일리지 폼을 여는 것이다
+    page.click(kind['selector'])
+    out['form_ready'] = bool(survey._until(25, lambda: survey._js(FORM_READY_JS)))
+    _quiet(survey, 20)
+    out['screen'] = survey._js(FORM_DUMP_JS)
+
+
+def read_only(survey) -> dict:
+    """새 마일리지 폼이 뜨는 동안의 요청을 잡고, 저장하지 않고 나온다. 경비 수가 그대로인지 API 로 본다."""
+    out = {'saved': False}
+    before = expense_ids(survey)
+    out['count_before'] = len(before)
+    survey.page.goto(survey.report_url, wait_until='domcontentloaded')
+    survey.start_capture()
+    opened = False
+    try:
+        try:
+            open_new_form(survey, out)
+            opened = True
+        except Stop as why:
+            out['stopped'] = str(why)
+            out['screen'] = survey._js(FORM_DUMP_JS)
+        except Exception as exc:  # 화면 오류여도 경비 수 대조는 한다
+            out['stopped'] = type(exc).__name__ + ': ' + s._clean_error((str(exc).splitlines() or [''])[0])
+            out['screen'] = survey._js(FORM_DUMP_JS)
+        survey._new_form = _new_form_fields(_bodies(survey))  # 차량 선택지(메모리에만)
+        survey.phase = 'leave'
+        if out.get('clicked') or survey.page.url.split('?')[0] != survey.report_url.split('?')[0]:  # 뭔가 눌렀으면
+            out['leaving'] = _leave(survey)
+            _quiet(survey, 8, calm=2)
+    finally:
+        out['calls'] = survey.stop_capture()
+    out['opened'] = opened
+    out['calls_by_phase'] = _by_phase(out['calls'])
+    out['writes_seen'] = _writes_seen(out['calls'])
+    out['new_form_vehicle_options'] = len(vehicle_options(survey._new_form))
+    after = expense_ids(survey)
+    out['count_after'] = len(after)
+    out['count_unchanged'] = after == before
+    if after != before:
+        out['stop'] = '읽기 단계에서 경비 수가 바뀌었습니다'
+        out['manual_steps'] = list(COUNT_CHANGED_STEPS)
+        _say(f'※ 읽기만 했는데 리포트의 경비가 바뀌었습니다({len(before)}건 → {len(after)}건). 시험은 하지 않습니다.')
+        _steps('손으로 확인해 주세요:', COUNT_CHANGED_STEPS)
+    elif out['writes_seen']:
+        _say('※ 저장하지 않았는데 화면이 쓰기 요청을 보냈습니다(경비 수는 그대로): ' + ', '.join(out['writes_seen']))
+    return out
+
+
+def existing_entry(survey) -> dict:
+    """사람이 만든 마일리지 경비 하나를 화면 문서로 다시 읽어 칸 ID·값의 형을 남긴다(값은 꼴만)."""
+    tops = [e for e in survey.entries if not e.get('parentExpenseId') and is_mileage(e)]
+    survey._existing_form = []
+    if not tops:
+        return {'skipped': '리포트에 마일리지 경비가 없습니다(손으로 하나 만들어 두면 다음 조사가 읽습니다)'}
+    e = tops[0]
+    survey.known['expenseId'] = e.get('expenseId')
+    out = {'type': survey._type_key(e), 'mileage_entries': len(tops)}
+    variables = dict(gq.lodging_variables(e.get('expenseId'), survey.vars['reportId'], survey.vars['userId'],
+                                          survey.vars['contextRole']), shouldFetchExpenseForm=True)
+    fields = []
+    try:
+        data = gq.call(survey.page.context, 'GetExistingExpenseEntry', entry_doc.DOCUMENT, variables)
+        fields = _form_fields(data)
+        entry = s._find_key(data, 'entry')
+        out['page_document'] = {'ok': True, 'fields': [survey._field(f) for f in fields],
+                                'entry': s.shape(entry, survey.known) if entry is not None else None}
+    except gq.GraphQLError as exc:
+        out['page_document'] = {'ok': False, 'error': s._clean_error(exc)}
+    ours = survey.entry_form(e)  # 우리 질의(형 이름까지) - 화면 문서가 거절될 때의 비교용
+    out['our_form'] = ([survey._field(f) for f in ours] if isinstance(ours, list) else ours)
+    survey._existing_form = fields or (ours if isinstance(ours, list) else [])
+    out['vehicle_field'] = next(({'id': f.get('id'), 'options': len(f.get('options') or [])}
+                                 for f in survey._existing_form if f.get('id') in VEHICLE_FIELDS), None)
+    return out
+
+
+# --- 시험 (START) ---------------------------------------------------------------
+def plan(survey, ro: dict) -> dict:
+    """시험을 해도 되는가. 하나라도 아니면 ready False 와 사유. 쓰지 않는다."""
+    if not ro.get('opened'):
+        return {'ready': False, 'reason': '읽기 단계에서 새 마일리지 폼을 열지 못했습니다'}
+    if not ro.get('count_unchanged'):
+        return {'ready': False, 'reason': '읽기 단계에서 경비 수가 바뀌었습니다'}
+    if ro.get('writes_seen'):
+        return {'ready': False, 'reason': '읽기 단계에서 화면이 쓰기 요청을 보냈습니다: ' + ', '.join(ro['writes_seen'])}
+    name, origin = default_vehicle(survey.cfg)
+    options = vehicle_options(getattr(survey, '_new_form', None)) or vehicle_options(getattr(survey, '_existing_form', None))
+    option, why = match_vehicle(name, options) if name else (None, origin)
+    out = {'vehicle_from': origin, 'vehicle_options': len(options), 'vehicle_match': why}
+    if option is None:
+        return dict(out, ready=False, reason='차량을 하나로 정하지 못했습니다: ' + why)
+    leftovers = []
+    for e in [x for x in survey.entries if not x.get('parentExpenseId') and is_mileage(x)][:20]:
+        fields = survey.entry_form(e)
+        if isinstance(fields, list) and comment_of(fields) == MARK:
+            leftovers.append(e)
+    if leftovers:
+        _steps('지난 시험 경비가 남아 있어 새로 만들지 않습니다:', LEFTOVER_STEPS)
+        return dict(out, ready=False, reason=f'지난 시험 경비가 {len(leftovers)}건 남아 있습니다',
+                    manual_steps=list(LEFTOVER_STEPS))
+    return dict(out, ready=True, vehicle=str(option.get('value') or name), vehicle_option_id=option.get('id'))
+
+
+def confirmation_text(p: dict, today: date) -> str:
+    return '\n'.join([
+        '', '[마일리지 시험] START 를 치면 아래를 화면으로 Concur 에 실제로 만들고, 확인한 뒤 바로 지웁니다.',
+        f"  1. 마일리지 경비 한 건 만들기: 차량 '{p['vehicle']}', {today.isoformat()}, "
+        f'{TEST_ORIGIN} → {TEST_DESTINATION}, {TEST_DISTANCE} km, 탑승자 {TEST_PASSENGERS}명, 코멘트 \'{MARK}\'',
+        '     (금액은 Concur 가 요율로 계산합니다. 저장할 때 화면이 보내는 요청을 기록합니다)',
+        '  2. API 로 새 경비가 정확히 한 건이고 코멘트가 맞는지 확인',
+        "  3. 그 경비를 화면의 삭제 단추로 지우기 - 삭제 확인 창이 확인될 때만 '삭제'를 누릅니다",
+        '  4. 경비 수가 처음과 같아졌는지 API 로 확인',
+        '  리포트 상태: 제출 전으로 읽혔습니다.',
+        '  어느 단계든 확실하지 않으면 멈추고, 손으로 지우는 순서를 알려 드립니다.'])
+
+
+def _wait_ids(survey, want, seconds: float = 20):
+    """경비 ID 집합이 want(함수)를 만족할 때까지 API 로 본다. 마지막에 읽은 집합."""
+    seen = {'ids': None}
+
+    def check():
+        try:
+            seen['ids'] = expense_ids(survey)
+        except gq.GraphQLError:
+            return False
+        return want(seen['ids'])
+    survey._until(seconds, check, step=2000)
+    return seen['ids']
+
+
+def create_and_delete(survey, p: dict, today: date) -> dict:
+    """화면으로 시험 경비 한 건을 만들고 지운다. 그동안 화면이 보낸 요청을 남긴다."""
+    from . import concur_ui as ui
+    from . import mileage_concur as mc
+    page = survey.page
+    out = {'saved': False, 'deleted': False, 'pressed_save': False, 'pressed_delete': False}
+    survey.known.update(testOrigin=TEST_ORIGIN, testDestination=TEST_DESTINATION, testComment=MARK,
+                        today=today.isoformat(), vehicleOptionId=p.get('vehicle_option_id'),
+                        **{'testDistance|testPassengers': str(TEST_DISTANCE)})
+    before = expense_ids(survey)
+    out['count_before'] = len(before)
+    page.goto(survey.report_url, wait_until='domcontentloaded')
+    step = '새 마일리지 폼 열기'
+    survey.start_capture()
+    try:
+        open_new_form(survey, out)
+        if not out.get('form_ready'):
+            raise Stop('새 마일리지 폼이 뜬 것을 확인하지 못했습니다')
+        step, survey.phase = '입력', 'fill'
+        mc._fill(page, DATE_LABELS, today.isoformat(), '거래 날짜')
+        mc._fill(page, ORIGIN_LABELS, TEST_ORIGIN, '출발지')
+        mc._fill(page, DESTINATION_LABELS, TEST_DESTINATION, '도착지')
+        mc._select_vehicle(page, p['vehicle'])
+        mc._fill(page, DISTANCE_LABELS, TEST_DISTANCE, '거리')
+        mc._fill(page, PASSENGER_LABELS, TEST_PASSENGERS, '탑승자 수')
+        mc._fill(page, COMMENT_LABELS, MARK, '코멘트')
+        _quiet(survey, 10, calm=2)
+        step, survey.phase = '저장', 'save'
+        out['pressed_save'] = True
+        ui.click_target(page, ui.SAVE_BUTTONS_JS, '마일리지 저장', SAVE_TEXTS)
+        _quiet(survey, 20)
+        out['screen_after_save'] = survey._js(FORM_DUMP_JS)
+        step, survey.phase = '저장 확인', 'after_save'
+        after = _wait_ids(survey, lambda ids: bool(ids - before))
+        new = sorted((after or set()) - before)
+        out['new_expenses'] = len(new)
+        if after is None:
+            raise Stop('저장 뒤 경비 목록을 API 로 읽지 못했습니다')
+        if before - after:
+            raise Stop('저장 뒤 원래 있던 경비가 목록에서 사라졌습니다')
+        if not new:
+            out['leaving'] = _leave(survey)
+            if expense_ids(survey) == before:
+                raise Stop('저장되지 않았습니다(새 경비가 생기지 않았습니다) - 화면의 오류 문구는 screen_after_save 에 있습니다')
+            raise Stop('저장 뒤 새 경비를 확인하지 못했습니다')
+        if len(new) != 1:
+            raise Stop(f'새 경비가 {len(new)}건 생겼습니다(한 건이어야 합니다)')
+        new_id = new[0]
+        survey.known['newExpenseId'] = new_id
+        fields = survey.entry_form({'expenseId': new_id})
+        if not isinstance(fields, list) or comment_of(fields) != MARK:
+            raise Stop('새 경비의 코멘트가 시험 표시와 같은지 API 로 확인하지 못했습니다')
+        entry = next((e for e in survey.load_entries() if e.get('expenseId') == new_id), {})
+        out.update(saved=True, new_is_mileage=is_mileage(entry),
+                   new_entry=s.shape(entry, survey.known),
+                   new_form=[survey._field(f) for f in fields])
+        _say('시험 경비를 만들었습니다. 이제 지웁니다.')
+        step, survey.phase = '지우기 준비', 'open_created'
+        page.goto(ar.expense_url(survey.report_url, new_id), wait_until='domcontentloaded')
+        button = survey._until(20, lambda: (survey._js(DELETE_BUTTON_JS) or {}).get('selector'))
+        _quiet(survey, 10, calm=2)
+        if not button:
+            raise Stop(f"지우기 단추(delete-expense)를 하나로 찾지 못했습니다({(survey._js(DELETE_BUTTON_JS) or {}).get('count')}개)")
+        if new_id not in page.url:
+            raise Stop('열린 화면이 시험 경비의 것인지 주소로 확인하지 못했습니다')
+        shown = survey._js(COMMENT_VALUES_JS)
+        if isinstance(shown, list) and any(v.strip() for v in shown) and MARK not in shown:
+            raise Stop('열린 경비의 코멘트가 시험 표시와 다릅니다')
+        survey._js(MARK_OLD_DIALOGS_JS)
+        step, survey.phase = '지우기', 'delete'
+        page.click(button)
+        confirm = survey._until(10, lambda: survey._js(CONFIRM_JS))
+        if not confirm:
+            out['confirm_screen'] = survey._js(s.SCREEN_DUMP_JS)
+            page.keyboard.press('Escape')  # 확인되지 않은 창은 닫는다. 아무것도 누르지 않는다
+            raise Stop('삭제 확인 창을 확인하지 못해 확인 단추를 누르지 않았습니다')
+        again = survey._js(CONFIRM_JS)  # 누르기 직전에 한 번 더
+        if not again or again.get('selector') != confirm.get('selector'):
+            page.keyboard.press('Escape')
+            raise Stop('삭제 확인 창이 바뀌어 확인 단추를 누르지 않았습니다')
+        out['confirm_dialog'] = {'title': again.get('title'), 'button': again.get('button')}
+        out['pressed_delete'] = True
+        page.click(again['selector'])
+        _quiet(survey, 20)
+        step, survey.phase = '지운 뒤 확인', 'after_delete'
+        final = _wait_ids(survey, lambda ids: ids == before)
+        out['count_after'] = None if final is None else len(final)
+        if final != before:
+            raise Stop('지운 뒤 경비 수가 처음과 같지 않습니다')
+        out['deleted'] = True
+        _say('시험 경비를 지웠습니다. 리포트의 경비 수가 처음과 같습니다.')
+    except Stop as why:
+        out.update(stopped=str(why), failed_at=step)
+    except Exception as exc:  # 화면 오류 문구에는 값이 섞일 수 있다. 종류와 단계만 남긴다
+        out.update(stopped=type(exc).__name__ + ': ' + s._clean_error((str(exc).splitlines() or [''])[0]),
+                   failed_at=step)
+    finally:
+        out['calls'] = survey.stop_capture()
+    if out.get('stopped'):
+        _say(f"마일리지 시험이 '{out['failed_at']}' 단계에서 멈췄습니다: {out['stopped']}")
+        try:
+            out['leaving'] = out.get('leaving') or _leave(survey)
+        except Exception:
+            pass
+    out['calls_by_phase'] = _by_phase(out['calls'])
+    out['save_requests'] = _save_keys(out['calls'], ('save', 'after_save'))
+    out['delete_requests'] = _save_keys(out['calls'], ('delete', 'after_delete'))
+    if not out['deleted']:  # 저장을 누르지 않았어도 새 경비가 생겼는지 본다
+        try:
+            left = expense_ids(survey) - before
+        except gq.GraphQLError:
+            left = None
+        out['left_behind'] = None if left is None else len(left)
+        if left or (left is None and out['pressed_save']):
+            out['manual_steps'] = list(CLEANUP_STEPS)
+            _steps(f"※ 시험 경비가 남아 있을 수 있습니다({today.isoformat()} · 차량 '{p['vehicle']}'). 손으로 지워 주세요:",
+                   CLEANUP_STEPS)
+    return out
+
+
+def run(survey) -> dict:
+    if not getattr(survey, 'vars', None) or getattr(survey, 'entries', None) is None:
+        return {'skipped': '경비 목록을 읽지 못해 마일리지 조사를 하지 않았습니다'}
+    out = {}
+    try:
+        out['existing_entry'] = existing_entry(survey)
+    except Exception as exc:
+        out['existing_entry'] = {'error': type(exc).__name__ + ': ' + s._clean_error(exc)}
+    ro = out['read_only'] = read_only(survey)
+    p = plan(survey, ro)
+    out['test'] = {k: v for k, v in p.items() if k not in ('vehicle', 'vehicle_option_id')}
+    if not p.get('ready'):
+        out['test']['skipped'] = p['reason']
+        _say('마일리지 시험은 하지 않습니다: ' + p['reason'])
+        return out
+    status = out['test']['report_status'] = survey.report_state()
+    if status['state'] != 'unsubmitted':
+        out['test']['skipped'] = ('리포트가 제출된 것으로 읽혀 만들지 않았습니다' if status['state'] == 'submitted'
+                                  else '리포트가 제출 전인지 확인하지 못해 만들지 않았습니다')
+        _say(out['test']['skipped'])
+        return out
+    today = date.today()
+    out['test']['confirmed'] = bool(console.confirm_action(confirmation_text(p, today), ACTION))
+    if not out['test']['confirmed']:
+        _say('마일리지 시험 경비를 만들지 않았습니다.')
+        return out
+    out['test'].update(create_and_delete(survey, p, today))
+    return out
