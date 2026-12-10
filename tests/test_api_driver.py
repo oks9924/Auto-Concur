@@ -179,6 +179,24 @@ def test_attendees_saved_and_verified_by_api_count(api, monkeypatch):
     assert driver.verify_edit(plan) is False
 
 
+def test_attendees_maybe_sent_stays_unverified(api, monkeypatch):
+    """보낸 뒤 결과가 다르거나 모르면(AttendeeMismatch) 화면으로 또 넣지 않고, 확인도 '아직 안 됨' 이다 → 확인 필요."""
+    driver, state = api
+    from src.concur_driver import Driver
+
+    def by_api(self, plan):
+        raise gq.AttendeeMismatch(gq.ATTENDEE_HOLD)
+    monkeypatch.setattr(Driver, '_attendees_by_api', by_api)
+    plan = fx.Plan(row(), None, '내부 직원간 식음료', comment='회의', attendee='me')
+    state.form['comment'] = {'stringValue': '회의'}
+    state.form['attendees'] = {'stringValue': ''}
+    with pytest.raises(gq.AttendeeMismatch):
+        driver.apply_edit(plan)
+    assert state.screen == []
+    state.entries[0].attendee_count = 1                   # 실제로는 들어갔을 수도 있다
+    assert driver.verify_edit(plan) is False and state.screen == []
+
+
 def test_attendees_put_by_screen_are_checked_on_screen(api, monkeypatch):
     driver, state = api
     from src.concur_driver import Driver

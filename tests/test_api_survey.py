@@ -617,6 +617,11 @@ def test_start_adds_one_attendee_records_the_save_then_removes_it(monkeypatch, c
     assert save['is_read'] is False and save['variables']['params']['entryId'] == '=expenseId'
     assert save['variables']['params']['attendees']['[*]'] == {'atnKey': 'str:len9-32', 'transactionAmount': 'int'}
     assert add['calls']['documents']['SaveExpenseAttendees'].startswith('mut')
+    # 화면이 보낸 참석자 금액이 경비 금액과 어떤 관계인지(값 없이) - 한 명이라 경비 금액 그대로
+    assert add['save_amount_relation'] == {'saves': 1, 'attendees': 1, 'relations': ['equal_entry'],
+                                           'sum_equals_entry': True, 'entry_is_krw': True,
+                                           'versionNumber': ['same_as_candidate'],
+                                           'instanceCount': ['same_as_candidate']}
     # 창이 열릴 때 화면이 보낸 GetAttendeesForProdCode 를 같은 모양으로 다시 보냈다 -> 1건
     assert add['GetAttendeesForProdCode_resent'] == {'ok': True, 'records': 1, 'records_equal_1': True}
     sent = [kw for url, kw in page.posts if url.endswith(gq.LEGACY_PATH) and kw['data'].get('method') == 'GetAttendeesForProdCode']
@@ -796,3 +801,23 @@ def test_foreign_expense_is_never_created_only_explained(monkeypatch, capsys):
     assert 'THB' in capsys.readouterr().out
     page = Concur(monkeypatch, [entry('F1', 'OTHER', 'Parking', currency='THB', value=300, count=1)])
     assert run(page)['test_data']['foreign'] == {'needed': False, 'reason': '해외 통화 경비가 이미 있습니다'}
+
+
+def test_save_amount_relation_tells_the_rule_without_values():
+    """다음 조사에서 화면의 참석자 금액 규칙(경비 금액 그대로·똑같이 나눔·0·그 밖)을 값 없이 확인한다."""
+    from types import SimpleNamespace
+
+    def survey(amounts, who=None):
+        payload = {'operationName': 'SaveExpenseAttendees', 'variables': {'params': {'attendees': [
+            {'atnKey': f'K{i}', 'versionNumber': 2, 'instanceCount': 1, 'transactionAmount': a}
+            for i, a in enumerate(amounts)]}}}
+        return SimpleNamespace(_cap={'captured': [{'payload': [payload]}]}, picked_attendee=who)
+    expense = {'transactionAmount': {'value': 10001, 'currencyCode': 'KRW'}}
+    split = td.save_amount_relation(survey([5001, 5000]), expense)
+    assert split['relations'] == ['equal_split', 'equal_split'] and split['sum_equals_entry'] is True
+    assert split['versionNumber'] == ['no_candidate', 'no_candidate']
+    other = td.save_amount_relation(survey([10001, 0, 7], {'atnKey': 'K0', 'versionNumber': 3, 'instanceCount': 1}), expense)
+    assert other['relations'] == ['equal_entry', 'zero', 'other'] and other['sum_equals_entry'] is False
+    assert other['versionNumber'][0] == 'other' and other['instanceCount'][0] == 'same_as_candidate'
+    assert '10001' not in json.dumps(other) and '5001' not in json.dumps(split)
+    assert td.save_amount_relation(SimpleNamespace(_cap=None), expense) == {'saves': 0}

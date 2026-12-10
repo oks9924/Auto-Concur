@@ -21,7 +21,7 @@ ALLOWED = {
     'CreateSameRoomRateMutation',      # 쓰기: 기존 경비의 명세
     'CreateDifferentRoomRateMutation',
     'GetAttendeesByPredictiveSearch',  # 읽기: 참석자 후보
-    'SaveExpenseAttendees',            # 쓰기: 기존 경비의 참석자
+    'SaveExpenseAttendees',            # 쓰기: 기존 경비의 참석자 (화면 문서 그대로, 0명일 때만)
     'GetExpenseTypesForReport',        # 읽기: 경비유형 이름 -> id
     'GetNewExpenseEntry',              # 읽기: 새 경비 폼 (기본값·차량 옵션)
     'GetExistingExpenseEntry',         # 읽기: 기존 경비 폼 (숙박위치·채널 옵션)
@@ -76,8 +76,17 @@ def test_쓰기는_전부_사전검증을_거친다():
     """보내기 전에 @skip(if: true) 로 한 번 검증한다. 그 호출이 빠진 쓰기가 없어야 한다."""
     text = (SRC / 'concur_graphql.py').read_text(encoding='utf-8')
     writes = re.findall(r'_write\(page\.context, [^)]*dry=(True|False)\)', text)
-    assert writes.count('True') == 4 and writes.count('False') == 5, writes
-    # 하나 남는 실제 쓰기는 마일리지 생성이다. 화면 문서를 그대로 보내므로 `$skip` 이 없다
-    # (2026-12-10 survey9). 그 하나만 `verbatim=True` 로 사전검증 없이 보낸다.
+    assert writes.count('True') == 3 and writes.count('False') == 5, writes
+    # 남는 두 쓰기는 화면 문서를 그대로 보내므로 `$skip` 이 없다: 참석자 저장(2026-12-10 survey11)과
+    # 마일리지 생성(survey9). 그 둘만 `verbatim=True` 로 사전검증 없이 보낸다 - 대신 보내기 전에 값을
+    # 전부 정하고, 보낸 뒤에는 다시 읽어 대조한다.
     verbatim = re.findall(r'_write\(page\.context, ([^,]+),[^)]*verbatim=True, dry=False\)', text)
-    assert verbatim == ["'SaveNewExpenseEntry'"], verbatim
+    assert verbatim == ["'SaveExpenseAttendees'", "'SaveNewExpenseEntry'"], verbatim
+
+
+def test_참석자_저장은_화면_문서_하나뿐이다():
+    """우리 손으로 만든 `@skip` 문서는 지웠다. 참석자 쓰기는 고정된 화면 문서 하나다."""
+    text = (SRC / 'concur_graphql.py').read_text(encoding='utf-8')
+    assert 'SaveExpenseAttendees' not in operations(text)
+    doc = (SRC / 'concur_attendee_save_document.py').read_text(encoding='utf-8')
+    assert operations(doc) == {'SaveExpenseAttendees'}

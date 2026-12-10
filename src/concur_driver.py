@@ -69,9 +69,8 @@ class Driver:
     # `expenseTypeId` 모양(digits / 1-8자)과 같다. 그리고 저장 뒤 `verify_edit`
     # 가 화면에서 유형을 다시 읽어 대조하므로 독립 확인이 남아 있다.
     #
-    # 참석자는 별도 mutation 에 참석자별 versionNumber 와 금액 분배가 필요하고,
-    # 숙박 명세는 roomRateExpenseTypeId 가 필요하다. 둘 다 아직 근거가 없어서
-    # 화면 경로를 그대로 쓴다.
+    # 참석자는 별도 mutation(`_attendees_by_api`)이고, 숙박 명세는 roomRateExpenseTypeId 가
+    # 필요해서 여기에 넣지 않는다.
     @staticmethod
     def _fields_only(plan):
         if plan.lodging:
@@ -91,8 +90,9 @@ class Driver:
         **한 명이라도 유일하게 못 고르면 아무것도 보내지 않는다.**
         `saveAttendeesLegacy` 는 목록을 통째로 교체해서, 반쯤 고른 목록을
         보내면 나머지가 지워진다 - 전에 실제로 낸 사고가 그 모양이었다.
+        그래서 `gq.save_attendees` 는 지금 참석자가 0명일 때만 보낸다(아니면 NotSent → 화면이 맞춘다).
+        금액 배분도 거기서 지금 경비 금액으로 한다. 보낸 뒤 결과가 다르면 AttendeeMismatch(MaybeSent) 다.
         """
-        from .sheet import nightly_split
         wanted = fx.parse_attendees(plan.attendee)
         if not wanted:
             return None
@@ -108,8 +108,7 @@ class Driver:
             if any(x['atnKey'] == one['atnKey'] for x in chosen):
                 continue
             chosen.append(one)
-        amounts = nightly_split(plan.row.amount or 0, len(chosen))
-        gq.save_attendees(self.page, plan.row.expense_id, chosen, amounts)
+        gq.save_attendees(self.page, plan.row.expense_id, chosen)
         self.saved_attendees = len(chosen)  # API로 저장한 인원 - 결과 확인에서 대조한다
         return f'참석자 {len(chosen)}명'
 
