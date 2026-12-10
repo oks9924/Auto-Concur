@@ -290,3 +290,30 @@ def test_포함으로도_여럿이면_후보를_알려준다(monkeypatch):
         {'id': 'M2', 'code': 'B', 'name': '자동차 마일리지 (법인)', 'text': '자동차 마일리지 (법인)'}]}})])
     with pytest.raises(gq.NotSent, match='후보:'):
         gq.expense_type_id(page, '자동차 마일리지', 'R1', 'U1', 'TRAVELER')
+
+
+# --- 화면 문서로 바꿀 자리 (2026-12-10) ---------------------------------------
+# 조사(survey.bat 의 mileage 절)가 화면의 새 폼·저장 문서와 `fields` 입력 키를 잡아 오면
+# MILEAGE_FORM / MILEAGE_SAVE / MILEAGE_SAVE_RESULT / MILEAGE_VEHICLE_FIELD / MILEAGE_KEYS 만 바꾼다.
+
+def test_입력_키와_차량_칸은_한_곳에서_바꾼다(monkeypatch):
+    wire(monkeypatch, form=[dict(VEHICLE, id='carKey'), COUNTRY, PAYMENT, RATE])
+    monkeypatch.setattr(gq, 'MILEAGE_VEHICLE_FIELD', 'carKey')
+    monkeypatch.setattr(gq, 'MILEAGE_KEYS', dict(gq.MILEAGE_KEYS, vehicle='carKey', origin='fromLocation',
+                                                 destination='toLocation', distance='businessDistance'))
+    page = Page([Res({'data': {}}), made_ok()])
+    run(page)
+    fields = writes(page)[0]['data']['variables']['fields']
+    assert fields['carKey'] == '11' and fields['fromLocation'] == '서울' and fields['toLocation'] == '부산'
+    assert fields['businessDistance'] == 400 and 'vehicleId' not in fields and 'startLocation' not in fields
+
+
+def test_새_폼의_칸은_응답_어디에_있든_mainForm_에서_읽는다(monkeypatch):
+    monkeypatch.setattr(gq, 'MILEAGE_FORM', ('PageForm', 'query PageForm { x }'))
+    seen = []
+
+    def call(ctx, name, query, variables):
+        seen.append(name)
+        return {'newExpenseForm': {'expenseForm': {'mainForm': {'fields': [VEHICLE]}}}}
+    monkeypatch.setattr(gq, 'call', call)
+    assert gq.new_form_fields(Page([]), 'MILEG', 'R1', 'U1', 'TRAVELER') == [VEHICLE] and seen == ['PageForm']

@@ -785,6 +785,7 @@ class Survey:
         self.section('attendee_search', self.attendee_search)
         self.section('attendee_search_variants', self.attendee_search_variants)
         self.section('test_data', self.test_data)
+        self.section('mileage', self.mileage)
         return self.out
 
     def session(self):
@@ -1644,6 +1645,11 @@ class Survey:
         """리포트에 없는 자료를 시험용으로 만든다. 물어서 START 를 받았을 때만 - 쓰는 코드는 저 모듈에 있다."""
         from . import api_survey_testdata
         return api_survey_testdata.run(self)
+
+    def mileage(self):
+        """새 마일리지 폼의 요청(읽기)과, START 를 받았을 때만 시험 경비 만들기·지우기 - 코드는 저 모듈에 있다."""
+        from . import api_survey_mileage
+        return api_survey_mileage.run(self)
 
 
 def save(out: dict) -> Path:
