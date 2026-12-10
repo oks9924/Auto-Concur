@@ -27,9 +27,9 @@ WHAT = {spec[0]: spec[2] for spec in (m.DATE_HOOK, m.ORIGIN_HOOK, m.DESTINATION_
                                      m.PASSENGER_HOOK, m.COMMENT_HOOK)}
 
 
-def summary(eid, code='MILEG', name='Personal Car Mileage'):
-    return {'expenseId': eid, 'summary': {'transactionDate': '2026-12-01', 'expenseType': {'code': code, 'name': name},
-                                          'transactionAmount': {'value': 4700, 'currencyCode': 'KRW'},
+def summary(eid, code='MILEG', name='Personal Car Mileage', day='2026-12-01', amount=4700):
+    return {'expenseId': eid, 'summary': {'transactionDate': day, 'expenseType': {'code': code, 'name': name},
+                                          'transactionAmount': {'value': amount, 'currencyCode': 'KRW'},
                                           'vendor': {'description': ''}, 'meta': {}}}
 
 
@@ -41,7 +41,7 @@ class Concur:
         self.state, self.draft_on_open, self.confirm_dialog, self.options = 'list', draft_on_open, confirm_dialog, options
         self.clicked, self.keys, self.visited, self.filled, self.handlers = [], [], [], [], {}
         self.url = URL
-        self.ticked, self.delete_button, self.row_args = None, delete_button, []
+        self.ticked, self.delete_button, self.row_args, self.removed = None, delete_button, [], []
         self.list_rows = list_rows  # 목록 줄 고르기의 답(None 이면 시험 경비 줄 하나를 고른다)
         self.auto_match, self.screen_cars, self.car_open, self.car_shown, self.values = auto_match, screen_cars, False, None, {}
         self.keyboard = SimpleNamespace(press=self.keys.append)
@@ -60,7 +60,7 @@ class Concur:
                                            if self.state == 'list' and self.ticked and self.delete_button
                                            else {'count': 0}),
             m.ROW_PICK_JS: self.row_pick,
-            m.ROW_CHECKED_JS: lambda a: {'ok': self.ticked == 'NEW1', 'checked': int(bool(self.ticked))},
+            m.ROW_CHECKED_JS: lambda a: {'ok': bool(self.ticked), 'checked': int(bool(self.ticked))},
             m.CONFIRM_JS: lambda a: ({'selector': 'CONFIRM', 'title': 'Delete Expense', 'button': 'Delete'}
                                      if self.state == 'confirm' and self.confirm_dialog else None),
             m.HOOK_INPUT_JS: lambda a: ({'selector': 'HOOK:' + a['hook'], 'tag': 'input'} if self.state == 'form'
@@ -139,15 +139,21 @@ class Concur:
             self.save()
         elif selector == '[data-auto-m-tick="1"]':
             assert self.state == 'list'
-            self.ticked = 'NEW1'
+            self.ticked = self.marked()[0]
         elif selector == '[data-auto-m-del="1"]':
-            assert self.ticked == 'NEW1', '시험 경비 줄 하나만 체크한 뒤에 지운다'
+            assert self.ticked in self.marked(), '시험 경비 줄 하나만 체크한 뒤에 지운다'
             self.state = 'confirm'
         elif selector == 'CONFIRM':
-            self.emit({'operationName': 'RemoveEntries', 'query': REMOVE_DOC, 'variables': {'ids': ['NEW1']}},
+            assert self.comments[self.ticked] == m.MARK, '시험 표시가 없는 경비는 지우면 안 된다'
+            self.emit({'operationName': 'RemoveEntries', 'query': REMOVE_DOC, 'variables': {'ids': [self.ticked]}},
                       {'data': {'removeEntries': {'ok': True}}})
-            self.rows = [r for r in self.rows if r['expenseId'] != 'NEW1']
+            self.rows = [r for r in self.rows if r['expenseId'] != self.ticked]
+            self.removed.append(self.ticked)
             self.state = 'list'
+
+    def marked(self):
+        """목록에 있는, 코멘트가 시험 표시인 경비의 ID."""
+        return [r['expenseId'] for r in self.rows if self.comments.get(r['expenseId']) == m.MARK]
 
     def row_pick(self, q):
         self.row_args.append(q)
@@ -155,7 +161,7 @@ class Concur:
             return {'tables': 0}
         if self.list_rows is not None:
             return dict(self.list_rows)
-        found = any(r['expenseId'] == 'NEW1' for r in self.rows)
+        found = len(self.marked()) == 1
         return dict({'tables': 1, 'checkboxes': len(self.rows), 'type_match': 2, 'amount_match': 3, 'date_match': 3,
                      'matching': 1, 'checked_before': 0, 'how': 'checkbox_label'},
                     **({'selector': '[data-auto-m-tick="1"]'} if found else {}))
@@ -373,12 +379,124 @@ def test_delete_is_not_confirmed_outside_a_verified_dialog(monkeypatch, capsys):
     assert '손으로 지워 주세요' in shown and m.MARK in shown
 
 
-def test_leftover_test_expense_blocks_a_new_one(monkeypatch):
+def test_leftover_that_is_not_provably_ours_blocks_a_new_one(monkeypatch):
     page = Concur(monkeypatch)
-    page.comments['M1'] = m.MARK
+    page.comments['M1'] = m.MARK                      # 코멘트는 같지만 유형 코드가 PCARMILE 이 아니다
     monkeypatch.setattr(console, 'confirm_action', never)
     out = m.run(survey_of(page))
-    assert '지난 시험 경비' in out['test']['skipped'] and out['test']['manual_steps'] == list(m.LEFTOVER_STEPS)
+    assert '지난 시험 경비가 1건' in out['test']['skipped'] and out['test']['manual_steps'] == list(m.LEFTOVER_STEPS)
+    assert out['test']['leftover_cleanup'] == {'found': 1, 'deleted': False,
+                                               'not_attempted': '유형 코드가 PCARMILE 가 아닙니다'}
+    assert page.removed == [] and '[data-auto-m-tick="1"]' not in page.clicked
+
+
+# --- 열한 번째 실측: 지난 시험 경비 한 건이 남아 시험을 건너뛰었다 -> 확실할 때만 그것부터 지운다 ------------
+def leftover(page, eid='OLD', day='2026-12-09', amount=280, code='PCARMILE'):
+    page.rows.append(summary(eid, code, day=day, amount=amount))
+    page.comments[eid] = m.MARK
+
+
+def test_single_leftover_is_cleaned_up_through_the_list_and_the_test_continues(monkeypatch, capsys):
+    page = Concur(monkeypatch)
+    leftover(page)
+    asked = []
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: asked.append(message) or True)
+    out = m.run(survey_of(page))
+    test = out['test']
+    assert len(asked) == 1 and '0. 먼저 지난 시험 경비 한 건' in asked[0] and '2026-12-09 · KRW 280' in asked[0]
+    clean = test['leftover_cleanup']
+    assert clean['found'] == 1 and clean['deleted'] is True and clean['pressed_delete'] and 'stopped' not in clean
+    assert clean['delete_row']['matching'] == 1 and 'selector' not in clean['delete_row']
+    assert clean['count_before'] == 3 and clean['count_after'] == 2
+    assert page.row_args[0] == {'date': '2026-12-09', 'amounts': ['KRW 280'], 'types': ['Personal Car Mileage']}
+    remove = clean['delete_requests'][0]
+    assert remove['call'] == 'RemoveEntries' and remove['variables'] == {'ids': {'[n]': 1, '[*]': '=leftoverExpenseId'}}
+    assert clean['calls_by_phase'] == {'cleanup_delete': ['RemoveEntries']}
+    # 지난 것을 먼저 지우고(체크 -> 삭제 -> 확인), 그 다음에 새로 만들고 지웠다. 사람 것은 그대로다
+    assert page.removed == ['OLD', 'NEW1'] and [r['expenseId'] for r in page.rows] == ['M1', 'P1']
+    first_delete = page.clicked.index('CONFIRM')
+    assert page.clicked[first_delete - 2:first_delete + 1] == ['[data-auto-m-tick="1"]', '[data-auto-m-del="1"]', 'CONFIRM']
+    assert 'SAVEBTN' not in page.clicked[:first_delete] and page.clicked.count('CONFIRM') == 2
+    assert test['saved'] and test['deleted'] and test['count_before'] == test['count_after'] == 2
+    assert 'skipped' not in test and 'manual_steps' not in test
+    shown = capsys.readouterr().out
+    assert '지난 시험 경비를 지웠습니다' in shown and '시험 경비를 만들었습니다' in shown
+    text = json.dumps(out, ensure_ascii=False)
+    for secret in ('OLD', 'KRW 280', '2026-12-09', '12가3456'):
+        assert secret not in text
+
+
+def test_single_leftover_is_not_touched_without_start(monkeypatch):
+    page = Concur(monkeypatch)
+    leftover(page)
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: False)
+    test = m.run(survey_of(page))['test']
+    assert test['confirmed'] is False and test['leftover_cleanup'] == {'found': 1, 'deleted': False}
+    assert page.removed == [] and '[data-auto-m-tick="1"]' not in page.clicked
+
+
+@pytest.mark.parametrize('more, word', [
+    (lambda page: leftover(page, 'OLD2', day='2026-12-08'), '2건입니다'),                         # 둘 이상
+    (lambda page: page.rows.append(summary('H1', 'PCARMILE', day='2026-12-09', amount=280)),      # 사람 것과 가를 수 없다
+     '날짜와 금액이 같은 마일리지 경비가 또 있습니다'),
+])
+def test_ambiguous_leftovers_stop_without_asking_or_deleting(monkeypatch, more, word):
+    page = Concur(monkeypatch)
+    leftover(page)
+    more(page)
+    monkeypatch.setattr(console, 'confirm_action', never)
+    test = m.run(survey_of(page))['test']
+    assert test['ready'] is False and '지난 시험 경비' in test['skipped']
+    assert test['manual_steps'] == list(m.LEFTOVER_STEPS) and word in test['leftover_cleanup']['not_attempted']
+    assert page.removed == [] and '[data-auto-m-tick="1"]' not in page.clicked
+
+
+def test_failed_leftover_cleanup_stops_before_creating_anything(monkeypatch, capsys):
+    rows = {'tables': 1, 'checkboxes': 3, 'type_match': 2, 'amount_match': 0, 'date_match': 1, 'matching': 0,
+            'checked_before': 0, 'how': 'checkbox_label'}
+    page = Concur(monkeypatch, list_rows=rows)
+    leftover(page)
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: True)
+    test = m.run(survey_of(page))['test']
+    clean = test['leftover_cleanup']
+    assert clean['found'] == 1 and clean['deleted'] is False and clean['pressed_delete'] is False
+    assert clean['failed_at'] == '지우기 준비' and clean['delete_row'] == rows and clean['delete_requests'] == []
+    assert '새로 만들지 않았습니다' in test['skipped'] and test['manual_steps'] == list(m.LEFTOVER_STEPS)
+    assert 'saved' not in test and page.filled == [] and 'SAVEBTN' not in page.clicked and page.removed == []
+    assert 'OLD' in [r['expenseId'] for r in page.rows]
+    assert '지난 시험 경비가 남아 있어 새로 만들지 않습니다' in capsys.readouterr().out
+
+
+def test_leftover_whose_comment_changed_since_planning_is_not_deleted(monkeypatch):
+    page = Concur(monkeypatch)
+    leftover(page)
+
+    def confirm(message, action):
+        page.comments['OLD'] = '사람이 고친 코멘트'        # 묻는 사이에 누가 그 경비를 고쳤다
+        return True
+    monkeypatch.setattr(console, 'confirm_action', confirm)
+    test = m.run(survey_of(page))['test']
+    assert test['leftover_cleanup']['failed_at'] == '지난 시험 경비 다시 확인'
+    assert '아무것도 지우지 않았습니다' in test['leftover_cleanup']['stopped']
+    assert page.removed == [] and '[data-auto-m-tick="1"]' not in page.clicked and 'SAVEBTN' not in page.clicked
+
+
+def test_leftover_doubt_and_comment_of():
+    old = {'expenseId': 'OLD', 'transactionDate': '2026-12-10T00:00:00', 'expenseType': {'code': 'PCARMILE'},
+           'transactionAmount': {'value': 280, 'currencyCode': 'KRW'}}
+    other = dict(old, expenseId='H1', transactionAmount={'value': 4700, 'currencyCode': 'KRW'})
+    assert m.leftover_doubt([old], [old, other]) is None
+    assert '2건' in m.leftover_doubt([old, other], [old, other])
+    assert 'PCARMILE' in m.leftover_doubt([dict(old, expenseType={'code': 'MILEG'})], [old])
+    assert '읽지 못했습니다' in m.leftover_doubt([dict(old, transactionAmount=None)], [old])
+    assert '읽어 보지 못한' in m.leftover_doubt([old], [old, other], unread=1)
+    assert '읽어 보지 못한' in m.leftover_doubt([old], [old] + [other] * m.LEFTOVER_SCAN)
+    assert '또 있습니다' in m.leftover_doubt([old], [old, dict(old, expenseId='H2')])
+    # 실측한 기존 경비의 코멘트 칸: {'__typename': 'StringValue', 'stringValue': ...} (키 순서는 문서마다 다르다)
+    for value in ({'__typename': 'StringValue', 'stringValue': m.MARK}, {'stringValue': m.MARK, '__typename': 'StringValue'},
+                  {'isValid': None, 'stringValue': m.MARK}, m.MARK):
+        assert m.comment_of([{'id': 'other', 'value': 'x'}, {'id': 'comment', 'value': value}]) == m.MARK
+    assert m.comment_of([{'id': 'comment', 'value': None}]) is None and m.comment_of([]) is None
 
 
 def test_submitted_report_is_never_written(monkeypatch):

@@ -21,6 +21,9 @@ GetNewExpenseEntry · SaveNewExpenseEntry)를 쓴다. 2026-12-10 실측에서 �
        안의 것만** 누른다.
        그때 화면이 보내는 삭제 요청도 잡는다. 경비 수가 처음과 같아졌는지 API 로 확인한다.
      - 하나라도 확실하지 않으면 멈추고 손으로 지우는 순서를 콘솔과 결과 파일에 남긴다.
+     - 지난 시험 경비가 **딱 한 건** 남아 있으면(API 로 유형 코드 PCARMILE · 코멘트가 MARK 와 정확히 같음 · 같은
+       날짜·금액의 다른 마일리지가 없음) START 뒤에 같은 목록 체크박스 순서로 그것부터 지우고(`leftover_cleanup`),
+       지워진 것을 API 로 확인한 뒤에만 새로 만든다. 둘 이상이거나 하나라도 확실하지 않으면 지우지 않고 멈춘다.
 
 **API 로는 쓰지 않는다.** 만들기·지우기는 화면의 단추로만 하고, 우리는 화면이 보낸 것을 기록할 뿐이다.
 결과 파일에는 값을 남기지 않는다(`api_survey.shape`). 차량 이름·날짜·금액은 콘솔에만 쓴다.
@@ -39,6 +42,8 @@ from . import console
 
 MARK = 'Auto-Concur 시험용 - 삭제하세요'
 ACTION = '마일리지 시험 경비 만들기·지우기'
+TEST_TYPE_CODE = 'PCARMILE'   # 지난 시험 경비를 스스로 지울 때는 유형 코드가 정확히 이것일 때만(실측)
+LEFTOVER_SCAN = 20            # 코멘트를 읽어 보는 마일리지 경비 수. 더 많으면 스스로 지우지 않는다
 TEST_ORIGIN, TEST_DESTINATION, TEST_DISTANCE, TEST_PASSENGERS = 'TEST A', 'TEST B', 1, 1
 
 # 이 계정은 영어 화면이다(2026-12-10: 'Personal Car Mileage'). 한글 화면 이름도 둔다.
@@ -404,9 +409,10 @@ def match_vehicle(name: str | None, options: list[dict]) -> tuple[dict | None, s
 def comment_of(fields) -> str | None:
     one = next((f for f in fields or [] if isinstance(f, dict) and f.get('id') == 'comment'), None)
     value = (one or {}).get('value')
-    if isinstance(value, dict):
-        text = next((v for k, v in value.items() if k != '__typename' and isinstance(v, str)), None)
-        return text
+    if isinstance(value, dict):  # 실측: {'__typename': 'StringValue', 'stringValue': ...}
+        if isinstance(value.get('stringValue'), str):
+            return value['stringValue']
+        return next((v for k, v in value.items() if k != '__typename' and isinstance(v, str)), None)
     return value if isinstance(value, str) else None
 
 
@@ -678,21 +684,62 @@ def plan(survey, ro: dict) -> dict:
     out = {'vehicle_from': origin, 'vehicle_options': len(options), 'vehicle_match': why}
     if option is None:
         return dict(out, ready=False, reason='차량을 하나로 정하지 못했습니다: ' + why)
-    leftovers = []
-    for e in [x for x in survey.entries if not x.get('parentExpenseId') and is_mileage(x)][:20]:
+    mileage = [x for x in survey.entries if not x.get('parentExpenseId') and is_mileage(x)]
+    leftovers, unread = [], 0
+    for e in mileage[:LEFTOVER_SCAN]:
         fields = survey.entry_form(e)
-        if isinstance(fields, list) and comment_of(fields) == MARK:
+        if not isinstance(fields, list):
+            unread += 1
+        elif comment_of(fields) == MARK:
             leftovers.append(e)
-    if leftovers:
-        _steps('지난 시험 경비가 남아 있어 새로 만들지 않습니다:', LEFTOVER_STEPS)
-        return dict(out, ready=False, reason=f'지난 시험 경비가 {len(leftovers)}건 남아 있습니다',
-                    manual_steps=list(LEFTOVER_STEPS))
-    return dict(out, ready=True, vehicle=str(option.get('value') or name), vehicle_option_id=option.get('id'))
+    out['leftover_cleanup'] = {'found': len(leftovers), 'deleted': False}
+    ready = dict(out, ready=True, vehicle=str(option.get('value') or name), vehicle_option_id=option.get('id'))
+    if not leftovers:
+        return ready
+    doubt = leftover_doubt(leftovers, mileage, unread)
+    if doubt is None:  # 한 건이고 우리 것이 확실하다: START 뒤에 그것부터 지운다
+        return dict(ready, leftover=leftovers[0], leftover_types=_type_names(leftovers[0], ro))
+    out['leftover_cleanup']['not_attempted'] = doubt
+    _steps('지난 시험 경비가 남아 있어 새로 만들지 않습니다:', LEFTOVER_STEPS)
+    return dict(out, ready=False, reason=f'지난 시험 경비가 {len(leftovers)}건 남아 있습니다',
+                manual_steps=list(LEFTOVER_STEPS))
+
+
+def _same_day_amount(a: dict, b: dict) -> bool:
+    return (str(a.get('transactionDate') or '')[:10] == str(b.get('transactionDate') or '')[:10]
+            and _amount_texts(a.get('transactionAmount')) == _amount_texts(b.get('transactionAmount')))
+
+
+def leftover_doubt(leftovers: list, mileage: list, unread: int = 0) -> str | None:
+    """남은 시험 경비를 스스로 지워도 될 만큼 확실한가. 확실하면 None, 아니면 사유(값 없이).
+
+    한 건뿐이고, 유형 코드가 PCARMILE 이고, 날짜·금액을 읽었고, 마일리지 경비를 전부 읽어 봤고, 같은 날짜·금액의
+    다른 마일리지 경비가 없을 때만(목록의 체크박스 라벨은 유형·금액·날짜뿐이라 그 셋이 같으면 가를 수 없다).
+    """
+    if len(leftovers) != 1:
+        return f'{len(leftovers)}건입니다(한 건일 때만 스스로 지웁니다)'
+    e = leftovers[0]
+    if (e.get('expenseType') or {}).get('code') != TEST_TYPE_CODE:
+        return f'유형 코드가 {TEST_TYPE_CODE} 가 아닙니다'
+    if not e.get('expenseId') or not _amount_texts(e.get('transactionAmount')) or not str(e.get('transactionDate') or '')[:10]:
+        return '그 경비의 ID·날짜·금액을 읽지 못했습니다'
+    if unread or len(mileage) > LEFTOVER_SCAN:
+        return '코멘트를 읽어 보지 못한 마일리지 경비가 있습니다'
+    if sum(_same_day_amount(e, x) for x in mileage) != 1:
+        return '날짜와 금액이 같은 마일리지 경비가 또 있습니다'
+    return None
 
 
 def confirmation_text(p: dict, today: date) -> str:
+    first = []
+    if p.get('leftover'):
+        e = p['leftover']
+        what = ' · '.join([str(e.get('transactionDate') or '')[:10]] + _amount_texts(e.get('transactionAmount')))
+        first = [f"  0. 먼저 지난 시험 경비 한 건(코멘트 '{MARK}', {what})을 리포트 목록에서 그 줄 하나만 체크해 "
+                 '화면의 삭제 단추로 지웁니다',
+                 '     (지워진 것을 API 로 확인하지 못하면 새로 만들지 않고 멈춥니다)']
     return '\n'.join([
-        '', '[마일리지 시험] START 를 치면 아래를 화면으로 Concur 에 실제로 만들고, 확인한 뒤 바로 지웁니다.',
+        '', '[마일리지 시험] START 를 치면 아래를 화면으로 Concur 에 실제로 만들고, 확인한 뒤 바로 지웁니다.', *first,
         f"  1. 마일리지 경비 한 건 만들기: 차량 '{p['vehicle']}', {today.isoformat()}, "
         f'{TEST_ORIGIN} → {TEST_DESTINATION}, {TEST_DISTANCE} km, 탑승자 {TEST_PASSENGERS}명, 코멘트 \'{MARK}\'',
         '     (금액은 Concur 가 요율로 계산합니다. 저장할 때 화면이 보내는 요청을 기록합니다)',
@@ -770,6 +817,118 @@ def fill_form(survey, vehicle: str, today: date) -> list:
     return done
 
 
+def _delete_listed(survey, out: dict, q: dict, mark, phases=('open_created', 'delete')) -> None:
+    """리포트 목록에서 q(유형 이름·금액 글자·날짜)에 맞는 체크박스 **하나만** 체크하고 목록의 삭제 단추로 지운다.
+
+    시험 경비를 지울 때와 지난 시험 경비를 치울 때 같은 순서다. 하나라도 확실하지 않으면 Stop. 지워졌는지는
+    부르는 쪽이 API 로 확인한다. mark(단계, 요청을 가를 phase) 로 어디까지 갔는지 알린다.
+    """
+    page = survey.page
+    mark('지우기 준비', phases[0])
+    page.goto(survey.report_url, wait_until='domcontentloaded')  # 지우기는 리포트 목록에서 한다(아홉 번째 실측)
+    survey._until(20, lambda: (survey._js(ROW_PICK_JS, q) or {}).get('selector'))
+    _quiet(survey, 10, calm=2)
+    row = survey._js(ROW_PICK_JS, q) or {}
+    out['delete_row'] = {k: v for k, v in row.items() if k != 'selector'}  # 수와 참/거짓뿐
+    if not row.get('selector'):
+        raise Stop('리포트 목록에서 시험 경비의 체크박스를 하나로 정하지 못했습니다'
+                   f"(표 {row.get('tables')}개, 체크박스 {row.get('checkboxes')}개, 유형 {row.get('type_match')} · "
+                   f"금액 {row.get('amount_match')} · 날짜 {row.get('date_match')}개가 맞고 모두 맞는 것 "
+                   f"{row.get('matching')}개, 이미 체크된 것 {row.get('checked_before')}개) - 아무것도 체크하지 않았습니다")
+    mark('줄 체크')
+    page.click(row['selector'])
+    if not survey._until(10, lambda: (survey._js(ROW_CHECKED_JS) or {}).get('ok')):
+        raise Stop(f'시험 경비 줄 하나만 체크됐는지 확인하지 못했습니다({survey._js(ROW_CHECKED_JS)}) - 지우지 않았습니다')
+    button = survey._until(10, lambda: (survey._js(DELETE_BUTTON_JS) or {}).get('selector'))
+    if not button:
+        raise Stop('줄을 체크했지만 지우기 단추(delete-expense)를 하나로 찾지 못했습니다'
+                   f"({(survey._js(DELETE_BUTTON_JS) or {}).get('count')}개) - 누르지 않았습니다")
+    if not (survey._js(ROW_CHECKED_JS) or {}).get('ok'):  # 누르기 직전에 한 번 더
+        raise Stop('누르기 직전에 체크된 줄이 시험 경비 하나가 아니었습니다 - 지우지 않았습니다')
+    survey._js(MARK_OLD_DIALOGS_JS)
+    mark('지우기', phases[1])
+    page.click(button)
+    confirm = survey._until(10, lambda: survey._js(CONFIRM_JS))
+    if not confirm:
+        out['confirm_screen'] = survey._js(s.SCREEN_DUMP_JS)
+        page.keyboard.press('Escape')  # 확인되지 않은 창은 닫는다. 아무것도 누르지 않는다
+        raise Stop('삭제 확인 창을 확인하지 못해 확인 단추를 누르지 않았습니다')
+    again = survey._js(CONFIRM_JS)  # 누르기 직전에 한 번 더
+    if not again or again.get('selector') != confirm.get('selector'):
+        page.keyboard.press('Escape')
+        raise Stop('삭제 확인 창이 바뀌어 확인 단추를 누르지 않았습니다')
+    out['confirm_dialog'] = {'title': again.get('title'), 'button': again.get('button')}
+    out['pressed_delete'] = True
+    page.click(again['selector'])
+    _quiet(survey, 20)
+
+
+def cleanup_leftover(survey, p: dict) -> dict:
+    """지난 시험 경비 한 건(plan 이 확실하다고 본 것)을 목록의 체크박스 → 삭제 단추로 지운다. 값은 남기지 않는다.
+
+    누르기 전에 API 로 다시 읽어 여전히 우리 것인지(유형 코드·코멘트·같은 날짜·금액의 다른 마일리지 없음) 본다.
+    지운 뒤에는 그 한 건만 사라졌는지 API 로 확인한다. 어디서든 확실하지 않으면 지우지 않고 멈춘다.
+    """
+    eid = (p.get('leftover') or {}).get('expenseId')
+    out = {'found': 1, 'deleted': False, 'pressed_delete': False}
+    survey.known['leftoverExpenseId'] = eid
+    step = '지난 시험 경비 다시 확인'
+
+    def mark(name, phase=None):
+        nonlocal step
+        step = name
+        if phase:
+            survey.phase = phase
+    survey.start_capture()
+    try:
+        rows = survey.load_entries()
+        before = {e.get('expenseId') for e in rows if e.get('expenseId')}
+        entry = next((e for e in rows if eid and e.get('expenseId') == eid), None)
+        if entry is None:
+            raise Stop('지난 시험 경비가 목록 API 에 보이지 않습니다 - 아무것도 지우지 않았습니다')
+        mileage = [x for x in rows if not x.get('parentExpenseId') and is_mileage(x)]
+        marked = 0
+        for x in mileage[:LEFTOVER_SCAN]:  # 저장해 둔 답이 아니라 지금 다시 읽는다
+            fields = survey.entry_form(x, False)
+            if not isinstance(fields, list):
+                raise Stop('마일리지 경비의 코멘트를 다시 읽지 못했습니다 - 아무것도 지우지 않았습니다')
+            if comment_of(fields) == MARK:
+                marked += 1
+                if x.get('expenseId') != eid:
+                    raise Stop('시험 표시가 붙은 경비가 달라졌습니다 - 아무것도 지우지 않았습니다')
+        if marked != 1:
+            raise Stop('그 경비의 코멘트가 시험 표시와 같은지 다시 확인하지 못했습니다 - 아무것도 지우지 않았습니다')
+        doubt = leftover_doubt([entry], mileage)
+        if doubt:
+            raise Stop(f'지난 시험 경비를 스스로 지울 만큼 확실하지 않습니다: {doubt} - 아무것도 지우지 않았습니다')
+        q = {'date': str(entry.get('transactionDate'))[:10], 'amounts': _amount_texts(entry.get('transactionAmount')),
+             'types': _type_names(entry, {'type_item': None})}
+        q['types'] += [n for n in p.get('leftover_types') or [] if n not in q['types']]
+        _delete_listed(survey, out, q, mark, ('cleanup_open', 'cleanup_delete'))
+        mark('지운 뒤 확인', 'cleanup_after')
+        want = before - {eid}
+        final = _wait_ids(survey, lambda ids: ids == want)
+        out['count_before'], out['count_after'] = len(before), None if final is None else len(final)
+        if final is None or eid in final:
+            raise Stop('지운 뒤에도 지난 시험 경비가 목록 API 에 남아 있습니다(또는 읽지 못했습니다)')
+        if final != want:
+            raise Stop('지운 뒤 다른 경비의 수가 처음과 같지 않습니다')
+        out['deleted'] = True
+        _say('지난 시험 경비를 지웠습니다. 다른 경비는 그대로입니다.')
+    except Stop as why:
+        out.update(stopped=str(why), failed_at=step)
+    except Exception as exc:  # 화면 오류 문구에는 값이 섞일 수 있다. 종류와 단계만 남긴다
+        out.update(stopped=type(exc).__name__ + ': ' + s._clean_error((str(exc).splitlines() or [''])[0]),
+                   failed_at=step)
+    finally:
+        out['calls'] = survey.stop_capture()
+    out['calls_by_phase'] = _by_phase(out['calls'])
+    out['delete_requests'] = _delete_keys(out['calls'], ('cleanup_delete', 'cleanup_after'))
+    if out.get('stopped'):
+        _say(f"지난 시험 경비 지우기가 '{out['failed_at']}' 단계에서 멈췄습니다: {out['stopped']}")
+    return out
+
+
 def create_and_delete(survey, p: dict, today: date) -> dict:
     """화면으로 시험 경비 한 건을 만들고 지운다. 그동안 화면이 보낸 요청을 남긴다."""
     page = survey.page
@@ -781,6 +940,12 @@ def create_and_delete(survey, p: dict, today: date) -> dict:
     out['count_before'] = len(before)
     page.goto(survey.report_url, wait_until='domcontentloaded')
     step = '새 마일리지 폼 열기'
+
+    def mark(name, phase=None):
+        nonlocal step
+        step = name
+        if phase:
+            survey.phase = phase
     survey.start_capture()
     try:
         open_new_form(survey, out)
@@ -822,46 +987,10 @@ def create_and_delete(survey, p: dict, today: date) -> dict:
                    new_entry=s.shape(entry, survey.known),
                    new_form=[survey._field(f) for f in fields])
         _say('시험 경비를 만들었습니다. 이제 지웁니다.')
-        step, survey.phase = '지우기 준비', 'open_created'
-        page.goto(survey.report_url, wait_until='domcontentloaded')  # 지우기는 리포트 목록에서 한다(아홉 번째 실측)
         q = {'date': str(entry.get('transactionDate') or today.isoformat())[:10],
              'amounts': _amount_texts(entry.get('transactionAmount')), 'types': _type_names(entry, out)}
-        survey._until(20, lambda: (survey._js(ROW_PICK_JS, q) or {}).get('selector'))
-        _quiet(survey, 10, calm=2)
-        row = survey._js(ROW_PICK_JS, q) or {}
-        out['delete_row'] = {k: v for k, v in row.items() if k != 'selector'}  # 수와 참/거짓뿐
-        if not row.get('selector'):
-            raise Stop('리포트 목록에서 시험 경비의 체크박스를 하나로 정하지 못했습니다'
-                       f"(표 {row.get('tables')}개, 체크박스 {row.get('checkboxes')}개, 유형 {row.get('type_match')} · "
-                       f"금액 {row.get('amount_match')} · 날짜 {row.get('date_match')}개가 맞고 모두 맞는 것 "
-                       f"{row.get('matching')}개, 이미 체크된 것 {row.get('checked_before')}개) - 아무것도 체크하지 않았습니다")
-        step = '줄 체크'
-        page.click(row['selector'])
-        if not survey._until(10, lambda: (survey._js(ROW_CHECKED_JS) or {}).get('ok')):
-            raise Stop(f'시험 경비 줄 하나만 체크됐는지 확인하지 못했습니다({survey._js(ROW_CHECKED_JS)}) - 지우지 않았습니다')
-        button = survey._until(10, lambda: (survey._js(DELETE_BUTTON_JS) or {}).get('selector'))
-        if not button:
-            raise Stop('줄을 체크했지만 지우기 단추(delete-expense)를 하나로 찾지 못했습니다'
-                       f"({(survey._js(DELETE_BUTTON_JS) or {}).get('count')}개) - 누르지 않았습니다")
-        if not (survey._js(ROW_CHECKED_JS) or {}).get('ok'):  # 누르기 직전에 한 번 더
-            raise Stop('누르기 직전에 체크된 줄이 시험 경비 하나가 아니었습니다 - 지우지 않았습니다')
-        survey._js(MARK_OLD_DIALOGS_JS)
-        step, survey.phase = '지우기', 'delete'
-        page.click(button)
-        confirm = survey._until(10, lambda: survey._js(CONFIRM_JS))
-        if not confirm:
-            out['confirm_screen'] = survey._js(s.SCREEN_DUMP_JS)
-            page.keyboard.press('Escape')  # 확인되지 않은 창은 닫는다. 아무것도 누르지 않는다
-            raise Stop('삭제 확인 창을 확인하지 못해 확인 단추를 누르지 않았습니다')
-        again = survey._js(CONFIRM_JS)  # 누르기 직전에 한 번 더
-        if not again or again.get('selector') != confirm.get('selector'):
-            page.keyboard.press('Escape')
-            raise Stop('삭제 확인 창이 바뀌어 확인 단추를 누르지 않았습니다')
-        out['confirm_dialog'] = {'title': again.get('title'), 'button': again.get('button')}
-        out['pressed_delete'] = True
-        page.click(again['selector'])
-        _quiet(survey, 20)
-        step, survey.phase = '지운 뒤 확인', 'after_delete'
+        _delete_listed(survey, out, q, mark)
+        mark('지운 뒤 확인', 'after_delete')
         final = _wait_ids(survey, lambda ids: ids == before)
         out['count_after'] = None if final is None else len(final)
         if final is None or new_id in final:
@@ -909,7 +1038,8 @@ def run(survey) -> dict:
         out['existing_entry'] = {'error': type(exc).__name__ + ': ' + s._clean_error(exc)}
     ro = out['read_only'] = read_only(survey)
     p = plan(survey, ro)
-    out['test'] = {k: v for k, v in p.items() if k not in ('vehicle', 'vehicle_option_id')}
+    hidden = ('vehicle', 'vehicle_option_id', 'leftover', 'leftover_types')
+    out['test'] = {k: v for k, v in p.items() if k not in hidden}
     if not p.get('ready'):
         out['test']['skipped'] = p['reason']
         _say('마일리지 시험은 하지 않습니다: ' + p['reason'])
@@ -925,5 +1055,12 @@ def run(survey) -> dict:
     if not out['test']['confirmed']:
         _say('마일리지 시험 경비를 만들지 않았습니다.')
         return out
+    if p.get('leftover'):
+        clean = out['test']['leftover_cleanup'] = cleanup_leftover(survey, p)
+        if not clean['deleted']:  # 지금까지처럼 멈춘다: 새로 만들지 않는다
+            out['test'].update(skipped='지난 시험 경비를 지우지 못해 새로 만들지 않았습니다',
+                               manual_steps=list(LEFTOVER_STEPS))
+            _steps('지난 시험 경비가 남아 있어 새로 만들지 않습니다:', LEFTOVER_STEPS)
+            return out
     out['test'].update(create_and_delete(survey, p, today))
     return out

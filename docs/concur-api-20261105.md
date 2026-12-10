@@ -878,3 +878,43 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
   진단 `unlinked_lists`(role·tag·줄 수·자리·훅·검색창 밑인지, 줄마다 메일/이름이 맞는지 참·거짓만)와
   `unlinked_verdict` 가 남는다.
   - **GetAttendeeTypes:** `forEmpKey` 가 null 이어도 빈 값이어도 10건이 온다. `userId` 를 넣으면 null(데이터 없음)이다.
+- **2026-12-10 아홉~열한 번째 조사(survey9~11) - 화면이 실제로 보낸 쓰기 셋.** 값은 남기지 않았다(꼴과 키뿐).
+  - **마일리지 만들기 = `SaveNewExpenseEntry`** (아홉 번째에서 잡았다, 문서 10342자 →
+    `src/concur_mileage_save_document.py` 에 그대로). 한 문서에 쓰기 둘:
+    `createExpense(dataContext: {reportId, fields, taxFields, expenseListDetailFormId, attendees}, userContext:
+    {userId, contextType})` 와 `CDS_addRecentExpenseTypes`(최근 경비유형 기록). 변수는 `attendees`·`contextRole`·
+    `expenseListDetailFormId`·`expenseTypeId`·`fields`·`policyId`·`reportId`·`shouldIncludeRpeKey`·
+    `showAttendeeField`·`taxFields`·`userId`. `@skip` 이 없어 사전검증은 못 한다.
+    - `fields` 의 입력 키는 **31개**다(`concur_graphql.MILEAGE_FIELD_KEYS`, `create_mileage` 가 이 집합과 다르면
+      보내지 않는다): `expenseTypeId` `transactionDate` `countryCode` `startLocation` `endLocation`
+      `taxRateLocation` `paymentTypeId` `exchangeRate` `isExpensePartOfTravelAllowance` `receiptTypeId` `comment`
+      `custom13` `custom14` `isMarkedAsHigherRate` `routeId` `vehicleId` `odometerStart` `odometerEnd`
+      `personalDistance` `totalDistance` `passengerCount` `hasTrailerAttached` `hasCaravanAttached`
+      `hasPublicCharging` `hasMobileCanteenOrHeavyLoadAttached` `hasMachinery` `hasDogIncluded`
+      `hasForestOrConstructionSiteRoadInRoute` `hasForestRoadInRoute` `transactionAmount` `receiptImageId`.
+      폼의 칸 ID(`carKey`/`fromLocation`/`toLocation`/`businessDistance`)와 입력 키(`vehicleId`/`startLocation`/
+      `endLocation`/`totalDistance`)는 이름이 다르다.
+    - 저장 뒤 화면은 `AddMultipleRecentLists`(`hasLocationToSave`·`hasMruToSave`·`locationId`·`mruInput`)와
+      `FindMatchingAvailableExpenses`(`contextRole`·`expenseId`·`reportId`·`userId`)를 더 보낸다. **우리는 보내지
+      않는다**(최근 목록 기록과 카드 내역 맞추기라 경비 자체와 무관하다).
+    - **새 경비 폼(`GetNewExpenseEntry`)의 PCARMILE 응답**에는 `backendMileageConfigs.Car_GetCarConfigs` 가 있고 그 안에
+      차량마다 `CarDetail[]`(`CarKey`, `DistanceToDate`, `VehicleId` …)이 온다. `CarKey` 가 `carKey` 선택지 id 와
+      같고, `odometerStart` 는 고른 차량의 `DistanceToDate` 에서 온다.
+  - **리포트 목록에서 지우기는 줄을 체크해야 된다.** 저장하면 화면은 경비 상세가 아니라 리포트 목록으로 돌아오고,
+    지우기 단추(`delete-expense`)는 목록 도구줄에 있으며 체크된 줄이 있어야 쓸 수 있다. 줄은 행 틀(role=row/tr)로는
+    잡히지 않고 **체크박스의 접근 라벨**로 안다: `경비, <유형 이름>, KRW <천 단위 쉼표 금액>, 날짜, <ISO 날짜> 선택`.
+    모두 선택은 `exp-chk-all-entries` 훅이다(고르지 않는다). 조사는 유형 이름·금액·날짜가 모두 맞는 체크박스가 딱
+    하나일 때만 그것 하나를 체크하고 `delete-expense` 를 한 번 누른 뒤, 확인된 삭제 확인 창에서 한 번 확인하고
+    API 로 사라졌는지 본다. **지우기 요청의 이름·변수는 아직 못 잡았다** - 열한 번째는 지난 시험 경비 한 건이
+    남아 있어 시험을 건너뛰었다. 그래서 이제 그런 한 건(유형 코드 `PCARMILE` + 코멘트가 시험 표시와 정확히 같음 +
+    같은 날짜·금액의 다른 마일리지 없음)은 START 뒤에 같은 순서로 먼저 지우고 `mileage.test.leftover_cleanup`
+    (`found`·`deleted`·`delete_row`·`delete_requests`)에 남긴 뒤 만들기→지우기를 이어 간다. 둘 이상이거나 하나라도
+    확실하지 않으면 지금처럼 멈추고 손으로 지우는 순서를 알려 준다.
+  - **참석자 검색 결과 목록.** 검색창과 aria 로 이어지지 않은 `ul[role=listbox]` 가 전체 화면 오버레이 안, 입력칸
+    약 12px 아래에 그려진다. 한 사람을 고르면 화면은 구형 라우터 `Attendee.GetAttendeeData(33글자 키, 8글자 이하
+    문자열, "", empKey)` 를 부른다(자리 인자 4개, 응답은 33글자 이상 문자열 4개짜리 목록).
+  - **참석자 저장 = GraphQL `SaveExpenseAttendees`** (열한 번째에서 화면이 보낸 것을 처음 잡았다) →
+    `employee.saveAttendeesLegacy(params: {reportId, entryId, attendees: [{atnKey, atnTypeCode, versionNumber,
+    instanceCount, transactionAmount}]})`. **목록을 통째로 교체한다** - 빼기는 `attendees: []` 를 보낸다. 저장 뒤
+    화면은 `GetExistingExpenseEntry` 를 다시 읽는다. `attendeeCount` 0 → 1 → 0 을 실제 화면에서 확인했다(넣고
+    되돌림). 우리 문서(`concur_graphql.SAVE_ATTENDEES`)의 다섯 필드와 같다.
