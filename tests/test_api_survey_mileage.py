@@ -258,7 +258,7 @@ def test_start_creates_one_test_expense_records_the_save_and_deletes_it(monkeypa
 
 @pytest.mark.parametrize('options, vehicles, word', [
     (VEHICLES + [{'id': '33', 'value': '12가3456'}], ('12가3456',), '2개와 맞습니다'),   # 같은 이름의 선택지가 둘
-    (VEHICLES, ('12가3456', '34나5678'), '2대라'),                                     # 기본 차량을 정할 수 없다
+    (VEHICLES, ('99다0000', '88라1111'), '하나와만 맞는 것이 없습니다'),                # 등록 차량 둘 다 안 맞는다
     (VEHICLES, ('99다0000',), '0개와 맞습니다'),
 ])
 def test_ambiguous_vehicle_refuses_without_asking(monkeypatch, options, vehicles, word):
@@ -274,6 +274,66 @@ def test_explicit_default_vehicle_is_used(monkeypatch):
     monkeypatch.setattr(console, 'confirm_action', lambda message, action: False)
     out = m.run(survey_of(page, {'mileage_default_vehicle': '34나5678'}))
     assert out['test']['vehicle_match'] == '선택지와 유일하게 맞음' and out['test']['confirmed'] is False
+
+
+def test_two_registered_vehicles_take_the_first_unique_match(monkeypatch):
+    # 여덟 번째 실측: 등록 차량 2대, 설정 없음 -> 거절하지 말고 파일 순서로 첫 번째로 하나에 맞는 것을 쓴다
+    page = Concur(monkeypatch, vehicles=('12가3456', '34나5678'))
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: False)
+    test = m.run(survey_of(page))['test']
+    assert test['ready'] is True and test['confirmed'] is False
+    assert test['vehicle_from'] == '등록 차량 2대 중 첫 번째로 선택지 하나에 맞는 것(1번째)'
+    assert '12가3456' not in json.dumps(test, ensure_ascii=False)
+
+
+def _registered(monkeypatch, *names):
+    monkeypatch.setattr(m, 'registered_vehicles', lambda: list(names))
+
+
+def test_choose_vehicle_explicit_setting_wins(monkeypatch):
+    _registered(monkeypatch, '12가3456', '34나5678')
+    option, name, origin, why = m.choose_vehicle({'mileage_default_vehicle': '34나5678'}, VEHICLES)
+    assert option == {'id': '22', 'value': '34나5678'} and name == '34나5678'
+    assert origin == '설정(mileage_default_vehicle)' and why == '선택지와 유일하게 맞음'
+
+
+def test_choose_vehicle_explicit_setting_that_does_not_match_still_refuses(monkeypatch):
+    _registered(monkeypatch, '12가3456')
+    option, _, origin, why = m.choose_vehicle({'mileage_default_vehicle': '99다0000'}, VEHICLES)
+    assert option is None and origin == '설정(mileage_default_vehicle)' and '0개와 맞습니다' in why
+
+
+def test_choose_vehicle_two_registered_first_matches(monkeypatch):
+    _registered(monkeypatch, '12가3456', '34나5678')
+    option, name, origin, _ = m.choose_vehicle({}, VEHICLES)
+    assert option['id'] == '11' and name == '12가3456' and '(1번째)' in origin and '12가3456' not in origin
+
+
+def test_choose_vehicle_first_ambiguous_second_unique(monkeypatch):
+    _registered(monkeypatch, '12가3456', '34나5678')
+    options = VEHICLES + [{'id': '33', 'value': '12가3456'}]          # 첫 차량은 선택지 둘과 맞는다
+    option, name, origin, _ = m.choose_vehicle({}, options)
+    assert option['id'] == '22' and name == '34나5678' and '(2번째)' in origin
+
+
+def test_choose_vehicle_none_unique_refuses(monkeypatch):
+    _registered(monkeypatch, '12가3456', '99다0000')
+    options = VEHICLES + [{'id': '33', 'value': '12가3456'}]
+    option, name, origin, why = m.choose_vehicle({}, options)
+    assert option is None and name is None and origin == '등록된 차량 2대'
+    assert '하나와만 맞는 것이 없습니다' in why and '1번째' in why and '2번째' in why
+    assert '12가3456' not in why and '99다0000' not in why
+
+
+def test_choose_vehicle_no_registered_or_unreadable_refuses(monkeypatch):
+    _registered(monkeypatch)
+    assert m.choose_vehicle({}, VEHICLES)[0] is None
+
+    def broken():
+        raise ValueError('bad json')
+    monkeypatch.setattr(m, 'registered_vehicles', broken)
+    option, _, _, why = m.choose_vehicle({}, VEHICLES)
+    assert option is None and '읽지 못했습니다' in why
 
 
 def test_delete_is_not_confirmed_outside_a_verified_dialog(monkeypatch, capsys):

@@ -300,18 +300,35 @@ def registered_vehicles() -> list[str]:
     return [r['vehicle'] for r in vehicles_store().rows]
 
 
-def default_vehicle(cfg: dict) -> tuple[str | None, str]:
-    """(설정의 기본 차량 이름, 어디서 왔나). 정할 수 없으면 (None, 사유)."""
+def choose_vehicle(cfg: dict, options: list[dict]) -> tuple[dict | None, str | None, str, str]:
+    """시험에 쓸 차량을 정해진 규칙으로 고른다: (선택지, 이름, 어떤 규칙으로, 맞춤 결과). 못 고르면 선택지 None.
+
+    시험 경비는 만들고 바로 지우므로 묻지 않고 정한다. 설정(mileage_default_vehicle)이 있으면 그것만 본다.
+    없으면 등록 차량을 파일 순서대로 보며 폼의 차량 선택지 **하나와만** 맞는 첫 차량을 쓴다.
+    기록에는 이름 대신 몇 번째인지만 남긴다.
+    """
     explicit = str(cfg.get('mileage_default_vehicle') or '').strip()
     if explicit:
-        return explicit, '설정(mileage_default_vehicle)'
+        option, why = match_vehicle(explicit, options)
+        return option, explicit, '설정(mileage_default_vehicle)', why
     try:
-        names = registered_vehicles()
+        names = [n for n in (str(x or '').strip() for x in registered_vehicles()) if n]
     except (ValueError, OSError) as exc:
-        return None, '차량 목록(mileage-vehicles.json)을 읽지 못했습니다: ' + s._clean_error(exc)
-    if len(names) == 1:
-        return names[0], '등록된 차량이 하나'
-    return None, f'등록된 차량이 {len(names)}대라 기본 차량을 하나로 정할 수 없습니다'
+        why = '차량 목록(mileage-vehicles.json)을 읽지 못했습니다: ' + s._clean_error(exc)
+        return None, None, why, why
+    if not names:
+        return None, None, '등록된 차량이 없습니다', '등록된 차량이 없습니다'
+    reasons = []
+    for index, name in enumerate(names, 1):
+        option, why = match_vehicle(name, options)
+        if option is not None:
+            origin = ('등록된 차량이 하나' if len(names) == 1 else
+                      f'등록 차량 {len(names)}대 중 첫 번째로 선택지 하나에 맞는 것({index}번째)')
+            return option, name, origin, why
+        reasons.append(f'{index}번째: {why}')
+    origin = f'등록된 차량 {len(names)}대'
+    return None, None, origin, (f'등록된 차량 {len(names)}대 가운데 차량 선택지 하나와만 맞는 것이 없습니다('
+                                + '; '.join(reasons) + ')')
 
 
 def vehicle_options(fields) -> list[dict]:
@@ -569,9 +586,8 @@ def plan(survey, ro: dict) -> dict:
         return {'ready': False, 'reason': '읽기 단계에서 경비 수가 바뀌었습니다'}
     if ro.get('writes_seen'):
         return {'ready': False, 'reason': '읽기 단계에서 화면이 쓰기 요청을 보냈습니다: ' + ', '.join(ro['writes_seen'])}
-    name, origin = default_vehicle(survey.cfg)
     options = vehicle_options(getattr(survey, '_new_form', None)) or vehicle_options(getattr(survey, '_existing_form', None))
-    option, why = match_vehicle(name, options) if name else (None, origin)
+    option, name, origin, why = choose_vehicle(survey.cfg, options)
     out = {'vehicle_from': origin, 'vehicle_options': len(options), 'vehicle_match': why}
     if option is None:
         return dict(out, ready=False, reason='차량을 하나로 정하지 못했습니다: ' + why)
