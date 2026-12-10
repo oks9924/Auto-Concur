@@ -1,5 +1,5 @@
 """C단계 API 우선 드라이버. Concur 에 접속하지 않는다 - GraphQL 호출을 가짜로 바꾼다."""
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -190,6 +190,13 @@ def test_attendees_put_by_screen_are_checked_on_screen(api, monkeypatch):
     assert driver.verify_edit(plan) is True and state.screen[-1] == 'verify'
 
 
+def stay(checkin, checkout, amounts):
+    """gq.lodging_state 가 돌려주는 모양."""
+    return {'checkin': checkin, 'checkout': checkout,
+            'items': [{'amount': a, 'date': checkin + timedelta(days=i), 'type_code': 'LODNG'}
+                      for i, a in enumerate(amounts)]}
+
+
 def lodging_api(state, monkeypatch):
     monkeypatch.setattr(gq, 'lodging_fields', lambda page, eid, ci, co, loc, ch: {
         'hotelCheckinDate': ci.isoformat(), 'hotelCheckoutDate': co.isoformat(),
@@ -199,8 +206,13 @@ def lodging_api(state, monkeypatch):
     def itemize(page, eid, amounts):
         made.append(amounts)
         state.entries[0].has_itemizations = True
+        if 'hotelCheckinDate' in state.form:                 # 앞 단계에서 저장한 날짜로 Concur 가 자식 행을 만든다
+            state.lodging = stay(date.fromisoformat(state.form['hotelCheckinDate']['stringValue']),
+                                 date.fromisoformat(state.form['hotelCheckoutDate']['stringValue']), amounts)
         return gq.Saved(eid, False, (), ())
     monkeypatch.setattr(gq, 'itemize', itemize)
+    state.lodging = None
+    monkeypatch.setattr(gq, 'lodging_state', lambda page, eid: state.calls.append('lodging_state') or state.lodging)
     monkeypatch.setattr(gq, 'itemized', lambda page, eid: state.entries[0].has_itemizations)
     state.entries[0].has_itemizations = False
     return made
@@ -218,6 +230,123 @@ def test_lodging_all_by_api(api, monkeypatch):
     assert saves[1]['hotelCheckinDate'] == '2026-11-12' and made == [[3200, 3200, 3200]]
     state.form['custom10'] = {'code': '국내', 'id': 'L1', 'listItemValue': '국내'}
     assert driver.verify_edit(plan) is True and state.screen == []
+
+
+CHECKIN, CHECKOUT = date(2026, 11, 12), date(2026, 11, 14)   # 2박
+
+
+def saved_lodging(api, monkeypatch, amount=9601):
+    """유형·코멘트·날짜가 이미 저장된 2박 숙박. 명세(state.lodging)만 시험마다 바꾼다."""
+    driver, state = api
+    lodging_api(state, monkeypatch)
+    state.entries[0].amount, state.entries[0].has_itemizations = amount, True
+    state.form.update(expenseType={'code': 'LODNG', 'id': 'LODNG', 'listItemValue': '숙박비'},
+                      comment={'stringValue': '출장'},
+                      hotelCheckinDate={'dateValue': '2026-11-12'}, hotelCheckoutDate={'dateValue': '2026-11-14'})
+    plan = fx.Plan(row(amount=amount), 'LODNG', '숙박비', comment='출장', lodging=fx.Lodging(CHECKIN, CHECKOUT, '', ''))
+    return driver, state, plan
+
+
+def test_lodging_verify_reads_children_and_dates_by_api(api, monkeypatch):
+    driver, state, plan = saved_lodging(api, monkeypatch)
+    assert fx.nightly_split(9601, 2) == [4801, 4800]
+    state.lodging = stay(CHECKIN, CHECKOUT, [4801, 4800])
+    assert driver.verify_edit(plan) is True and state.screen == []
+    assert state.calls.count('lodging_state') == 1
+    state.lodging = stay(CHECKIN, CHECKOUT, [4800, 4801])           # 순서만 다른 같은 분할
+    assert driver.verify_edit(plan) is True
+
+
+@pytest.mark.parametrize('amounts', [[9601], [3201, 3200, 3200], []])
+def test_lodging_verify_wrong_child_count_is_false(api, monkeypatch, amounts):
+    driver, state, plan = saved_lodging(api, monkeypatch)
+    state.lodging = stay(CHECKIN, CHECKOUT, amounts)
+    assert driver.verify_edit(plan) is False and state.screen == []
+
+
+@pytest.mark.parametrize('amounts', [[4800, 4800], [5000, 4601], [9600, 1]])
+def test_lodging_verify_wrong_split_is_false(api, monkeypatch, amounts):
+    driver, state, plan = saved_lodging(api, monkeypatch)
+    state.lodging = stay(CHECKIN, CHECKOUT, amounts)
+    assert driver.verify_edit(plan) is False
+
+
+@pytest.mark.parametrize('checkin, checkout', [(date(2026, 11, 11), CHECKOUT), (CHECKIN, date(2026, 11, 15))])
+def test_lodging_verify_wrong_dates_is_false(api, monkeypatch, checkin, checkout):
+    driver, state, plan = saved_lodging(api, monkeypatch)
+    state.lodging = stay(checkin, checkout, [4801, 4800])
+    assert driver.verify_edit(plan) is False
+
+
+def test_lodging_verify_unreadable_is_never_true_by_api(api, monkeypatch):
+    """못 읽으면 API 는 '맞다' 고 하지 않는다. 명세가 없으면 반영 전(False), 있으면 화면이 판정한다."""
+    driver, state, plan = saved_lodging(api, monkeypatch)
+    monkeypatch.setattr(DetailDriver, 'verify_edit', lambda self, p: state.screen.append('verify'))   # 화면도 모름 → None
+    state.lodging = None                                             # 상세 질의를 못 읽음, 목록은 '명세 있음'
+    assert driver.verify_edit(plan) is None and state.screen == ['verify']
+    good = stay(CHECKIN, CHECKOUT, [4801, 4800])
+    state.lodging = dict(good, items=[dict(good['items'][0], amount=None), good['items'][1]])   # KRW 아님 등
+    assert driver.verify_edit(plan) is None and state.screen == ['verify', 'verify']
+    state.lodging = dict(good, checkin=None, items=good['items'][:1])   # 못 읽은 것이 있어도 틀린 것이 있으면 False
+    assert driver.verify_edit(plan) is False and len(state.screen) == 2
+
+
+def test_lodging_verify_unreadable_before_apply_does_not_block_apply(api, monkeypatch):
+    """execution 은 반영 전 확인이 None 이면 반영하지 않는다. 명세가 없는 새 숙박은 False 여야 한다."""
+    driver, state, plan = saved_lodging(api, monkeypatch)
+    state.lodging, state.entries[0].has_itemizations = None, False
+    assert driver.verify_edit(plan) is False and state.screen == []
+    state.fail = 'read'                                              # 목록도 못 읽으면 화면으로
+    monkeypatch.setattr(driver, '_same_expense', lambda row: None)
+    assert driver.verify_edit(plan) is True and state.screen == ['verify']
+
+
+def test_lodging_travel_dates_unreadable_rely_on_the_form_dates(api, monkeypatch):
+    driver, state, plan = saved_lodging(api, monkeypatch)
+    state.lodging = dict(stay(CHECKIN, CHECKOUT, [4801, 4800]), checkin=None, checkout=None)
+    assert driver.verify_edit(plan) is True                          # 날짜는 상세 폼 대조가 이미 맞았다
+    state.form['hotelCheckoutDate'] = {'dateValue': '2026-11-15'}
+    assert driver.verify_edit(plan) is False
+
+
+@pytest.mark.parametrize('amounts, shown', [([4800, 4800], '기존 명세(2건)'), ([3201, 3200, 3200], '기존 명세(3건)'),
+                                             ([9601], '기존 명세(1건)')])
+def test_lodging_existing_itemization_that_differs_is_held_before_any_write(api, monkeypatch, amounts, shown):
+    driver, state, plan = saved_lodging(api, monkeypatch)
+    made = lodging_api(state, monkeypatch)
+    state.entries[0].has_itemizations = True
+    state.lodging = stay(CHECKIN, CHECKOUT, amounts)                 # 사람이 다르게 나눠 둔 명세
+    assert driver.verify_edit(plan) is False
+    state.calls.clear()
+    with pytest.raises(ar.AttachError) as held:
+        driver.apply_edit(plan)
+    assert str(held.value) == f'{shown}가 계획(1박 4,801원·4,800원 × 2박)과 다릅니다 - 직접 확인해 주세요'
+    assert made == [] and not [c for c in state.calls if isinstance(c, tuple)] and state.screen == []
+
+
+def test_lodging_existing_itemization_that_matches_is_kept_and_verified(api, monkeypatch):
+    driver, state, plan = saved_lodging(api, monkeypatch)
+    made = lodging_api(state, monkeypatch)
+    state.entries[0].has_itemizations = True
+    state.lodging = stay(CHECKIN, CHECKOUT, [4800, 4801])
+    assert '기존 항목별 명세 유지' in driver.apply_edit(plan) and made == []
+    assert driver.verify_edit(plan) is True and state.screen == []
+
+
+def test_lodging_existing_itemization_unreadable_is_not_held(api, monkeypatch):
+    driver, state, plan = saved_lodging(api, monkeypatch)
+    made = lodging_api(state, monkeypatch)
+    state.entries[0].has_itemizations = True
+    state.lodging = None
+    assert '기존 항목별 명세 유지' in driver.apply_edit(plan) and made == []
+
+
+def test_lodging_verify_without_nights_does_not_read_children(api, monkeypatch):
+    driver, state = api
+    lodging_api(state, monkeypatch)
+    state.form.update(comment={'stringValue': '출장'}, custom10={'code': '국내', 'id': 'L1', 'listItemValue': '국내'})
+    plan = fx.Plan(row(), None, '숙박비', comment='출장', lodging=fx.Lodging(None, None, '국내', ''))
+    assert driver.verify_edit(plan) is True and 'lodging_state' not in state.calls
 
 
 def test_lodging_existing_itemization_is_kept(api, monkeypatch):

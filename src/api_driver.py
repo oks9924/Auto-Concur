@@ -11,7 +11,9 @@
   다시 보내지도, 화면으로 또 하지도 않는다 - 이중 저장이 된다.
 - 첨부는 '방금 올린 이미지 ID가 그 경비에 붙었나' 로 확인한다.
 - 결과 확인도 API다. 참석자는 목록 API의 참석자 수가 이번에 API로 저장한 인원과 같은지,
-  숙박 명세는 '명세 있음' 으로 본다(금액을 읽는 API는 없다 - 없을 때만 우리가 만든다).
+  숙박은 상세 질의(gq.lodging_state)로 명세 자식 행의 수 = 박 수, 금액 = 1박 분할,
+  입실·퇴실일 = 계획인지 본다. 못 읽으면 맞다고 하지 않고 목록의 '명세 있음' 과 화면으로 본다.
+  이미 있는 명세가 계획과 다르면 반영 전에 보류한다(있는 명세는 고쳐 쓰지 않는다).
   숙박비는 유형·코멘트 → 날짜·위치·채널 → 명세를 모두 API로 저장한다.
 - 화면은 API가 보내기 전에 거부할 때의 예비 경로로만 남는다.
 
@@ -200,6 +202,7 @@ class ApiDetailDriver(DetailDriver):
         """
         from .sheet import nightly_split
         eid, lodging = plan.row.expense_id, plan.lodging
+        self._hold_other_itemization(plan)
         done, sent = [], False
         try:
             first = {}
@@ -284,6 +287,48 @@ class ApiDetailDriver(DetailDriver):
                     checks.append(want in {c.strip().casefold() for c in codes | {shown}})
         return checks
 
+    @staticmethod
+    def _lodging_match(plan, state: dict) -> bool | None:
+        """읽은 숙박 상태(gq.lodging_state)가 계획과 같은가. 다르면 False, 금액을 못 읽었으면 None.
+
+        자식 행 수 = 박 수, 금액 = 1박 분할. 금액은 순서 없이 비교한다 - 1원 나머지를 어느 날에
+        얹는지는 Concur 가 돌려주는 순서에 달렸고, 볼 것은 '합이 맞는 그 분할인가' 다.
+        입실·퇴실일은 읽혔을 때만 대조한다(못 읽은 날짜는 상세 폼 대조가 이미 맡았다).
+        """
+        from .sheet import nightly_split
+        lodging = plan.lodging
+        items = state['items']
+        if len(items) != lodging.nights:
+            return False
+        for got, want in ((state['checkin'], lodging.checkin), (state['checkout'], lodging.checkout)):
+            if got is not None and got != want:
+                return False
+        amounts = [one['amount'] for one in items]
+        if plan.row.amount is None or any(a is None for a in amounts):
+            return None
+        return sorted(amounts) == sorted(nightly_split(plan.row.amount, lodging.nights))
+
+    def _hold_other_itemization(self, plan) -> None:
+        """이미 있는 명세가 계획과 다르면 아무것도 보내기 전에 보류한다.
+
+        있는 명세는 유지하고 새로 만들지 않으므로(중복이 된다), 그대로 두면 '반영 → 확인 실패' 가
+        매번 되풀이된다. 사람이 볼 일이다. 못 읽었거나 명세가 없으면 막지 않는다.
+        """
+        from .sheet import nightly_split
+        lodging = plan.lodging
+        if not lodging.nights or plan.row.amount is None:
+            return
+        state = gq.lodging_state(self.page, plan.row.expense_id)
+        if state is None or not state['items']:
+            return
+        amounts = [one['amount'] for one in state['items']]
+        wanted = nightly_split(plan.row.amount, lodging.nights)
+        if len(amounts) == len(wanted) and (any(a is None for a in amounts) or sorted(amounts) == sorted(wanted)):
+            return
+        rate = '·'.join(f'{n:,}원' for n in dict.fromkeys(wanted))
+        raise ar.AttachError(f'기존 명세({len(amounts)}건)가 계획(1박 {rate} × {lodging.nights}박)과 다릅니다'
+                             ' - 직접 확인해 주세요')
+
     def verify_edit(self, plan):
         self._read_only_on = None
         eid = plan.row.expense_id
@@ -299,8 +344,24 @@ class ApiDetailDriver(DetailDriver):
         if any(value is False for value in checks):
             return False  # 아직 반영 전이다
         if plan.lodging is not None and plan.lodging.nights:
-            # 명세 금액은 읽는 API가 없다. 명세가 있는지로 본다 - 없을 때만 우리가 만들었다.
-            checks.append(bool(self._entry(eid).has_itemizations))
+            # 명세 자식 행의 수·금액과 날짜를 상세 질의로 읽어 대조한다(2026-12-10).
+            # 목록의 hasItemizations 는 '있다' 만 알려 줘서 박 수·분할이 틀려도 통과했다.
+            state = gq.lodging_state(self.page, eid)
+            match = None if state is None else self._lodging_match(plan, state)
+            if match is False:
+                return False
+            if match is None:
+                # 못 읽었다. 맞다고 하지 않는다 - 전처럼 목록의 hasItemizations 와 화면으로 본다.
+                # (None 을 그대로 돌려주면 반영 전 확인에서 이 경비가 반영되지 않고 멈춘다.)
+                try:
+                    if self._entry(eid).has_itemizations is False:
+                        return False  # 명세가 없다 → 아직 반영 전
+                except gq.GraphQLError as why:
+                    self._fallback(why)
+                    return super().verify_edit(plan)
+                self._fallback('숙박 명세의 수·금액을 API로 읽지 못했습니다')
+                return super().verify_edit(plan)
+            checks.append(True)
         if plan.attendee:
             if eid in self._screen_attendees:
                 return super().verify_edit(plan)  # 화면으로 넣은 참석자는 화면으로 확인
