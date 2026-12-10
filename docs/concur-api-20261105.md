@@ -580,3 +580,27 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
     `postedAmount`, `custom13`, `custom14`. 이 세 유형에는 `businessPurpose` 가 없다.
   - 목록 필드 `postedAmount/approvedAmount/claimedAmount/attendeeCount/rpeKey/
     meta.hasAttendees/vendor.name` 은 전부 받는다.
+
+- **2026-12-10 두 번째 조사(9dc9701)와 실사고.**
+  - **사고:** 조사가 참석자 검색창 대신 경비 상세의 Expense Type 칸에 이름을 쳤다
+    (`search_box.how` = "창 안의 첫 콤보박스 → 누른 뒤 나온 입력창", 검색 요청 없음).
+    `?modal=attendees&context=entry` 는 이 계정(영어 화면, Individual Meals)에서 참석자 창을
+    열지 않았고 참석자 GraphQL 호출도 없었다 - 평소의 경비 화면 질의만 나갔다.
+    → '창 안의 첫 콤보박스' 로 물러서는 찾기를 없앴다. 확인된 참석자 창 안에서만 친다.
+    사용자 화면의 길은 경비 상세의 '할당'(`exp-allocate-link`)이다.
+  - `GetExistingExpenseEntry` 의 mainForm 은 `showAttendeeField` 를 켜도 꺼도 칸이 같고 참석자
+    칸이 없다. mainForm 에 `attendeesLinkAccessMode`(짧은 문자열)가 있다 → 조사가 값을 남긴다.
+    경비유형별 `shouldAddUserAsDefaultAttendee`/`allowEditAttendeeAmount`/`allowEditAttendeeCount`/
+    `shouldDisplayAttendeeAmounts` 는 `reportDetails.expenseTypes` 에 있다 → `report_page` 절.
+  - 리포트 상태: `reportDetails` 의 `isSubmitted`·`approvalStatusCode`·`approvalStatusName` 은 400,
+    `approvalStatus` 만 된다. 화면(`GetReportPageData`)은 `reportDetails.meta.isSubmitted` 를 읽는다.
+    → 시험 자료는 이것이 false 로 읽혔을 때만 묻는다. 모르면 쓰지 않는다.
+  - `GetAttendeeTypes` 는 스위치 헤더가 있고 data 가 `{}` 또는 `{forEmpKey: null}` 일 때만 된다.
+    헤더 없이 부른 한 가지가 'Expecting property name enclosed in double quotes' 로 죽었는데,
+    이것은 우리가 **받은 답**을 읽다 난 오류다(파이썬 JSON 오류 문구). `fixjson` 없이는 답이
+    엄격한 JSON 이 아닌 것으로 보인다 → 조사가 느슨하게 읽고 `strict_json: false` 로 남긴다.
+    실제 경로(`gq.legacy`)는 항상 헤더를 보내므로 영향이 없다.
+  - `GetNewExpenseEntry` 가 이 계정에서 HTTP 400 이었다 → 해외 통화 시험 경비를 API 로 만드는 길은
+    지웠다(손으로 만드는 순서를 알려 준다). **마일리지 생성(`create_mileage`)도 같은 질의를 쓴다** -
+    그 길이 이 계정에서 되는지 따로 확인해야 한다.
+  - 18건 모두 KRW, `attendeeCount=0`, `hasAttendees=False`.

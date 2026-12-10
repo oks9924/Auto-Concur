@@ -120,6 +120,8 @@ PAGE_SEARCH = ('query GetAttendeesByPredictiveSearch($searchTerms: String!, $log
                '  attendeesByPredictiveSearch(searchTerms: $searchTerms, loginId: $loginId, max: 25) {\n'
                '    attendees { atnKey firstName lastName emailAddress }\n  }\n}')
 EXISTING = 'query GetExpenseAttendees($entryId: ID!) { expenseAttendees(entryId: $entryId) { atnKey firstName } }'
+REPORT_PAGE_DOC = 'query GetReportPageData($reportId: String) { report(reportId: $reportId) { reportDetails { meta { isSubmitted } approvalStatus } } }'
+SAVE_DOC = 'mut' + 'ation SaveExpenseAttendees($params: P!) { saveAttendees(params: $params) { status } }'
 PERSON = {'atnKey': 'K' * 20, 'firstName': 'Gildong', 'lastName': 'Hong', 'emailAddress': 'gildong.hong@x.com'}
 BOX = {'selector': '[data-auto-attendee-panel="1"] [data-auto-target="1"]', 'how': '라벨이 이름·이메일 검색',
        'input': True, 'panel': 'attendee', 'title': '참석자'}
@@ -129,8 +131,10 @@ FOUND = {'found': True, 'route': '주소(modal=attendees)', 'panel': 'attendee',
 class Concur:
     """가짜 Concur: 화면(page)과 API(call, request.post)가 같은 상태를 본다."""
 
-    def __init__(self, monkeypatch, rows, our_search_works=True, search_box=BOX):
+    def __init__(self, monkeypatch, rows, our_search_works=True, search_box=BOX, submitted=False):
         self.rows, self.our_search_works = list(rows), our_search_works
+        self.submitted, self.page_says_submitted = submitted, None      # None: 우리 질의가 거부된다
+        self.search_name, self.search_doc = 'GetAttendeesByPredictiveSearch', PAGE_SEARCH
         self.posts, self.clicked, self.typed, self.visited, self.handlers, self.keys = [], [], [], [], {}, []
         self.saved_attendee = self.option_picked = False
         self.context = SimpleNamespace(request=SimpleNamespace(post=self.post))
@@ -187,6 +191,9 @@ class Concur:
         if selector == td.SAVE_IN_PANEL:
             self.saved_attendee = True
             self.rows[0]['summary']['attendeeCount'] = 1
+            self.emit(gq.ENDPOINT, {'operationName': 'SaveExpenseAttendees', 'query': SAVE_DOC, 'variables': {
+                'params': {'entryId': 'M1', 'attendees': [{'atnKey': PERSON['atnKey'], 'transactionAmount': 5000}]}}},
+                {'data': {'saveAttendees': {'status': 'OK'}}})
         elif selector == 'OPTION':
             self.option_picked = True
 
@@ -196,33 +203,37 @@ class Concur:
     def type(self, selector, text, delay=0):
         assert selector == BOX['selector']
         self.typed.append(text)
-        self.emit(gq.ENDPOINT, {'operationName': 'GetAttendeesByPredictiveSearch', 'query': PAGE_SEARCH,
-                                'variables': {'searchTerms': text, 'loginId': 'boss@x.com'}},
+        variables = ({'searchTerms': text, 'loginId': 'boss@x.com'} if self.search_doc is PAGE_SEARCH else {'q': text})
+        self.emit(gq.ENDPOINT, {'operationName': self.search_name, 'query': self.search_doc, 'variables': variables},
                   {'data': {'attendeesByPredictiveSearch': {'attendees': [PERSON]}}})
 
     # --- API
     def call(self, ctx, name, query, variables):
         if name == 'GetExistingExpenseEntry':
-            return {'existingExpenseForm': {'mainForm': {'fields': [
+            return {'existingExpenseForm': {'mainForm': {'attendeesLinkAccessMode': 'RW', 'fields': [
                 {'id': 'comment', 'label': '코멘트', 'value': {'stringValue': '비밀 코멘트'}},
                 {'id': 'custom10', 'label': '숙박 위치', 'options': [{'id': '1', 'value': '국내'}]}]}}}
         if name == 'GetAttendeesByPredictiveSearch':
             if query == gq.SEARCH_ATTENDEES and not self.our_search_works:
                 raise gq.GraphQLError(f'{name} 호출이 HTTP 400 를 받았습니다 — An error occurred {variables["searchTerms"]}')
             return {'attendeesByPredictiveSearch': {'attendees': [PERSON]}}
-        if name == 'GetReportIdAndKey':
-            return {'employee': {'expenseReport': {'reportId': 'R1', 'reportDetails': {'id': 'D', 'policy': {'id': 'POL'}}}}}
-        if name == 'GetExpenseTypesForReport':
-            return {'expenseTypesForReport': [{'id': 'T-MEAL', 'code': 'MEALS', 'name': 'Individual Meals'},
-                                              {'id': 'T-PARK', 'code': 'OTHER', 'name': 'Parking'}]}
-        if name == 'GetNewExpenseEntry':
-            return {'employee': {'expenseReport': {'newExpenseForm': {'mainForm': {'fields': [
-                {'id': 'comment', 'label': 'Comment'}, {'id': 'vendorName', 'label': 'Vendor'},
-                {'id': 'paymentTypeId', 'requiredForSave': True, 'value': {'listValue': {'id': 'CASH'}}},
-                {'id': 'postedAmount', 'requiredForSave': True, 'value': {'amountValue': {'value': 0, 'currencyCode': 'KRW'}}},
-                {'id': 'transactionAmount', 'requiredForSave': True}]}}}}}
-        if name == 'SurveyReportStatus':
-            raise gq.GraphQLError('Cannot query field')
+        if name == 'FindPeople':
+            return {'people': {'attendees': [PERSON]}}
+        if name == 'GetReportPageData':
+            return {'report': {'reportDetails': {'meta': {'isSubmitted': self.page_says_submitted}, 'approvalStatus': 'A_NOTF'}}}
+        if name == 'SurveyReportPage':
+            details = {'id': 'D'}
+            if 'isSubmitted' in query:
+                if self.submitted is None:
+                    raise gq.GraphQLError('SurveyReportPage 호출이 HTTP 400 를 받았습니다')
+                details['meta'] = {'isSubmitted': self.submitted}
+            if 'approvalStatus' in query:
+                details['approvalStatus'] = 'A_NOTF'
+            if 'expenseTypes' in query:
+                details['expenseTypes'] = [{'name': 'Individual Meals', 'shouldAddUserAsDefaultAttendee': True,
+                                            'allowEditAttendeeAmount': False, 'allowEditAttendeeCount': False,
+                                            'shouldDisplayAttendeeAmounts': True}]
+            return {'employee': {'expenseReport': {'reportId': 'R1', 'reportDetails': details}}}
         return {'reportEntriesDetails': {'reportId': 'R1', 'entries': self.rows}}
 
     def post(self, url, **kw):
@@ -231,10 +242,6 @@ class Concur:
         if url.endswith(gq.LEGACY_PATH):
             return SimpleNamespace(ok=True, json=lambda: {'attendee_GetAttendeeTypes': {'records': [{'atnTypeKey': 3}]}})
         body = {'data': {}}
-        if (data.get('variables') or {}).get('skip') is False:
-            self.rows.append(entry('NEW', 'OTHER', 'Parking', currency='THB', value=100))
-            self.rows[-1]['summary']['postedAmount'] = {'value': 4300, 'currencyCode': 'KRW'}
-            body = {'data': {'createExpense': {'id': 'NEW', 'entryExceptions': {'hasBlockingExceptions': False}}}}
         return SimpleNamespace(ok=True, json=lambda: body)
 
     def writes(self):
@@ -264,7 +271,9 @@ def test_full_run_against_fake_concur(monkeypatch):
     assert screen['expense']['picked_by'] == '참석자 있음 + 식음료 유형'
     assert page.typed == ['gildong.hong'] and td.SAVE_IN_PANEL not in page.clicked    # 치기만 하고 저장하지 않는다
     assert page.visited[-1] == URL
-    assert screen['search_box'] == dict(FOUND, typed=True, search_request_seen=True)
+    box = dict(screen['search_box'])
+    assert '저장을 누르지 않았습니다' in box.pop('save_call')
+    assert box == dict(FOUND, typed=True, search_request_seen=True)
     assert screen['leaving'] == {'form_changed': False, 'unsaved_prompt': False, 'browser_asked_on_leave': []}
     assert page.keys == ['Escape']                            # 친 뒤에는 Escape 로 닫고 나온다
     calls = {c['call']: c for c in screen['calls']}
@@ -284,7 +293,7 @@ def test_full_run_against_fake_concur(monkeypatch):
     resent = variants['page_request_resent']
     assert resent['ok'] and resent['candidates'] == 1 and resent['picked_uniquely'] is True
     assert resent['document_differs_from_ours'] and resent['variable_names'] == ['loginId', 'searchTerms']
-    assert out['test_data']['confirmed'] is False and page.writes() == []
+    assert 'skipped' in out['test_data'] and page.writes() == []
 
 
 def test_our_search_error_is_recorded_and_page_document_is_resent(monkeypatch):
@@ -321,13 +330,76 @@ def test_skips_when_no_meal_and_no_attendees(monkeypatch):
     assert not any('modal=attendees' in url for url in page.visited)
 
 
+# --- 2026-12-10 조사 결과에서 나온 것 ---------------------------------------------
+
+def test_report_page_records_status_and_attendee_settings(monkeypatch):
+    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals', count=1)])
+    out = run(page)
+    report = out['report_page']
+    assert report['status']['state'] == 'unsubmitted' and report['status']['isSubmitted'] is False
+    assert report['status']['approvalStatusValue'] == 'A_NOTF'             # 개인 자료가 아닌 짧은 코드는 그대로
+    assert report['expense_types']['Individual Meals'] == {
+        'shouldAddUserAsDefaultAttendee': True, 'allowEditAttendeeAmount': False,
+        'allowEditAttendeeCount': False, 'shouldDisplayAttendeeAmounts': True}
+    assert out['forms']['MEALS · Individual Meals']['attendeesLinkAccessMode'] == 'RW'
+
+
+def test_report_state_falls_back_to_the_page_document(monkeypatch):
+    """우리 질의가 거부되면 화면이 보낸 GetReportPageData 를 그대로 다시 보내 읽는다."""
+    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals')], submitted=None)
+    survey = s.Survey(page, page.url, None, {})
+    survey.vars = {'userId': 'U1', 'reportId': 'R1', 'contextRole': 'TRAVELER'}
+    assert survey.report_state()['state'] == 'unknown'                     # 아직 화면 문서를 못 잡았다
+    survey.page_reads['GetReportPageData'] = {'operationName': 'GetReportPageData', 'query': REPORT_PAGE_DOC,
+                                              'variables': {'reportId': 'R1'}}
+    page.page_says_submitted = False
+    state = survey.report_state()
+    assert state['state'] == 'unsubmitted' and 'GetReportPageData' in state['source']
+    page.page_says_submitted = True
+    assert survey.report_state()['state'] == 'submitted'
+
+
+def test_legacy_answer_without_fixjson_is_read_loosely(monkeypatch):
+    """실측: 스위치 헤더 없이 부른 한 가지가 'Expecting property name enclosed in double quotes' 로 죽었다."""
+    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals', count=1)])
+    real = page.post
+
+    def post(url, **kw):
+        if url.endswith(gq.LEGACY_PATH) and 'fixjson' not in kw['headers']:
+            def strict():
+                raise ValueError('Expecting property name enclosed in double quotes')
+            return SimpleNamespace(ok=True, json=strict, text=lambda: "{Attendee_GetAttendeeTypes:{records:null}}")
+        return real(url, **kw)
+    page.context.request.post = post
+    types = run(page)['attendee_types']
+    assert types['스위치 헤더 없음 · data 비움'] == {'records': 'null', 'top_keys': ['Attendee_GetAttendeeTypes'],
+                                              'strict_json': False}
+    assert types['스위치 헤더 있음 · data 비움'] == {'records': 1, 'top_keys': ['attendee_GetAttendeeTypes'],
+                                              'strict_json': True}
+    assert s._loose_json('not json at all') is None
+
+
+def test_search_request_is_recognised_by_the_typed_term_not_only_by_name(monkeypatch):
+    """실제 참석자 창의 검색이 다른 이름일 수 있다. 친 글자를 실은 읽기 질의면 검색으로 본다."""
+    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals', count=1)])
+    page.search_name, page.search_doc = 'FindPeople', 'query FindPeople($q: String!) { people(q: $q) { attendees { atnKey emailAddress } } }'
+    out = run(page)
+    calls = {c['call']: c for c in out['attendee_screen_calls']['calls']}
+    assert calls['FindPeople']['is_search'] and calls['FindPeople']['variables'] == {'q': '=searchTerm'}
+    assert out['attendee_screen_calls']['calls_after_typing'] == ['FindPeople']
+    assert out['attendee_search_variants']['page_request_resent']['ok'] is True
+
+
 # --- 시험 자료 (쓰기). START 를 받았을 때만 ---------------------------------------
 
 def test_test_data_is_the_only_place_that_writes():
     survey_source = Path(s.__file__).read_text(encoding='utf-8')
-    assert survey_source.count('api_survey_testdata.run(') == 1 and 'confirm_action' in inspect.getsource(td.run)
+    assert survey_source.count('api_survey_testdata.run(') == 1
     source = inspect.getsource(td.run)
-    assert source.index('confirm_action') < source.index('create_foreign(') < source.index('add_attendee(')
+    assert source.index("status['state'] != 'unsubmitted'") < source.index('confirm_action') < source.index('add_attendee(')
+    whole = Path(td.__file__).read_text(encoding='utf-8')
+    for name in ('_write', 'save_fields', 'create_mileage', 'save_attendees', 'CREATE_EXPENSE'):
+        assert f'gq.{name}' not in whole                    # API 로는 쓰지 않는다. 화면의 참석자 저장 하나뿐이다
 
 
 def test_declined_confirmation_writes_nothing(monkeypatch):
@@ -338,73 +410,66 @@ def test_declined_confirmation_writes_nothing(monkeypatch):
     data = out['test_data']
     assert data['confirmed'] is False and len(asked) == 1 and asked[0][1] == td.ACTION
     message = asked[0][0]
-    assert "Parking 유형, 100 THB" in message and td.MARK in message and "'gildong.hong'" in message
-    assert '2026-11-20 · 5,000 KRW' in message                   # 어느 경비를 바꿀지 (콘솔에만)
-    assert '제출하지 않은 리포트에서만 실행하세요' in message      # 상태를 읽지 못했다
+    assert "'gildong.hong'" in message and '2026-11-20 · 5,000 KRW' in message      # 어느 경비를 바꿀지 (콘솔에만)
+    assert '제출 전으로 읽혔습니다' in message and 'THB' not in message
     assert page.writes() == [] and td.SAVE_IN_PANEL not in page.clicked
     assert sum('modal=attendees' in url for url in page.visited) == 1   # 조사가 연 한 번뿐
-    assert data['report_status']['state'] == 'unknown'
+    assert data['report_status']['state'] == 'unsubmitted'
 
 
-def test_accepted_confirmation_creates_thb_expense_and_adds_one_attendee(monkeypatch, capsys):
+def test_accepted_confirmation_adds_one_attendee_and_records_the_save_call(monkeypatch, capsys):
     page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals'), entry('P1', 'OTHER', 'Parking')])
     monkeypatch.setattr(console, 'confirm_action', lambda message, action: True)
     out = run(page)
     data = out['test_data']
-    # 해외 경비: 사전검증(@skip) 한 번, 실제 쓰기 한 번
-    writes = page.writes()
-    assert [w['operationName'] for w in writes] == ['SaveNewExpenseEntry'] * 2
-    assert [w['variables']['skip'] for w in writes] == [True, False]
-    fields = writes[1]['variables']['fields']
-    assert fields['transactionAmount'] == {'value': 100, 'currencyCode': 'THB'} and fields['comment'] == td.MARK
-    assert fields['expenseTypeId'] == 'T-PARK' and fields['paymentTypeId'] == 'CASH' and fields['vendorName'] == td.TEST_VENDOR
-    assert 'postedAmount' not in fields                                   # 환산 금액은 Concur 가 계산한다
-    foreign = data['foreign']
-    assert foreign['created'] and foreign['in_list'] and foreign['posted_is_krw_int'] is True
-    assert foreign['amounts']['postedAmount'] == {'currencyCode': 'KRW', 'value': 'int', 'matches_card_slip': '일치 없음'}
-    assert foreign['amount'] == '100 THB' and foreign['comment'] == td.MARK
+    assert page.writes() == []                                             # API 로는 아무것도 쓰지 않는다
     # 참석자: 검색 -> 유일한 결과 -> 저장 -> 목록 API 확인 -> 창을 다시 열어 읽기 호출 기록
     assert page.typed == ['gildong.hong', 'gildong.hong'] and page.clicked[-1] == td.SAVE_IN_PANEL
     attendee = data['attendee']
     assert attendee['saved'] and attendee['attendeeCount_before'] == 0 and attendee['attendeeCount_after'] == 1
     assert attendee['list_api_shows_attendee'] is True
+    # 저장을 누를 때 화면이 보낸 호출: 이름·문서·변수 꼴 (값은 없다)
+    assert attendee['calls']['calls_after_save'] == ['SaveExpenseAttendees']
+    save = next(c for c in attendee['calls']['calls'] if c['call'] == 'SaveExpenseAttendees')
+    assert save['is_read'] is False and 'is_search' not in save
+    assert save['variables']['params']['entryId'] == '=expenseId'
+    assert save['variables']['params']['attendees']['[*]'] == {'atnKey': 'str:len9-32', 'transactionAmount': 'int'}
+    assert attendee['calls']['documents']['SaveExpenseAttendees'].startswith('mut')
     reopened = {c['call']: c for c in attendee['reopen']['calls']}
     assert reopened['GetExpenseAttendees']['response']['data']['expenseAttendees']['[n]'] == 1
     assert 'GetExpenseAttendees' in attendee['reopen']['documents']
-    assert len(data['cleanup']) == 2 and td.MARK in data['cleanup'][0]
+    assert len(data['cleanup']) == 1
     shown = capsys.readouterr().out
-    assert '2026-11-20 · 5,000 KRW' in shown and td.MARK in shown           # 되돌릴 것을 콘솔에 알린다
+    assert '2026-11-20 · 5,000 KRW' in shown                               # 되돌릴 것을 콘솔에 알린다
+
+
+def test_foreign_expense_is_never_created_only_explained(monkeypatch, capsys):
+    """실측: 새 경비 폼 질의가 HTTP 400. 추측으로 만들지 않고 손으로 만드는 순서를 알려 준다."""
+    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals', count=1)])
+    monkeypatch.setattr(console, 'confirm_action', lambda *a: pytest.fail('물을 것이 없다'))
+    data = run(page)['test_data']
+    assert data['foreign']['needed'] and data['foreign']['ready'] is False
+    assert data['foreign']['manual_steps'] == list(td.FOREIGN_STEPS) and page.writes() == []
+    assert 'THB' in capsys.readouterr().out
+    page = Concur(monkeypatch, [entry('F1', 'OTHER', 'Parking', currency='THB', value=300, count=1)])
+    assert run(page)['test_data']['foreign'] == {'needed': False, 'reason': '해외 통화 경비가 이미 있습니다'}
 
 
 def test_attendee_is_not_saved_when_result_is_not_unique(monkeypatch):
-    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals'),
-                                entry('F1', 'OTHER', 'Parking', currency='THB', value=300)])
+    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals')])
     page.answers[td.COUNT_OPTIONS_JS] = lambda arg: 2
     monkeypatch.setattr(console, 'confirm_action', lambda message, action: True)
     data = run(page)['test_data']
-    assert data['foreign'] == {'needed': False, 'reason': '해외 통화 경비가 이미 있습니다'} and page.writes() == []
     assert data['attendee']['saved'] is False and '유일하지 않습니다(2건)' in data['attendee']['reason']
     assert td.SAVE_IN_PANEL not in page.clicked and data['cleanup'] == []
+    assert data['attendee']['calls']['calls_after_save'] == []
 
 
-def test_submitted_report_is_refused_without_asking(monkeypatch):
-    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals')])
-    real = page.call
-
-    def call(ctx, name, query, variables):
-        if name == 'SurveyReportStatus' and 'isSubmitted' in query:
-            return {'employee': {'expenseReport': {'reportDetails': {'id': 'D', 'isSubmitted': True}}}}
-        return real(ctx, name, query, variables)
-    monkeypatch.setattr(gq, 'call', call)
+@pytest.mark.parametrize('submitted, word', [(True, '제출된 것으로'), (None, '확인하지 못해')])
+def test_writes_are_refused_unless_the_report_reads_as_unsubmitted(monkeypatch, submitted, word):
+    """제출된 리포트는 물론이고, 상태를 읽지 못해도 묻지 않고 그만둔다."""
+    page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals')], submitted=submitted)
     monkeypatch.setattr(console, 'confirm_action', lambda *a: pytest.fail('물으면 안 된다'))
     data = run(page)['test_data']
-    assert data['report_status']['state'] == 'submitted' and '제출' in data['skipped']
+    assert data['report_status']['state'] == ('submitted' if submitted else 'unknown') and word in data['skipped']
     assert page.writes() == [] and td.SAVE_IN_PANEL not in page.clicked
-
-
-def test_required_form_field_without_value_stops_before_asking(monkeypatch):
-    form = [{'id': 'comment'}, {'id': 'custom13', 'label': 'Project', 'requiredForSave': True}]
-    with pytest.raises(gq.NotSent, match='custom13'):
-        td.build_fields('T', form, date(2026, 12, 10))
-    assert td.pick_type([{'id': 'm', 'code': 'MEALS', 'name': 'Meals incl. parking'}]) is None   # 식음료는 쓰지 않는다
-    assert td._submitted('approvalStatusCode', 'A_NOTF') is False and td._submitted('approvalStatusCode', 'A_PEND') is True

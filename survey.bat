@@ -9,10 +9,11 @@ rem survey. It only READS from Concur and writes one file:
 rem   inspect-out\api-survey-YYYYMMDD-HHMMSS.json
 rem The file holds shapes and relations only - no names, amounts or IDs.
 rem
-rem If the report lacks data the survey needs (an expense with attendees, a
-rem foreign-currency expense), it lists the test data it would create and
-rem asks. Nothing is written unless you type START. Use an UNSUBMITTED report
-rem and remove the test data afterwards (the console tells you what).
+rem If no expense in the report has attendees, it offers to add ONE attendee
+rem to a meal expense - only when the report reads as unsubmitted, and only
+rem if you type START. Remove that attendee afterwards (the console tells you
+rem which expense). Foreign-currency test expenses are never created; the
+rem console lists the manual steps instead.
 rem
 rem Optional: pass the work folder (e.g. 2026-11-01_2026-11-30) to compare
 rem foreign-currency amounts with its card slips. Without it, the folder and

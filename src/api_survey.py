@@ -26,7 +26,8 @@ GraphQL 문서(문자열·숫자 리터럴을 지운 것 - 문서는 스키마�
      우리가 저장해 둔 검색 문서는 HTTP 400 이었다
   7. 6에서 얻은 방법으로 기본 참석자를 검색(찾았나만) - 우리 문서와 화면 문서를 나란히
   8. 가맹점이 빈 경비·음수 금액(취소) 경비 수 - 호텔 예약·취소 건
-  9. (START 를 받았을 때만) 시험 자료: 참석자 한 명 저장 뒤 읽기 호출, THB 경비의 원화 금액
+  9. (START 를 받았을 때만) 시험 자료: 참석자 한 명 저장(그때 화면이 보내는 저장 호출)과 그 뒤의 읽기 호출
+ 10. 리포트가 제출됐는지(meta.isSubmitted), 경비유형별 참석자 설정, 폼의 attendeesLinkAccessMode
 """
 from __future__ import annotations
 
@@ -319,14 +320,60 @@ UNSAVED_JS = "() => {" + PANEL_FN + """
 }"""
 
 
-def _with_term(value, term: str):
-    """잡은 변수에서 searchTerms 만 바꾼 사본."""
+def _is_typed(value, term) -> bool:
+    """친 검색어(또는 치는 도중의 앞부분)인가."""
+    return (isinstance(value, str) and isinstance(term, str) and len(value) >= 2
+            and term.casefold().startswith(value.casefold()))
+
+
+def _has_term(value, term, depth: int = 0) -> bool:
+    if depth > 6:
+        return False
     if isinstance(value, dict):
-        return {k: term if k == 'searchTerms' and isinstance(v, str) else _with_term(v, term)
-                for k, v in value.items()}
+        return any(_has_term(v, term, depth + 1) for v in value.values())
     if isinstance(value, list):
-        return [_with_term(v, term) for v in value]
+        return any(_has_term(v, term, depth + 1) for v in value[:30])
+    return _is_typed(value, term)
+
+
+def _with_term(value, term: str, typed=None):
+    """잡은 변수에서 검색어 자리(searchTerms, 또는 그때 친 글자가 든 자리)만 바꾼 사본."""
+    if isinstance(value, dict):
+        return {k: term if isinstance(v, str) and (k == 'searchTerms' or _is_typed(v, typed))
+                else _with_term(v, term, typed) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_with_term(v, term, typed) for v in value]
     return value
+
+
+def _find_key(value, key: str, depth: int = 0):
+    """응답 어디에 있든 그 키의 dict."""
+    if depth > 8:
+        return None
+    if isinstance(value, dict):
+        if isinstance(value.get(key), dict):
+            return value[key]
+        for inner in value.values():
+            hit = _find_key(inner, key, depth + 1)
+            if hit is not None:
+                return hit
+    elif isinstance(value, list):
+        for inner in value[:20]:
+            hit = _find_key(inner, key, depth + 1)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _loose_json(text: str):
+    """엄격하지 않은 JSON(따옴표 없는 키, 작은따옴표)을 읽어 본다. 안 되면 None."""
+    fixed = re.sub(r'([{,]\s*)([A-Za-z_$][\w$]*)\s*:', r'\1"\2":', text or '')
+    for candidate in (fixed, fixed.replace("'", '"')):
+        try:
+            return json.loads(candidate)
+        except ValueError:
+            continue
+    return None
 
 
 def _attendees_in(value, depth: int = 0) -> list[dict]:
@@ -374,6 +421,29 @@ FULL = '''query SurveyEntries($userId: String!, $reportId: String!, $contextRole
   }
 }'''
 FORM = gq.EXISTING_FORM
+# 2026-12-10 실측: mainForm 은 showAttendeeField 를 켜도 꺼도 칸이 같고 참석자 칸이 없다. 대신
+# mainForm 에 attendeesLinkAccessMode(짧은 문자열)가 있다 - 참석자/할당 링크를 쓸 수 있는지로 보인다.
+FORM_LINK = FORM.replace('mainForm(showAttendeeField: $showAttendeeField) {',
+                         'mainForm(showAttendeeField: $showAttendeeField) {\n      attendeesLinkAccessMode')
+assert FORM_LINK != FORM
+
+# 리포트 화면(GetReportPageData)의 reportDetails 에서 읽는 것. 제출 여부와 경비유형별 참석자 설정.
+REPORT_PAGE = '''query SurveyReportPage($userId: String, $contextRole: ContextRoleType, $reportId: String) {
+  employee(userId: $userId, contextRole: $contextRole) {
+    expenseReport(reportId: $reportId) { reportId reportDetails { id %s } }
+  }
+}'''
+TYPE_FLAGS = ('shouldAddUserAsDefaultAttendee', 'allowEditAttendeeAmount', 'allowEditAttendeeCount',
+              'shouldDisplayAttendeeAmounts')
+
+
+def _plain(value):
+    """개인 자료가 아닌 짧은 코드·불리언은 그대로, 나머지는 꼴."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str) and re.fullmatch(r'[A-Za-z_ ]{1,40}', value):
+        return value
+    return shape(value)
 
 
 class Survey:
@@ -385,6 +455,8 @@ class Survey:
         self.known: dict = {}
         self.entries: list[dict] = []
         self.patience = 1.0  # 기다림 배율. 시험에서만 줄인다
+        self.phase = 'open'
+        self.page_reads: dict = {}  # 화면이 보낸 읽기 질의(작전 이름 -> 요청). 메모리에만 둔다
 
     # 각 절은 실패해도 다음 절로 간다. 실패 사유가 곧 조사 결과다.
     def section(self, name: str, fn) -> None:
@@ -397,6 +469,7 @@ class Survey:
 
     def run(self) -> dict:
         self.section('session', self.session)
+        self.section('report_page', self.report_page)
         self.section('entry_fields', self.entry_fields)
         self.section('entries', self.entries_summary)
         self.section('forms', self.forms)
@@ -412,6 +485,64 @@ class Survey:
         self.known.update(userId=user_id, reportId=report_id)
         self.vars = {'userId': user_id, 'reportId': report_id, 'contextRole': role}
         return {'contextRole': role, 'userId': shape(user_id), 'reportId': shape(report_id)}
+
+    def report_state(self) -> dict:
+        """제출됐는지. `state` 는 unsubmitted / submitted / unknown. 읽기 질의뿐이다.
+
+        2026-12-10 실측: reportDetails 의 isSubmitted·approvalStatusCode·approvalStatusName 은 400 이고
+        approvalStatus 만 된다. 화면(GetReportPageData)은 reportDetails.meta.isSubmitted 를 읽는다.
+        우리 질의로 못 읽으면 화면이 보낸 그 문서를 그대로 다시 보내서 읽는다.
+        """
+        out, details = {'state': 'unknown'}, {}
+        for name, part in (('meta.isSubmitted', 'meta { isSubmitted }'), ('approvalStatus', 'approvalStatus')):
+            try:
+                data = gq.call(self.page.context, 'SurveyReportPage', REPORT_PAGE % part,
+                               {k: self.vars[k] for k in ('userId', 'contextRole', 'reportId')})
+                found = _find_key(data, 'reportDetails') or {}
+                details.update({k: v for k, v in found.items() if k != 'id'})
+                out[name] = 'ok'
+            except gq.GraphQLError as exc:
+                out[name] = 'error: ' + _clean_error(exc)
+        source = '우리 질의'
+        if not isinstance((details.get('meta') or {}).get('isSubmitted'), bool) and self.page_reads.get('GetReportPageData'):
+            sent = self.page_reads['GetReportPageData']
+            try:
+                data = gq.call(self.page.context, 'GetReportPageData', sent['query'], sent.get('variables') or {})
+                details, source = _find_key(data, 'reportDetails') or {}, '화면이 보낸 GetReportPageData 를 다시 보냄'
+            except gq.GraphQLError as exc:
+                out['GetReportPageData'] = 'error: ' + _clean_error(exc)
+        submitted = (details.get('meta') or {}).get('isSubmitted') if isinstance(details.get('meta'), dict) else None
+        out.update(source=source, isSubmitted=_plain(submitted), approvalStatusValue=_plain(details.get('approvalStatus')))
+        if isinstance(submitted, bool):
+            out['state'] = 'submitted' if submitted else 'unsubmitted'
+        return out
+
+    def report_page(self):
+        """리포트 상태와, 경비유형별 참석자 설정(reportDetails.expenseTypes)."""
+        result = {'status': self.report_state()}
+        args = {k: self.vars[k] for k in ('userId', 'contextRole', 'reportId')}
+
+        def ask(fields):
+            data = gq.call(self.page.context, 'SurveyReportPage',
+                           REPORT_PAGE % ('expenseTypes { name ' + ' '.join(fields) + ' }'), args)
+            return (_find_key(data, 'reportDetails') or {}).get('expenseTypes') or []
+        try:
+            rows, errors = ask(TYPE_FLAGS), {}
+        except gq.GraphQLError:
+            rows, errors = {}, {}
+            for flag in TYPE_FLAGS:  # 하나가 틀려도 나머지는 받는다
+                try:
+                    for row in ask((flag,)):
+                        if isinstance(row, dict):
+                            rows.setdefault(str(row.get('name')), {'name': row.get('name')})[flag] = row.get(flag)
+                except gq.GraphQLError as exc:
+                    errors[flag] = _clean_error(exc)
+            rows = list(rows.values())
+        result['expense_types'] = {str(r.get('name')): {f: _plain(r.get(f)) for f in TYPE_FLAGS if f in r}
+                                   for r in rows if isinstance(r, dict)}
+        if errors:
+            result['expense_type_errors'] = errors
+        return result
 
     def entry_fields(self):
         result, self.ok_fields = {}, []
@@ -521,16 +652,21 @@ class Survey:
             seen.add(key)
             self.known['expenseId'] = e.get('expenseId')
             one = {}
+            args = {'expenseIdAsID': e.get('expenseId'), 'reportIdAsID': self.vars['reportId'],
+                    'userIdAsID': self.vars['userId'], 'contextRole': self.vars['contextRole']}
             for flag in (False, True):
                 try:
-                    data = gq.call(self.page.context, 'GetExistingExpenseEntry', FORM, {
-                        'expenseIdAsID': e.get('expenseId'), 'reportIdAsID': self.vars['reportId'],
-                        'userIdAsID': self.vars['userId'], 'contextRole': self.vars['contextRole'],
-                        'showAttendeeField': flag})
+                    data = gq.call(self.page.context, 'GetExistingExpenseEntry', FORM, dict(args, showAttendeeField=flag))
                     fields = (((data.get('existingExpenseForm') or {}).get('mainForm') or {}).get('fields')) or []
                     one[f'showAttendeeField={flag}'] = [self._field(f) for f in fields if isinstance(f, dict)]
                 except Exception as exc:
                     one[f'showAttendeeField={flag}'] = 'error: ' + _clean_error(exc)
+            try:
+                data = gq.call(self.page.context, 'GetExistingExpenseEntry', FORM_LINK, dict(args, showAttendeeField=True))
+                form = (data.get('existingExpenseForm') or {}).get('mainForm') or {}
+                one['attendeesLinkAccessMode'] = _plain(form.get('attendeesLinkAccessMode'))
+            except Exception as exc:
+                one['attendeesLinkAccessMode'] = 'error: ' + _clean_error(exc)
             one['attendeeCount'] = e.get('attendeeCount')
             result[key] = one
         return result
@@ -555,7 +691,8 @@ class Survey:
                     body = self._legacy('Attendee', 'GetAttendeeTypes', data, headers)
                     records = ((body.get('attendee_GetAttendeeTypes') or {}).get('records'))
                     result[key] = {'records': len(records) if isinstance(records, list) else shape(records),
-                                   'top_keys': list(body)[:10]}
+                                   'top_keys': [k for k in body if not k.startswith('(')][:10],
+                                   'strict_json': '(엄격한 JSON 아님)' not in body}
                 except Exception as exc:
                     result[key] = 'error: ' + _clean_error(exc)
         return result
@@ -568,7 +705,17 @@ class Survey:
                                               headers=headers, timeout=30000)
         if not res.ok:
             raise gq.GraphQLError(f'HTTP {res.status}')
-        return res.json() or {}
+        try:
+            return res.json() or {}
+        except Exception:
+            # 2026-12-10 실측: 스위치 헤더(fixjson) 없이 부른 한 가지가 'Expecting property name enclosed
+            # in double quotes' 로 죽었다. 보낸 요청이 아니라 **받은 답**이 엄격한 JSON 이 아니었던 것이다
+            # (키에 따옴표가 없다). fixjson 헤더가 바로 그 스위치다. 느슨하게 읽어 보고 그 사실을 남긴다.
+            body = _loose_json(res.text())
+            if not isinstance(body, dict):
+                raise gq.GraphQLError('응답이 엄격한 JSON 이 아니고 느슨하게도 읽지 못했습니다') from None
+            body['(엄격한 JSON 아님)'] = True
+            return body
 
     # --- 참석자 창 ---------------------------------------------------------------
     def search_term(self) -> tuple[str, str]:
@@ -615,6 +762,7 @@ class Survey:
                 if not opener:
                     break
                 tried.append(opener['what'])
+                self.phase = 'route'  # 여기서부터 나가는 요청이 그 창이 여는 순간의 것이다
                 self.page.click(opener['selector'])
                 target = self._until(10, lambda: self._js(FIND_SEARCH_JS, {'allowNew': True}))
                 if target:
@@ -689,13 +837,11 @@ class Survey:
         self.typed = False
         return out
 
-    def watch_modal(self, expense: dict, term: str | None = None) -> dict:
-        """경비의 참석자 창을 주소로 열고 화면이 보내는 요청을 기록한다. 저장하지 않고 목록으로 돌아온다.
-
-        `term` 을 주면 확인된 참석자 창의 검색창에 쳐서 화면이 직접 검색 요청을 보내게 한다.
-        """
-        captured, responses, phase, box = [], [], {'name': 'open'}, None
-        self.typed, self.form_before = False, None
+    # --- 화면이 보내는 요청 잡기 --------------------------------------------------
+    def start_capture(self) -> None:
+        """지금부터 화면이 보내는 GraphQL·구형 라우터 요청을 모은다. `self.phase` 로 언제 것인지 가른다."""
+        cap = self._cap = {'captured': [], 'responses': []}
+        self.phase = 'open'
 
         def on_request(req):
             url = req.url
@@ -705,52 +851,69 @@ class Survey:
                 payload = req.post_data_json
             except Exception:
                 payload = None
-            captured.append({'req': req, 'payload': payload, 'phase': phase['name'],
-                             'headers': {k.lower(): v for k, v in (req.headers or {}).items()}})
+            cap['captured'].append({'req': req, 'payload': payload, 'phase': self.phase,
+                                    'headers': {k.lower(): v for k, v in (req.headers or {}).items()}})
 
         def on_response(res):
             if 'expenseRouter.ashx' in res.url or 'graphql' in res.url:
-                responses.append(res)  # 본문은 기다림이 끝난 뒤에 읽는다(이벤트 안에서 읽지 않는다)
-
-        def text_of(c) -> str:
-            return json.dumps(c['payload'] if c['payload'] is not None else {}, default=str)[:400]
-
-        def searched():
-            return any(c['phase'] == 'search' and 'PredictiveSearch' in text_of(c)
-                       and any(r.request is c['req'] for r in responses) for c in captured)
+                cap['responses'].append(res)  # 본문은 기다림이 끝난 뒤에 읽는다(이벤트 안에서 읽지 않는다)
+        cap['handlers'] = (on_request, on_response)
         self.page.on('request', on_request)
         self.page.on('response', on_response)
-        try:
-            self.page.goto(ar.expense_url(self.report_url, expense['expenseId']) + '?modal=attendees&context=entry',
-                           wait_until='domcontentloaded')
-            start = time.monotonic()
-            self._until(15, lambda: time.monotonic() - start > 6
-                        and any('GetAttendeeTypes' in text_of(c) for c in captured), step=500)
-            if term:
-                try:
-                    selector, box = self.open_search_box()
-                    if selector:
-                        phase['name'] = 'search'
-                        box['typed'] = self.type_search(selector, term)
-                        if box['typed']:
-                            box['search_request_seen'] = bool(self._until(20, searched))
-                            self.pause(1500)  # 마지막 글자까지의 검색이 돌아오게
-                except Exception as exc:  # 못 쳐도 창을 열 때의 요청은 남긴다
-                    first = (str(exc).splitlines() or [''])[0]
-                    box = dict(box or {}, error=type(exc).__name__ + ': ' + _clean_error(first).replace(term, '<term>'))
-        finally:
-            self.page.remove_listener('request', on_request)
-            self.page.remove_listener('response', on_response)
+
+    def stop_capture(self) -> dict:
+        """모으기를 끝내고 꼴로 바꿔 준다."""
+        cap, self._cap = getattr(self, '_cap', None), None
+        if not cap:
+            return {'calls': [], 'documents': {}}
+        self.page.remove_listener('request', cap['handlers'][0])
+        self.page.remove_listener('response', cap['handlers'][1])
         bodies = []
-        for res in responses:
+        for res in cap['responses']:
             try:
                 bodies.append((res.request, res.json()))
             except Exception:
                 pass
-        leaving = self.leave_expense()  # 저장하지 않고 목록으로
-        out = self._describe(captured, bodies)
+        return self._describe(cap['captured'], bodies)
+
+    def _answered(self, phase: str) -> bool:
+        cap = getattr(self, '_cap', None) or {'captured': [], 'responses': []}
+        return any(c['phase'] == phase and any(r.request is c['req'] for r in cap['responses'])
+                   for c in cap['captured'])
+
+    def watch_modal(self, expense: dict, term: str | None = None) -> dict:
+        """경비의 참석자 창을 열고 화면이 보내는 요청을 기록한다. 저장하지 않고 목록으로 돌아온다.
+
+        `term` 을 주면 확인된 참석자 창의 검색창에 쳐서 화면이 직접 검색 요청을 보내게 한다.
+        저장 호출은 여기서는 잡히지 않는다 - 저장을 누르지 않기 때문이다.
+        """
+        box = None
+        self.typed, self.form_before = False, None
+        self.start_capture()
+        try:
+            self.page.goto(ar.expense_url(self.report_url, expense['expenseId']) + '?modal=attendees&context=entry',
+                           wait_until='domcontentloaded')
+            start = time.monotonic()
+            cap = self._cap['captured']
+            self._until(15, lambda: time.monotonic() - start > 6 and any(
+                'GetAttendeeTypes' in json.dumps(c['payload'], default=str)[:400] for c in cap), step=500)
+            if term:
+                try:
+                    selector, box = self.open_search_box()
+                    if selector:
+                        self.phase = 'search'
+                        box['typed'] = self.type_search(selector, term)
+                        if box['typed']:
+                            box['search_request_seen'] = bool(self._until(20, lambda: self._answered('search')))
+                            self.pause(1500)  # 마지막 글자까지의 검색이 돌아오게
+                        box['save_call'] = '읽기 전용이라 저장을 누르지 않았습니다(시험 자료에서 START 를 받았을 때만 잡힙니다)'
+                except Exception as exc:  # 못 쳐도 창을 열 때의 요청은 남긴다
+                    first = (str(exc).splitlines() or [''])[0]
+                    box = dict(box or {}, error=type(exc).__name__ + ': ' + _clean_error(first).replace(term, '<term>'))
+        finally:
+            out = self.stop_capture()
         out['search_box'] = box
-        out['leaving'] = leaving
+        out['leaving'] = self.leave_expense()  # 저장하지 않고 목록으로
         return out
 
     def _describe(self, captured: list[dict], bodies: list) -> dict:
@@ -758,6 +921,7 @@ class Survey:
         sources = {}  # 응답 속 문자열을 출처 후보로 둔다 (사용자 키가 어디서 오는지)
         for _, body in bodies:
             _strings(body, '', sources)
+        term = self.known.get('searchTerm')
         rows, documents = [], {}
         for c in captured:
             headers = c['headers']
@@ -776,6 +940,8 @@ class Survey:
                     if isinstance(data, dict):
                         row['data_sources'] = {k: sources.get(str(v), '모름') for k, v in data.items()
                                                if isinstance(v, (str, int)) and len(str(v)) >= 8}
+                    if c['phase'] == 'search' and _has_term(data, term):
+                        row['is_search'] = True  # 검색이 구형 라우터로 나간다
                 else:
                     name, document = payload.get('operationName'), payload.get('query')
                     text = strip_literals(document) or ''
@@ -787,20 +953,29 @@ class Survey:
                     row['variables'] = shape(variables, self.known)
                     row['header_names'] = sorted(h for h in headers if not h.startswith(':'))[:40]
                     row['same_endpoint_as_ours'] = c['req'].url.split('?')[0] == gq.ENDPOINT
+                    row['is_read'] = _is_read(document)
                     if isinstance(variables, dict) and isinstance(variables.get('includeAtnTypeKeys'), list):
                         self.atn_keys = [k for k in variables['includeAtnTypeKeys'] if isinstance(k, int)]
                         row['includeAtnTypeKeys_count'] = len(self.atn_keys)
-                    if 'PredictiveSearch' in str(name) + text and _is_read(document):
-                        self.page_search = payload  # 값은 메모리에만. 같은 문서로 다시 물어볼 때 쓴다
+                    if row['is_read'] and row['call']:
+                        self.page_reads[row['call']] = payload  # 값은 메모리에만. 같은 문서로 다시 물을 때 쓴다
+                    # 검색 요청: 이름이 PredictiveSearch 이거나, 검색어를 친 뒤 나간 읽기 질의가 그 글자를 싣고 있다
+                    if row['is_read'] and ('PredictiveSearch' in str(name) + text
+                                           or (c['phase'] == 'search' and _has_term(variables, term))):
+                        self.page_search = payload
                         row['is_search'] = True
                 one = match[n] if batched and isinstance(match, list) and n < len(match) else match
                 row['response'] = shape(one, self.known) if one is not None else None
                 seen = (str(row.get('call')) + text + json.dumps(row['response'], ensure_ascii=False)).casefold()
                 row['mentions_attendee'] = 'attendee' in seen
                 rows.append(row)
-        reads = [r['call'] for r in rows if r['phase'] == 'open' and r['mentions_attendee']]
-        return {'calls': rows, 'documents': documents,
-                'attendee_calls_on_open': sorted(set(str(x) for x in reads))}
+
+        def named(phase):
+            return sorted({str(r['call']) for r in rows if r['phase'] == phase and r['mentions_attendee']})
+        return {'calls': rows, 'documents': documents, 'attendee_calls_on_open': named('open'),
+                'attendee_calls_after_route': named('route'),
+                'calls_after_typing': sorted({str(r['call']) for r in rows if r['phase'] == 'search'}),
+                'calls_after_save': sorted({str(r['call']) for r in rows if r['phase'] == 'save'})}
 
     @staticmethod
     def _keep_document(documents: dict, name, text: str) -> str:
@@ -874,7 +1049,7 @@ class Survey:
                     'document_differs_from_ours': strip_literals(sent['query']) != strip_literals(gq.SEARCH_ATTENDEES)}
             try:
                 data = gq.call(self.page.context, sent.get('operationName'), sent['query'],
-                               _with_term(variables, term))
+                               _with_term(variables, term, self.known.get('searchTerm')))
                 page.update(ok=True, **self._found(term, [a for a in _attendees_in(data) if a.get('atnKey')]),
                             response=shape(data, self.known))
             except gq.GraphQLError as exc:
