@@ -110,6 +110,7 @@ class Driver:
             chosen.append(one)
         amounts = nightly_split(plan.row.amount or 0, len(chosen))
         gq.save_attendees(self.page, plan.row.expense_id, chosen, amounts)
+        self.saved_attendees = len(chosen)  # API로 저장한 인원 - 결과 확인에서 대조한다
         return f'참석자 {len(chosen)}명'
 
     def apply_edit(self, plan):

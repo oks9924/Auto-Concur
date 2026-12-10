@@ -57,6 +57,7 @@ ENTRIES = '''query GetExistingExpenseEntries($userId: String!, $reportId: String
         receiptImageId
         eReceiptImageId
         isImageRequired
+        attendeeCount
         meta { hasReceiptImage hasItemizations hasSourceCreditCard hasSourceEReceipt }
       }
     }
@@ -146,6 +147,7 @@ class Entry:
     has_itemizations: bool | None = None
     parent_expense_id: str | None = None
     receipt_image_id: str = ''
+    attendee_count: int | None = None
     raw_date: str = ''
     raw_amount: str = ''
     note: str = ''
@@ -202,6 +204,7 @@ def entries(ctx, report_id: str, user_id: str, context_role: str) -> list[Entry]
             has_itemizations=meta.get('hasItemizations'),
             parent_expense_id=summary.get('parentExpenseId'),
             receipt_image_id=str(summary.get('receiptImageId') or ''),
+            attendee_count=summary.get('attendeeCount') if isinstance(summary.get('attendeeCount'), int) else None,
             raw_date=str(summary.get('transactionDate') or ''),
             raw_amount=str((summary.get('transactionAmount') or {}).get('value', '')),
             note='; '.join(x for x in (why_date, why_amount) if x)))

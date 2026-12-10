@@ -158,13 +158,94 @@ def test_edit_saved_and_verified_by_api(api):
     assert state.screen == []
 
 
-def test_attendee_plan_checks_names_on_screen_after_api_fields(api):
+def test_attendees_saved_and_verified_by_api_count(api, monkeypatch):
     driver, state = api
-    plan = fx.Plan(row(), None, '내부 직원간 식음료', comment='회의', attendee='me')
-    state.form['comment'] = {'stringValue': '다른 값'}
-    assert driver.verify_edit(plan) is False and state.screen == []   # 필드가 다르면 화면까지 안 간다
+    from src.concur_driver import Driver
+
+    def by_api(self, plan):
+        state.calls.append('attendees')
+        self.saved_attendees = 2
+        return '참석자 2명'
+    monkeypatch.setattr(Driver, '_attendees_by_api', by_api)
+    plan = fx.Plan(row(), None, '내부 직원간 식음료', comment='회의', attendee='me, kim')
     state.form['comment'] = {'stringValue': '회의'}
-    assert driver.verify_edit(plan) is True and state.screen == ['verify']
+    assert driver.verify_edit(plan) is False                  # 이번에 API로 보낸 적 없음 → 저장하게
+    driver.apply_edit(plan)
+    assert 'attendees' in state.calls
+    state.entries[0].attendee_count = 2
+    assert driver.verify_edit(plan) is True and state.screen == []
+    state.entries[0].attendee_count = 1
+    assert driver.verify_edit(plan) is False
+
+
+def test_attendees_put_by_screen_are_checked_on_screen(api, monkeypatch):
+    driver, state = api
+    from src.concur_driver import Driver
+    monkeypatch.setattr(Driver, '_attendees_by_api', lambda self, plan: (_ for _ in ()).throw(gq.NotSent('no')))
+    plan = fx.Plan(row(), None, '내부 직원간 식음료', comment='회의', attendee='me')
+    driver.apply_edit(plan)
+    assert 'apply_plan' in state.screen
+    state.form['comment'] = {'stringValue': '회의'}
+    assert driver.verify_edit(plan) is True and state.screen[-1] == 'verify'
+
+
+def lodging_api(state, monkeypatch):
+    monkeypatch.setattr(gq, 'lodging_fields', lambda page, eid, ci, co, loc, ch: {
+        'hotelCheckinDate': ci.isoformat(), 'hotelCheckoutDate': co.isoformat(),
+        'custom10': {'listItemId': 'L1', 'value': 'L1'}})
+    made = []
+
+    def itemize(page, eid, amounts):
+        made.append(amounts)
+        state.entries[0].has_itemizations = True
+        return gq.Saved(eid, False, (), ())
+    monkeypatch.setattr(gq, 'itemize', itemize)
+    monkeypatch.setattr(gq, 'itemized', lambda page, eid: state.entries[0].has_itemizations)
+    state.entries[0].has_itemizations = False
+    return made
+
+
+def test_lodging_all_by_api(api, monkeypatch):
+    driver, state = api
+    made = lodging_api(state, monkeypatch)
+    lodging = fx.Lodging(date(2026, 11, 12), date(2026, 11, 15), '국내', '')
+    plan = fx.Plan(row(amount=9600), 'LODNG', '숙박비', comment='출장', lodging=lodging)
+    assert driver.verify_edit(plan) is False and state.screen == []   # 유형이 아직 아님 → 숙박 칸 없이도 판정
+    driver.apply_edit(plan)
+    saves = [c[1] for c in state.calls if isinstance(c, tuple) and c[0] == 'save']
+    assert saves[0] == {'expenseTypeId': 'LODNG', 'comment': '출장'}
+    assert saves[1]['hotelCheckinDate'] == '2026-11-12' and made == [[3200, 3200, 3200]]
+    state.form['custom10'] = {'code': '국내', 'id': 'L1', 'listItemValue': '국내'}
+    assert driver.verify_edit(plan) is True and state.screen == []
+
+
+def test_lodging_existing_itemization_is_kept(api, monkeypatch):
+    driver, state = api
+    made = lodging_api(state, monkeypatch)
+    state.entries[0].has_itemizations = True
+    lodging = fx.Lodging(date(2026, 11, 12), date(2026, 11, 13), '', '')
+    driver.apply_edit(fx.Plan(row(), None, '숙박비', comment='출장', lodging=lodging))
+    assert made == []
+
+
+def test_lodging_partial_failure_is_not_retried_on_screen(api, monkeypatch):
+    driver, state = api
+    lodging_api(state, monkeypatch)
+    monkeypatch.setattr(gq, 'lodging_fields', lambda *a: (_ for _ in ()).throw(gq.NotSent('no custom10')))
+    lodging = fx.Lodging(date(2026, 11, 12), date(2026, 11, 13), '국내', '')
+    with pytest.raises(ar.AttachError, match='일부만'):
+        driver.apply_edit(fx.Plan(row(), 'LODNG', '숙박비', comment='출장', lodging=lodging))
+    assert 'apply_plan' not in state.screen
+
+
+def test_lodging_unknown_itemization_is_not_created(api, monkeypatch):
+    driver, state = api
+    made = lodging_api(state, monkeypatch)
+    monkeypatch.setattr(gq, 'itemized', lambda page, eid: None)
+    lodging = fx.Lodging(date(2026, 11, 12), date(2026, 11, 13), '', '')
+    with pytest.raises(ar.AttachError, match='명세'):
+        driver.apply_edit(fx.Plan(row(), None, '숙박비', lodging=lodging))
+    assert made == []
 
 
 def test_missing_form_field_falls_back_to_screen(api):

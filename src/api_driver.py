@@ -10,7 +10,10 @@
 - 보내기 전에 막힌 것(NotSent)만 화면으로 넘어간다. 보낸 뒤 결과를 모르면(MaybeSent)
   다시 보내지도, 화면으로 또 하지도 않는다 - 이중 저장이 된다.
 - 첨부는 '방금 올린 이미지 ID가 그 경비에 붙었나' 로 확인한다.
-- 결과 확인에서 API로 읽을 수 없는 것(참석자 명단, 숙박 명세 금액)은 화면으로 확인한다.
+- 결과 확인도 API다. 참석자는 목록 API의 참석자 수가 이번에 API로 저장한 인원과 같은지,
+  숙박 명세는 '명세 있음' 으로 본다(금액을 읽는 API는 없다 - 없을 때만 우리가 만든다).
+  숙박비는 유형·코멘트 → 날짜·위치·채널 → 명세를 모두 API로 저장한다.
+- 화면은 API가 보내기 전에 거부할 때의 예비 경로로만 남는다.
 
 끄려면 AUTO_CONCUR_NO_GRAPHQL=1 (다른 GraphQL 보완과 같은 스위치) - 그러면 DetailDriver.
 """
@@ -54,6 +57,9 @@ class ApiDetailDriver(DetailDriver):
     def __init__(self, page, report_url, folder):
         super().__init__(page, report_url, folder)
         self._attached: dict[str, str] = {}   # 경비 ID -> 이번 실행에서 붙인 이미지 ID
+        self._attendees: dict[str, int] = {}  # 경비 ID -> 이번 실행에서 API로 저장한 참석자 수
+        self._screen_attendees: set[str] = set()  # 참석자를 화면 경로로 넣은 경비
+        self.saved_attendees = None
         self.fallbacks = 0                    # 화면으로 넘어간 횟수 (로그용)
 
     # --- 읽기 -----------------------------------------------------------------
@@ -150,8 +156,67 @@ class ApiDetailDriver(DetailDriver):
         except gq.NotSent as why:
             self._fallback(why)
             return super().apply_edit(plan)
-        # 유형·목적·코멘트·참석자는 API, 숙박은 기존 경로(숙박 API + 필요한 곳만 화면).
-        return Driver.apply_edit(self, plan)
+        if plan.lodging:
+            return self._apply_lodging(plan)
+        # 유형·목적·코멘트·참석자는 API. 보내기 전에 막히면 Driver 가 화면으로 넘긴다.
+        self.saved_attendees = None
+        done = Driver.apply_edit(self, plan)
+        if plan.attendee:
+            if self.saved_attendees is None:
+                self._screen_attendees.add(plan.row.expense_id)  # 화면으로 넣었다 → 확인도 화면
+            else:
+                self._attendees[plan.row.expense_id] = self.saved_attendees
+                self._screen_attendees.discard(plan.row.expense_id)
+        return done
+
+    def _apply_lodging(self, plan):
+        """숙박비를 API로: ① 유형·코멘트 ② 날짜·숙박위치·채널 ③ 항목별 명세(없을 때만).
+
+        ①을 먼저 저장해야 상세 폼에 숙박 칸(custom10·custom16)이 생겨 이름으로 고를 수 있다.
+        아무것도 보내기 전에 막히면 기존 경로로 넘어간다. 보낸 뒤에 막히면 넘어가지 않는다 -
+        같은 값을 두 길로 보내지 않는다.
+        """
+        from .sheet import nightly_split
+        eid, lodging = plan.row.expense_id, plan.lodging
+        done, sent = [], False
+        try:
+            first = {}
+            if plan.type_code:
+                first['expenseTypeId'] = plan.type_code
+            if plan.comment:
+                first['comment'] = plan.comment
+            if first:
+                gq.save_fields(self.page, eid, first)
+                sent = True
+                done.append(f'유형->{plan.type_label}' if plan.type_code else '코멘트')
+                if plan.type_code and plan.comment:
+                    done.append('코멘트')
+            if (lodging.checkin and lodging.checkout) or lodging.location or lodging.channel:
+                gq.save_fields(self.page, eid, gq.lodging_fields(
+                    self.page, eid, lodging.checkin, lodging.checkout, lodging.location, lodging.channel))
+                sent = True
+                if lodging.nights:
+                    done.append(f'숙박 {lodging.checkin:%m/%d}~{lodging.checkout:%m/%d} ({lodging.nights}박)')
+                done += [n for n, v in (('숙박 위치', lodging.location), ('Booking channel', lodging.channel)) if v]
+            if lodging.nights:
+                gq.forget(self._report_id())
+                state = gq.itemized(self.page, eid)
+                if state is None:
+                    raise ar.AttachError('항목별 명세가 이미 있는지 확인하지 못해 만들지 않았습니다.')
+                if state is False:
+                    amounts = nightly_split(plan.row.amount or 0, lodging.nights)
+                    gq.itemize(self.page, eid, amounts)
+                    sent = True
+                    done.append(f'항목별 명세 {len(amounts)}건')
+                else:
+                    done.append('기존 항목별 명세 유지')
+        except gq.NotSent as why:
+            if sent:
+                raise ar.AttachError(f'숙박 정보 일부만 저장했습니다 ({", ".join(done)}). 나머지: {why}') from None
+            self._fallback(why)
+            return super().apply_edit(plan)
+        print('        → API 저장 · ' + ', '.join(done))
+        return ', '.join(done)
 
     # --- 결과 확인 --------------------------------------------------------------
     def _form_checks(self, plan) -> list[bool | None] | None:
@@ -159,24 +224,47 @@ class ApiDetailDriver(DetailDriver):
         fields = {f.get('id'): f for f in gq.existing_form_fields(self.page, plan.row.expense_id)
                   if isinstance(f, dict)}
 
-        def field(kind):
-            return next((fields[i] for i in FORM_IDS[kind] if i in fields), None)
+        def field(*ids):
+            return next((fields[i] for i in ids if i in fields), None)
         checks = []
-        for kind, expected in (('purpose', plan.purpose), ('comment', plan.comment)):
+        if plan.type_code:
+            # 유형부터 본다. 아직 안 바뀌었으면 그 유형의 칸(숙박 날짜 등)은 폼에 없을 수 있다.
+            one = field(*FORM_IDS['type'])
+            if one is None:
+                return None
+            if plan.type_code not in _form_value(one)[1]:
+                return [False]
+            checks.append(True)
+        texts = [('purpose', plan.purpose), ('comment', plan.comment)]
+        if plan.lodging is not None or plan.is_lodging:
+            texts = [('comment', plan.comment)]  # 숙박비 상세에는 비즈니스 목적 칸이 없다
+        for kind, expected in texts:
             if expected:
-                one = field(kind)
+                one = field(*FORM_IDS[kind])
                 if one is None:
                     return None
                 checks.append(same_text(_form_value(one)[0], expected))
-        if plan.type_code:
-            one = field('type')
-            if one is None:
-                return None
-            checks.append(plan.type_code in _form_value(one)[1])
+        lodging = plan.lodging
+        if lodging is not None:
+            if lodging.nights:
+                for field_id, day in (('hotelCheckinDate', lodging.checkin), ('hotelCheckoutDate', lodging.checkout)):
+                    one = field(field_id)
+                    if one is None:
+                        return None
+                    checks.append(_form_value(one)[0][:10] == day.isoformat())
+            for field_id, label in (('custom10', lodging.location), ('custom16', lodging.channel)):
+                if label:
+                    one = field(field_id)
+                    if one is None:
+                        return None
+                    shown, codes = _form_value(one)
+                    want = label.strip().casefold()
+                    checks.append(want in {c.strip().casefold() for c in codes | {shown}})
         return checks
 
     def verify_edit(self, plan):
         self._read_only_on = None
+        eid = plan.row.expense_id
         try:
             self._same_expense(plan.row)
             checks = self._form_checks(plan)
@@ -187,8 +275,20 @@ class ApiDetailDriver(DetailDriver):
             self._fallback('상세 폼에서 대조할 칸을 찾지 못했습니다')
             return super().verify_edit(plan)
         if any(value is False for value in checks):
-            return False  # 아직 반영 전이다. 참석자·명세를 더 볼 필요가 없다
-        if plan.attendee or plan.lodging:
-            # 참석자 명단·숙박 명세 금액은 읽는 API가 아직 없다. 그 부분만 화면으로 본다.
-            return super().verify_edit(plan)
+            return False  # 아직 반영 전이다
+        if plan.lodging is not None and plan.lodging.nights:
+            # 명세 금액은 읽는 API가 없다. 명세가 있는지로 본다 - 없을 때만 우리가 만들었다.
+            checks.append(bool(self._entry(eid).has_itemizations))
+        if plan.attendee:
+            if eid in self._screen_attendees:
+                return super().verify_edit(plan)  # 화면으로 넣은 참석자는 화면으로 확인
+            saved = self._attendees.get(eid)
+            if saved is None:
+                # 이번 실행에서 API로 보낸 적이 없다. 명단은 통째로 교체되므로 다시 보내도
+                # 결과가 같다 - '아직 안 됨' 으로 두고 저장하게 한다.
+                return False
+            count = self._entry(eid).attendee_count
+            checks.append(None if count is None else count == saved)
+        if any(value is False for value in checks):
+            return False
         return None if any(value is None for value in checks) else True
