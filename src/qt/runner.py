@@ -36,7 +36,7 @@ class _Writer:
 class StepRunner(QObject):
     log = Signal(str)
     note = Signal(str)
-    finished = Signal(str)
+    finished = Signal(str, bool)  # (마지막 문구, 오류·실패 없이 끝났나)
     ask = Signal(object)      # (message, threading.Event)
     confirm = Signal(object)  # (message, action, threading.Event, answer list)
 
@@ -67,8 +67,10 @@ class StepRunner(QObject):
             sys.stdout = sys.stderr = writer
             console.set_prompt(self._ask)
             console.set_confirmation(self._confirm)
+            ok = False
             try:
                 result = work()
+                ok = not result  # 단계 함수는 성공하면 0/None, 실패·보류가 있으면 참 값을 돌려준다
                 suffix = getattr(result, 'summary', None) or (
                     '일부 작업이 실패했습니다. 위 오류를 확인해 주세요.' if result else '마쳤습니다.')
                 end = f'\n{title}: {suffix}\n'
@@ -83,7 +85,7 @@ class StepRunner(QObject):
                 sys.stdout = sys.__stdout__
                 sys.stderr = sys.__stderr__
             self.busy = False
-            self.finished.emit(end)
+            self.finished.emit(end, ok)
 
         threading.Thread(target=run, daemon=True).start()
         return True

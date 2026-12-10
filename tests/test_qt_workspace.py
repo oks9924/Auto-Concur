@@ -218,3 +218,29 @@ def test_formats_dialog_saves_codes(window, monkeypatch):
     dialog.dates.setCurrentText('일 / 월 / 년')
     dialog.save()
     assert saved[0]['concur_date_order'] == 'DMY' and window.cfg['concur_date_order'] == 'DMY'
+
+
+def test_successful_step_returns_to_workspace(window):
+    window._start('성공 단계', lambda: None)
+    assert window.pages.currentIndex() == 2           # 도는 동안은 로그
+    wait_until(lambda: not window.runner.busy and window.next_button.isEnabled())
+    assert window.pages.currentIndex() == 0           # 끝나면 작업 공간으로
+    assert '성공 단계: 마쳤습니다.' in window.status_label.text()
+
+
+@pytest.mark.parametrize('work', [lambda: 1, lambda: (_ for _ in ()).throw(RuntimeError('x'))])
+def test_failed_step_stays_on_log(window, work):
+    window._start('실패 단계', work)
+    wait_until(lambda: not window.runner.busy and window.next_button.isEnabled())
+    assert window.pages.currentIndex() == 2
+
+
+def test_ai_and_project_buttons_on_workspace(window, monkeypatch):
+    from src import secret_store
+    assert window.ai_button.isVisibleTo(window) and window.favorites_button.isVisibleTo(window)
+    monkeypatch.setattr(secret_store, 'load', lambda: None)
+    window._update_ai_buttons()
+    assert not window.projects_button.isVisibleTo(window) and 'AI 키' in window.ai_hint.text()
+    monkeypatch.setattr(secret_store, 'load', lambda: 'key')
+    window._update_ai_buttons()
+    assert window.projects_button.isVisibleTo(window) and window.ai_hint.text() == ''

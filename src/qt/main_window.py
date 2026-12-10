@@ -262,8 +262,31 @@ class MainWindow(QMainWindow):
         self.attendee.setPlaceholderText('여러 명: 쉼표로 구분')
         grid.addWidget(self.attendee, 3, 1, 1, 2)
         self.inputs.append(self.attendee)
+
+        # 자주 여는 설정은 왼쪽 아래 메뉴 대신 여기서 바로 연다
+        grid.addWidget(label('AI · 참석자'), 4, 0)
+        tools = QHBoxLayout()
+        self.ai_button = button('✨ AI 설정', slot=self.show_ai_settings)
+        self.projects_button = button('프로젝트 관리', slot=self.show_projects)
+        self.favorites_button = button('자주 쓰는 참석자', slot=self.show_favorites)
+        for b in (self.ai_button, self.projects_button, self.favorites_button):
+            tools.addWidget(b)
+            self.action_buttons.append(b)
+        self.ai_hint = label('', 'sub')
+        tools.addSpacing(8)
+        tools.addWidget(self.ai_hint)
+        tools.addStretch(1)
+        grid.addLayout(tools, 4, 1, 1, 2)
+        self._update_ai_buttons()
         grid.setColumnStretch(1, 1)
         return box
+
+    def _update_ai_buttons(self) -> None:
+        """프로젝트 관리는 AI 키가 있을 때만 쓸모가 있다(AI가 문장에 넣을 프로젝트)."""
+        from .. import secret_store
+        has_key = bool(secret_store.load())
+        self.projects_button.setVisible(has_key)
+        self.ai_hint.setText('' if has_key else 'AI 키를 넣으면 경비 입력에서 [AI로 빈칸 채우기]와 프로젝트 관리를 쓸 수 있습니다.')
 
     # --- 상태 표시 ------------------------------------------------------------
     def schedule_refresh(self) -> None:
@@ -394,10 +417,12 @@ class MainWindow(QMainWindow):
         answer.append(value)
         done.set()
 
-    def _on_finished(self, text: str) -> None:
+    def _on_finished(self, text: str, ok: bool = False) -> None:
         self.log.append(text)
         self.set_busy(False, text.strip())
         self.refresh()
+        if ok:  # 오류·실패 없이 끝났으면 작업 공간으로 돌아가 다음 할 일을 보여 준다. 아니면 로그에 남는다
+            self.show_page(0)
 
     def step_download(self) -> None:
         try:
@@ -492,6 +517,7 @@ class MainWindow(QMainWindow):
         from .ai_ui import AISettings
         AISettings(self.cfg, self).exec()
         self.cfg = settings.load() | {'downloads_dir': self.cfg.get('downloads_dir', '')}
+        self._update_ai_buttons()
 
     def show_projects(self) -> None:
         from .ai_ui import ProjectManager
