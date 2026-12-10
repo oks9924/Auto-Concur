@@ -57,7 +57,11 @@ MODAL_GONE_JS = "() => {" + s.PANEL_FN + " return !panel(); }"
 # 이름(firstName 또는 preferredName)의 토막이 순서와 상관없이 모두 들어 있는 결과를 그 사람으로 본다.
 # 결과를 찾는 곳: 확인된 검색 팝오버 안 / 확인된 참석자 창 안 / 검색창·콤보박스가 aria(controls·owns·
 # activedescendant·labelledby)로 이어 둔 목록. 경비 상세 폼을 품은 조상이 있으면 받지 않는다.
-# 이어지지 않은 채 새로 생긴 목록은 세기만 하고(`unlinked_fresh`) 받지 않는다.
+# 이어지지 않은 채 새로 생긴 목록: 2026-12-10 여덟 번째 실측에서 결과 목록이 aria 로 이어지지 않은 곳(포털로 보임)에
+# 그려졌다. 그래서 이런 목록은 다음을 **모두** 만족할 때만 받는다 - 이어진 목록·팝오버·창 안의 결과가 하나도 없고,
+# 치기 전에 없던(새로 생긴) 이어지지 않은 목록이 **딱 하나**이고, 초점이 참석자 창 안에 있고, 그 목록 안에서
+# 후보와 맞는 결과가 **딱 하나**이며, 그 목록이 경비 상세 폼 밑에 있지 않고, 초점 있는 검색창 **바로 밑**(상자 위치)일 때.
+# role="option" 이 없는 줄(div·li·button)도 새로 생긴 목록 틀의 줄 글자로 맞춘다. 아니면 세기만 한다(`unlinked_fresh`).
 # 진단에는 글자를 남기지 않는다: 결과마다 어디서 찾았는지, 메일·성·이름이 들어 있는지(참/거짓), 글자 수뿐.
 OPTION_FN = s.PANEL_FN + fe.REAL_ATTENDEE_FN + r"""
   const low = (t) => (t || '').toLowerCase().replace(/\s+/g, ' ').trim();
@@ -102,23 +106,84 @@ OPTION_FN = s.PANEL_FN + fe.REAL_ATTENDEE_FN + r"""
     found = found.filter(o => !found.some(x => x !== o && o.contains(x)));  // 가장 안쪽 것만
     const items = [], counts = {popover: 0, panel: 0, linked_listbox: 0};
     let unlinked = 0;
+    const oldSet = window.__autoOldEls;                                    // 치기 전에 있던 모든 요소(없으면 '새것' 판단 불가)
+    const isFresh = (el) => !!oldSet && !oldSet.has(el) && !el.closest('[data-auto-old-option]');
+    const lists = new Map();                                               // 새로 생긴 이어지지 않은 목록 -> 결과 줄들
+    const add = (root, row) => { if (!lists.has(root)) lists.set(root, new Set()); lists.get(root).add(row); };
     for (const o of found) {
       const w = where(o);
       if (!w || underForm(o) && w !== 'panel') {
-        if (!o.closest('[data-auto-old-option]')) unlinked += 1;
+        if (!isFresh(o)) continue;                                         // 치기 전부터 있던 것
+        add(o.closest('[role="listbox"]') || o.parentElement || o, o);
         continue;
       }
       counts[w] += 1;
       items.push(Object.assign({where: w, el: o}, judge(who, o.innerText)));
     }
-    const hits = focus ? items.filter(x => x.match) : [];
+    // role="option" 이 없는 줄(div·li·button 등): 새로 생긴 목록 틀(또는 body 바로 밑의 새 포털)의 줄을 줄 글자로 맞춘다
+    const LIST = '[role="listbox"], [role="menu"], [role="grid"], [role="list"], ul, ol';
+    const ROW = '[role="option"], [role="menuitem"], [role="row"], [role="listitem"], li';
+    const boxes = [...document.querySelectorAll(LIST), ...[...document.body.children].filter(x => x.matches('div, section'))]
+      .filter(r => isFresh(r) && visible(r) && !(a && r.contains(a)) && !(p && r.contains(p)) && !(pop && r.contains(pop)));
+    for (let r of boxes) {
+      if (lists.has(r) || [...lists.keys()].some(k => r.contains(k) || k.contains(r))) continue;
+      if (boxes.some(x => x !== r && r.contains(x))) continue;            // 가장 안쪽 틀만
+      if (r.querySelector('input, textarea, select, [contenteditable="true"]')) continue;
+      let rows = [...r.querySelectorAll(ROW)];
+      if (!rows.length) {
+        while (r.children.length === 1 && r.firstElementChild.children.length) r = r.firstElementChild;  // 감싸기만 한 틀은 내려간다
+        rows = [...r.children];
+      }
+      rows = rows.filter(x => visible(x) && isRealAttendee(x) && (x.innerText || '').trim());
+      rows = rows.filter(x => !rows.some(y => y !== x && x.contains(y)));  // 가장 안쪽 줄만
+      for (const x of rows) add(r, x);
+    }
+    for (const rows of lists.values()) unlinked += rows.size;
+    const dlg = (n) => n && n.closest('[role="dialog"], [role="alertdialog"], dialog');
+    const placeOf = (r) => (p && p.contains(r)) ? 'in_dialog' : (pop && pop.contains(r)) ? 'in_popover'
+      : dlg(r) ? 'other_dialog' : 'body_portal';
+    const hooksOf = (r) => {                                                // 훅 이름(고정된 식별자)만. 값은 없다
+      const h = [];
+      for (let n = r; n && n !== document.body && h.length < 4; n = n.parentElement) {
+        const v = n.getAttribute && n.getAttribute('data-nuiexp');
+        if (v) h.push(v);
+      }
+      return h;
+    };
+    // 검색창 바로 밑인가: 목록 위쪽이 검색창 아래쪽 근처(겹침 8px ~ 아래로 300px)이고 가로로 겹친다
+    const typing = a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable) ? a : null;
+    const belowOf = (r) => {
+      if (!typing) return {below_input: false, gap_px: null};
+      const i = typing.getBoundingClientRect(), b = r.getBoundingClientRect(), gap = Math.round(b.top - i.bottom);
+      return {below_input: gap >= -8 && gap <= 300 && b.left < i.right && b.right > i.left, gap_px: gap};
+    };
+    const fresh = [...lists.entries()].map(([root, rows]) => Object.assign({root,
+      under_form: [...rows].some(underForm) || isForm(root),
+      judged: [...rows].map(o => Object.assign({el: o}, judge(who, o.innerText)))}, belowOf(root)));
+    let verdict = 'none', hits = [];
+    if (fresh.length) {
+      const only = fresh[0], ok = only.judged.filter(x => x.match);
+      verdict = items.length ? 'linked_present' : fresh.length !== 1 ? 'lists_' + fresh.length
+        : !focus ? 'focus_outside' : only.under_form ? 'under_form' : !only.below_input ? 'not_below_input'
+        : ok.length !== 1 ? 'matches_' + ok.length : 'accepted';
+      if (verdict === 'accepted') hits = [Object.assign({where: 'unlinked_fresh'}, ok[0])];
+    }
+    if (verdict !== 'accepted') hits = focus ? items.filter(x => x.match) : [];
+    const unlinkedLists = fresh.slice(0, 5).map(f => ({role: f.root.getAttribute('role'),
+      tag: f.root.tagName.toLowerCase(), options: f.judged.length, placement: placeOf(f.root),
+      body_child: f.root.parentElement === document.body, under_form: f.under_form, hooks: hooksOf(f.root),
+      below_input: f.below_input, gap_px: f.gap_px,
+      items: f.judged.slice(0, 10).map(x => ({tag: x.el.tagName.toLowerCase(), role: x.el.getAttribute('role'),
+        matches_email: x.contains_email, matches_name_tokens: x.contains_last && x.contains_first}))}));
     return {hits, diag: {options: items.length, where: counts, unlinked_fresh: unlinked, focus_in_dialog: focus,
-      matched: hits.length, items: items.slice(0, 10).map(({el, match, ...rest}) => rest)}};
+      matched: hits.length, items: items.slice(0, 10).map(({el, match, ...rest}) => rest),
+      unlinked_lists: unlinkedLists, unlinked_verdict: verdict}};
   };
 """
 # 치기 전에 떠 있던 결과를 표시한다(새로 생긴 이어지지 않은 목록을 세려고).
 MARK_OLD_OPTIONS_JS = """() => {
   document.querySelectorAll('[role="option"], [role="listbox"]').forEach(e => e.setAttribute('data-auto-old-option', '1'));
+  window.__autoOldEls = new WeakSet(document.querySelectorAll('body *'));  // 줄 틀이 새로 생겼는지 보려고(DOM 은 건드리지 않는다)
   return true;
 }"""
 OPTIONS_JS = "(c) => {" + OPTION_FN + " return scan(c).diag; }"

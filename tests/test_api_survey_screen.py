@@ -30,17 +30,32 @@ document.addEventListener('input', e => {
     query: 'query GetAttendeesByPredictiveSearch($searchTerms: String!) { a(q: $searchTerms) { atnKey } }'})})
     .catch(() => {});   // 화면의 검색 요청(조사는 응답에서 그 사람을 읽는다)
   const texts = window.TEXTS || Array(window.OPTIONS || 1).fill('Hong Gildong');
-  const html = texts.map(x => '<li role="option" onmousedown="pick()">' + x + '</li>').join('');
+  const tag = window.ROWTAG;        // role 없는 줄(div·button 등). 이때 목록 틀도 role 없는 div 포털이다
+  const html = tag ? '<div class="wrap">' + texts.map(x => '<' + tag + ' onmousedown="pick()" onclick="pick()">' + x
+      + '</' + tag + '>').join('') + '</div>'
+    : texts.map(x => '<li role="option" onmousedown="pick()">' + x + '</li>').join('');
+  if (window.BOTH) document.getElementById('opts').innerHTML = '<li role="option">Kim Chulsoo</li>';
   if (window.OUTSIDE) {             // 결과가 팝오버 밖, body 끝의 목록에 그려진다
     let box = document.getElementById('outside');
     if (!box) {
-      box = document.createElement('ul');
+      box = document.createElement(tag ? 'div' : 'ul');
       box.id = 'outside';
-      box.setAttribute('role', 'listbox');
-      box.style.cssText = 'position:fixed;top:560px;left:520px;width:300px;height:80px';
+      if (!tag) box.setAttribute('role', 'listbox');
+      box.style.cssText = 'position:fixed;top:' + (window.FAR ? 5 : 560) + 'px;left:520px;width:300px;height:80px';
       document.body.appendChild(box);
     }
     box.innerHTML = html;
+    if (window.OUTSIDE === 2) {     // 이어지지 않은 목록이 둘 생긴다
+      let two = document.getElementById('outside2');
+      if (!two) {
+        two = box.cloneNode(false);
+        two.id = 'outside2';
+        two.style.top = '650px';
+        document.body.appendChild(two);
+      }
+      two.innerHTML = html;
+    }
+    if (window.BLUR) setTimeout(() => document.activeElement && document.activeElement.blur(), 0);  // 초점이 창 밖으로
     return;
   }
   document.getElementById(e.target.id === 'popin' ? 'popopts' : 'opts').innerHTML = html;
@@ -56,6 +71,13 @@ function pop(mode) {
     + '><ul id="popopts"></ul>';
   document.body.appendChild(d);
   if (mode === 'focus') setTimeout(() => document.getElementById('popin').focus(), 0);
+}
+if (window.PRE) {                   // 치기 전부터 있던(빈) 이어지지 않은 목록
+  const box = document.createElement('ul');
+  box.id = 'outside';
+  box.setAttribute('role', 'listbox');
+  box.style.cssText = 'position:fixed;top:560px;left:520px;width:300px;height:80px';
+  document.addEventListener('DOMContentLoaded', () => document.body.appendChild(box));
 }
 function pick() {
   document.querySelectorAll('#opts, #outside').forEach(x => { x.innerHTML = ''; });
@@ -399,11 +421,72 @@ def test_options_in_a_linked_listbox_outside_the_popover(screen):
     assert out['options_seen']['where'] == {'popover': 0, 'panel': 0, 'linked_listbox': 1}
 
 
-def test_options_in_an_unlinked_listbox_are_counted_but_never_picked(screen):
+# --- 여덟 번째 실측: 결과 목록이 aria 로 이어지지 않은 곳(body 끝 포털)에 그려졌다 -------------
+def test_one_fresh_unlinked_list_with_one_match_is_picked(screen):
     show, notes = screen
     out = add(show(FORM % '' + POPOVER, OUTSIDE=1))
+    assert out['saved'] is True and out['matching_options'] == 1 and 'save-inside' in notes
+    assert 'save-outside' not in notes and typed_into(notes) == ['popin']
+    seen = out['options_seen']
+    assert seen['unlinked_fresh'] == 1 and seen['options'] == 0 and seen['unlinked_verdict'] == 'accepted'
+    assert seen['unlinked_lists'] == [{'role': 'listbox', 'tag': 'ul', 'options': 1, 'placement': 'body_portal',
+                                       'body_child': True, 'under_form': False, 'hooks': [],
+                                       'below_input': True, 'gap_px': seen['unlinked_lists'][0]['gap_px'],
+                                       'items': [{'tag': 'li', 'role': 'option', 'matches_email': False,
+                                                  'matches_name_tokens': True}]}]
+    assert 0 <= seen['unlinked_lists'][0]['gap_px'] <= 300
+
+
+def test_fresh_unlinked_list_is_matched_by_email_too(screen):
+    show, notes = screen
+    out = add(show(FORM % '' + POPOVER, OUTSIDE=1, TEXTS=['GH · gh.long@x.com'],
+                   people=[dict(HONG, emailAddress='gh.long@x.com')]))
+    assert out['saved'] is True and out['options_seen']['unlinked_lists'][0]['items'] == [
+        {'tag': 'li', 'role': 'option', 'matches_email': True, 'matches_name_tokens': False}]
+
+
+@pytest.mark.parametrize('flags, verdict, reason', [
+    ({'TEXTS': ['Kim Chulsoo']}, 'matches_0', '(0건)'),
+    ({'TEXTS': ['Hong Gildong', 'Hong Gildong (Sales)']}, 'matches_2', '(0건)'),
+    ({'OUTSIDE': 2}, 'lists_2', '(0건)'),
+    ({'BLUR': 1}, 'focus_outside', '(0건)'),
+    ({'FAR': 1}, 'not_below_input', '(0건)'),
+    ({'ROWTAG': 'div', 'TEXTS': ['Hong Gildong', 'Hong Gildong (Sales)']}, 'matches_2', '(0건)'),
+    ({'BOTH': 1}, 'linked_present', '(0건)'),
+])
+def test_fresh_unlinked_list_is_refused_unless_everything_is_unique(screen, flags, verdict, reason):
+    show, notes = screen
+    out = add(show(FORM % '' + POPOVER, **dict({'OUTSIDE': 1}, **flags)))
+    assert out['saved'] is False and reason in out['reason']
+    assert 'save-inside' not in notes and 'save-outside' not in notes and out['options_seen']['unlinked_verdict'] == verdict
+    assert not any(n.startswith('pick') for n in notes)
+
+
+@pytest.mark.parametrize('tag', ['div', 'button', 'li'])
+def test_fresh_unlinked_rows_without_role_option_are_matched_by_text(screen, tag):
+    """실측: 이름을 치면 검색창 바로 밑에 그 사람이 뜬다. 줄에 role 이 없어도 글자로 맞춰 그 한 줄을 누른다."""
+    show, notes = screen
+    out = add(show(FORM % '' + POPOVER, OUTSIDE=1, ROWTAG=tag, TEXTS=['Hong Gildong · gildong.hong@x.com', 'Kim Chulsoo']))
+    assert out['saved'] is True and out['matching_options'] == 1 and 'save-inside' in notes
+    seen = out['options_seen']
+    assert seen['unlinked_verdict'] == 'accepted' and seen['unlinked_fresh'] == 2
+    one = seen['unlinked_lists'][0]
+    assert one['role'] is None and one['tag'] == 'div' and one['placement'] == 'body_portal' and one['below_input']
+    assert [x['matches_name_tokens'] for x in one['items']] == [True, False] and one['items'][0]['tag'] == tag
+
+
+def test_unlinked_list_that_existed_before_typing_is_not_fresh(screen):
+    show, notes = screen
+    out = add(show(FORM % '' + POPOVER, OUTSIDE=1, PRE=1))
     assert out['saved'] is False and '(0건)' in out['reason'] and 'save-inside' not in notes
-    assert out['options_seen']['unlinked_fresh'] == 1 and out['options_seen']['options'] == 0
+    assert out['options_seen']['unlinked_fresh'] == 0 and out['options_seen']['unlinked_verdict'] == 'none'
+
+
+def test_unlinked_diagnostic_keeps_no_option_text(screen):
+    show, notes = screen
+    out = add(show(FORM % '' + POPOVER, OUTSIDE=2, TEXTS=['Hong Gildong', 'Kim Chulsoo']))
+    shown = json.dumps(out, ensure_ascii=False)
+    assert out['saved'] is False and 'Gildong' not in shown and 'Chulsoo' not in shown and 'gildong.hong@' not in shown
 
 
 def test_diagnostic_keeps_no_option_text(screen):

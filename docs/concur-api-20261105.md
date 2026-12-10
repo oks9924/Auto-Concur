@@ -869,3 +869,12 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
     (`키(policyExpenseTypes)`). 유형 키 관계(`_type_key_relations`)도 이 꼴을 읽는다.
   - **검색 유형 키.** 화면이 보낸 `includeAtnTypeKeys [2, 2001]` 은 EMPLOYEE·SYSEMP 였다. GetAttendeeTypes 의 10개 전부로
     다시 보내도 후보 1명으로 됐다 - 전체 키로 묻는 지금 기본값을 바꿀 이유는 없다.
+- **2026-12-10 여덟 번째 조사(89edcdb) - 참석자 결과 목록은 aria 로 이어져 있지 않다.** 화면의 검색 요청은 나갔고
+  후보 1명이 왔다. 사용자가 지켜본 화면에서도 검색창 바로 밑에 그 사람이 떴다. 그런데 찾는 쪽은 팝오버·창·이어진 목록에서
+  0건이었다(`unlinked_fresh: 1`, `focus_in_dialog: true`). 결과 목록이 검색창과 aria(controls·owns) 로 이어지지 않은
+  곳(포털로 보임)에 그려진다. 그래서 이제 이어지지 않은 새 목록은 이럴 때만 받는다: 이어진 결과가 없고, 치기 전에 없던
+  목록이 딱 하나이고, 초점이 참석자 창 안이고, 그 목록이 검색창 바로 밑(상자 위치)에 있고, 경비 폼 밑이 아니고,
+  후보(메일 또는 성·이름 토막)와 맞는 줄이 딱 하나일 때. 줄에 `role="option"` 이 없어도(div·li·button) 줄 글자로 맞춘다.
+  진단 `unlinked_lists`(role·tag·줄 수·자리·훅·검색창 밑인지, 줄마다 메일/이름이 맞는지 참·거짓만)와
+  `unlinked_verdict` 가 남는다.
+  - **GetAttendeeTypes:** `forEmpKey` 가 null 이어도 빈 값이어도 10건이 온다. `userId` 를 넣으면 null(데이터 없음)이다.
