@@ -47,6 +47,9 @@ def operations(text):
 
 def test_부를_수_있는_작전이_이것뿐이다():
     found = operations((SRC / 'concur_graphql.py').read_text(encoding='utf-8'))
+    # 화면 문서를 그대로 옮겨 둔 모듈도 우리가 보내는 것이다
+    for path in sorted(SRC.glob('concur_*_document.py')):
+        found |= operations(path.read_text(encoding='utf-8'))
     assert found == ALLOWED, f'늘었거나 줄었습니다: {found ^ ALLOWED}'
 
 
