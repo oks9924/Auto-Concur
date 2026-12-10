@@ -13,7 +13,6 @@ from src import api_survey as s
 from src import api_survey_testdata as td
 from src import concur_graphql as gq
 from src import console
-from src import fix_expenses as fe
 
 
 def test_survey_never_writes():
@@ -122,7 +121,9 @@ PAGE_SEARCH = ('query GetAttendeesByPredictiveSearch($searchTerms: String!, $log
                '    attendees { atnKey firstName lastName emailAddress }\n  }\n}')
 EXISTING = 'query GetExpenseAttendees($entryId: ID!) { expenseAttendees(entryId: $entryId) { atnKey firstName } }'
 PERSON = {'atnKey': 'K' * 20, 'firstName': 'Gildong', 'lastName': 'Hong', 'emailAddress': 'gildong.hong@x.com'}
-BOX = {'selector': '[data-auto-target="1"]', 'how': '라벨로 찾은 콤보박스의 입력창', 'input': True}
+BOX = {'selector': '[data-auto-attendee-panel="1"] [data-auto-target="1"]', 'how': '라벨이 이름·이메일 검색',
+       'input': True, 'panel': 'attendee', 'title': '참석자'}
+FOUND = {'found': True, 'route': '주소(modal=attendees)', 'panel': 'attendee', 'title': '참석자', 'how': BOX['how']}
 
 
 class Concur:
@@ -130,17 +131,19 @@ class Concur:
 
     def __init__(self, monkeypatch, rows, our_search_works=True, search_box=BOX):
         self.rows, self.our_search_works = list(rows), our_search_works
-        self.posts, self.clicked, self.typed, self.visited, self.handlers = [], [], [], [], {}
-        self.saved_attendee = self.option_picked = self.typed_here = False
+        self.posts, self.clicked, self.typed, self.visited, self.handlers, self.keys = [], [], [], [], {}, []
+        self.saved_attendee = self.option_picked = False
         self.context = SimpleNamespace(request=SimpleNamespace(post=self.post))
         self.url = URL
-        self.keyboard = SimpleNamespace(press=lambda key: None, type=self.type)
+        self.keyboard = SimpleNamespace(press=self.keys.append)
         self.answers = {
-            s.SEARCH_BOX_JS: lambda arg: search_box,
-            fe.ATTENDEE_NAMES_JS: lambda arg: ['Hong Gildong'] if self.option_picked else [],
+            s.FIND_SEARCH_JS: lambda arg: search_box,
+            s.FOCUS_OK_JS: lambda arg: search_box is not None,
+            s.FORM_VALUES_JS: lambda arg: {'vendorName': 'X'},
+            td.ROWS_IN_PANEL_JS: lambda arg: {'rows': int(self.option_picked), 'matching': int(self.option_picked)},
             td.COUNT_OPTIONS_JS: lambda arg: 1,
-            fe.SELECT_ATTENDEE_OPTION_JS: lambda arg: '[data-auto-target="1"]',
-            fe.HAS_ATTENDEE_ROW_JS: lambda arg: self.option_picked,
+            td.SELECT_OPTION_JS: lambda arg: 'OPTION',
+            td.SAVE_READY_JS: lambda arg: True,
             td.MODAL_GONE_JS: lambda arg: self.saved_attendee,
         }
         monkeypatch.setattr(gq, 'ids', lambda page: ('R1', 'U1', 'TRAVELER'))
@@ -170,7 +173,6 @@ class Concur:
 
     def goto(self, url, **kw):
         self.visited.append(url)
-        self.typed_here = False
         if 'modal=attendees' not in url:
             return
         self.emit('https://eu2.concursolutions.com' + gq.LEGACY_PATH,
@@ -182,15 +184,18 @@ class Concur:
 
     def click(self, selector):
         self.clicked.append(selector)
-        if selector == fe.ATTENDEE_SAVE:
+        if selector == td.SAVE_IN_PANEL:
             self.saved_attendee = True
             self.rows[0]['summary']['attendeeCount'] = 1
-        elif self.typed_here:
+        elif selector == 'OPTION':
             self.option_picked = True
 
-    def type(self, text, delay=0):
+    def press(self, selector, key):
+        assert selector == BOX['selector']                    # 확인된 창 안의 입력창에만
+
+    def type(self, selector, text, delay=0):
+        assert selector == BOX['selector']
         self.typed.append(text)
-        self.typed_here = True
         self.emit(gq.ENDPOINT, {'operationName': 'GetAttendeesByPredictiveSearch', 'query': PAGE_SEARCH,
                                 'variables': {'searchTerms': text, 'loginId': 'boss@x.com'}},
                   {'data': {'attendeesByPredictiveSearch': {'attendees': [PERSON]}}})
@@ -257,9 +262,11 @@ def test_full_run_against_fake_concur(monkeypatch):
     assert out['attendee_search']['people'][0]['picked_uniquely'] is True
     screen = out['attendee_screen_calls']
     assert screen['expense']['picked_by'] == '참석자 있음 + 식음료 유형'
-    assert page.typed == ['gildong.hong'] and fe.ATTENDEE_SAVE not in page.clicked    # 치기만 하고 저장하지 않는다
+    assert page.typed == ['gildong.hong'] and td.SAVE_IN_PANEL not in page.clicked    # 치기만 하고 저장하지 않는다
     assert page.visited[-1] == URL
-    assert screen['search_box'] == {'found': True, 'how': BOX['how'], 'typed': True, 'search_request_seen': True}
+    assert screen['search_box'] == dict(FOUND, typed=True, search_request_seen=True)
+    assert screen['leaving'] == {'form_changed': False, 'unsaved_prompt': False, 'browser_asked_on_leave': []}
+    assert page.keys == ['Escape']                            # 친 뒤에는 Escape 로 닫고 나온다
     calls = {c['call']: c for c in screen['calls']}
     assert calls['Attendee.GetAttendeeTypes']['switch_headers']['camelcase'] == 'Y'      # 구형 라우터는 전과 같이
     search = calls['GetAttendeesByPredictiveSearch']
@@ -293,12 +300,14 @@ def test_our_search_error_is_recorded_and_page_document_is_resent(monkeypatch):
 
 def test_screen_calls_survive_when_search_box_is_missing(monkeypatch):
     page = Concur(monkeypatch, [entry('M1', 'MEALS', 'Individual Meals')], search_box=None)
-    page.answers[s.SEARCH_BOX_DUMP_JS] = lambda arg: {'inDialog': True, 'comboboxes': [], 'inputs': []}
+    page.answers[s.SCREEN_DUMP_JS] = lambda arg: {'dialogs': [], 'expenseFormVisible': True, 'hooks': []}
     monkeypatch.setattr(console, 'confirm_action', lambda message, action: False)
     out = run(page, {})                                     # 기본 참석자도 없다 -> 'ki'
     screen = out['attendee_screen_calls']
     assert screen['search_term'] == '기본값(ki)' and page.typed == []
-    assert screen['search_box'] == {'found': False, 'screen': {'inDialog': True, 'comboboxes': [], 'inputs': []}}
+    assert screen['search_box'] == {'found': False, 'url_route': '참석자 창이 열리지 않았습니다', 'openers_tried': [],
+                                    'screen': {'dialogs': [], 'expenseFormVisible': True, 'hooks': []}}
+    assert page.keys == [] and page.clicked == []           # 아무것도 누르지도 치지도 않았다
     assert [c['call'] for c in screen['calls']] == ['Attendee.GetAttendeeTypes', 'GetExpenseAttendees']
     assert 'skipped' in out['attendee_search_variants']['page_request_resent']
     assert out['test_data']['attendee']['reason'] == '설정에 기본 참석자가 없습니다'
@@ -332,7 +341,7 @@ def test_declined_confirmation_writes_nothing(monkeypatch):
     assert "Parking 유형, 100 THB" in message and td.MARK in message and "'gildong.hong'" in message
     assert '2026-11-20 · 5,000 KRW' in message                   # 어느 경비를 바꿀지 (콘솔에만)
     assert '제출하지 않은 리포트에서만 실행하세요' in message      # 상태를 읽지 못했다
-    assert page.writes() == [] and fe.ATTENDEE_SAVE not in page.clicked
+    assert page.writes() == [] and td.SAVE_IN_PANEL not in page.clicked
     assert sum('modal=attendees' in url for url in page.visited) == 1   # 조사가 연 한 번뿐
     assert data['report_status']['state'] == 'unknown'
 
@@ -355,7 +364,7 @@ def test_accepted_confirmation_creates_thb_expense_and_adds_one_attendee(monkeyp
     assert foreign['amounts']['postedAmount'] == {'currencyCode': 'KRW', 'value': 'int', 'matches_card_slip': '일치 없음'}
     assert foreign['amount'] == '100 THB' and foreign['comment'] == td.MARK
     # 참석자: 검색 -> 유일한 결과 -> 저장 -> 목록 API 확인 -> 창을 다시 열어 읽기 호출 기록
-    assert page.typed == ['gildong.hong', 'gildong.hong'] and page.clicked[-1] == fe.ATTENDEE_SAVE
+    assert page.typed == ['gildong.hong', 'gildong.hong'] and page.clicked[-1] == td.SAVE_IN_PANEL
     attendee = data['attendee']
     assert attendee['saved'] and attendee['attendeeCount_before'] == 0 and attendee['attendeeCount_after'] == 1
     assert attendee['list_api_shows_attendee'] is True
@@ -375,7 +384,7 @@ def test_attendee_is_not_saved_when_result_is_not_unique(monkeypatch):
     data = run(page)['test_data']
     assert data['foreign'] == {'needed': False, 'reason': '해외 통화 경비가 이미 있습니다'} and page.writes() == []
     assert data['attendee']['saved'] is False and '유일하지 않습니다(2건)' in data['attendee']['reason']
-    assert fe.ATTENDEE_SAVE not in page.clicked and data['cleanup'] == []
+    assert td.SAVE_IN_PANEL not in page.clicked and data['cleanup'] == []
 
 
 def test_submitted_report_is_refused_without_asking(monkeypatch):
@@ -390,7 +399,7 @@ def test_submitted_report_is_refused_without_asking(monkeypatch):
     monkeypatch.setattr(console, 'confirm_action', lambda *a: pytest.fail('물으면 안 된다'))
     data = run(page)['test_data']
     assert data['report_status']['state'] == 'submitted' and '제출' in data['skipped']
-    assert page.writes() == [] and fe.ATTENDEE_SAVE not in page.clicked
+    assert page.writes() == [] and td.SAVE_IN_PANEL not in page.clicked
 
 
 def test_required_form_field_without_value_stops_before_asking(monkeypatch):

@@ -6,6 +6,9 @@
   1. 참석자가 들어간 경비가 없다 -> 이미 들어간 참석자를 API 로 읽는 방법을 볼 수 없다.
      식음료 경비 한 건의 참석자 창에서 기본 참석자 첫 항목을 검색해 **유일하게 맞을 때만**
      추가·저장한다(화면 조작, 예전 화면 경로의 셀렉터). 그 뒤 창을 다시 열어 읽기 호출을 기록한다.
+     조사와 같은 엄격한 확인을 쓴다: 확인된 참석자 창 안에서만 치고 고르고, 저장 버튼도 그 창
+     안의 것만 누른다. 경비 상세 폼의 값이 하나라도 바뀌었으면 저장하지 않고 나온다
+     (2026-12-10 실사고: 참석자 창이 안 열린 화면에서 Expense Type 칸에 이름을 쳤다).
   2. 해외 결제가 없다 -> postedAmount 가 원화 정수로 오는지 볼 수 없다.
      100 THB 경비 한 건을 새로 만든다(마일리지 생성과 같은 길: 경비유형 -> 새 경비 폼 기본값 ->
      @skip 사전검증 -> 저장). 코멘트에 '시험용 - 삭제하세요' 를 적는다.
@@ -46,11 +49,43 @@ STATUS = '''query SurveyReportStatus($userId: String, $contextRole: ContextRoleT
   }
 }'''
 
-COUNT_OPTIONS_JS = ("(q) => {" + fe.REAL_ATTENDEE_FN + fe.MATCH_NAME_FN + """
-  return [...document.querySelectorAll('li[role="option"]')]
-    .filter(isRealAttendee).filter(o => looksLike(q, o.innerText)).length;
-}""")
-MODAL_GONE_JS = """() => !document.querySelector('[data-nuiexp="attendees-dialog"]')"""
+MODAL_GONE_JS = "() => {" + s.PANEL_FN + " return !panel(); }"
+
+# 검색 결과는 창 밖(body 끝)에 그려질 수 있다. 그래도 경비 상세 폼 쪽의 목록은 받지 않는다:
+# 확인된 창 안에 있거나, 초점 입력창이 aria 로 가리키는 목록이거나, 폼을 품은 조상이 없어야 한다.
+SAFE_OPTION_FN = s.PANEL_FN + fe.REAL_ATTENDEE_FN + fe.MATCH_NAME_FN + """
+  const safe = (o) => {
+    const p = panel(), a = document.activeElement;
+    if (!p || !a || !p.contains(a)) return false;
+    if (p.contains(o)) return true;
+    const box = o.closest('[role="listbox"]');
+    const ids = ((a.getAttribute('aria-controls') || '') + ' ' + (a.getAttribute('aria-owns') || '')).split(/\\s+/);
+    if (box && box.id && ids.includes(box.id)) return true;
+    for (let n = o.parentElement; n && n !== document.body; n = n.parentElement) {
+      if (isForm(n)) return false;
+    }
+    return true;
+  };
+  const options = (q) => [...document.querySelectorAll('li[role="option"]')]
+    .filter(o => visible(o) && isRealAttendee(o) && looksLike(q, o.innerText) && safe(o));
+"""
+COUNT_OPTIONS_JS = "(q) => {" + SAFE_OPTION_FN + " return options(q).length; }"
+SELECT_OPTION_JS = "(q) => {" + SAFE_OPTION_FN + " const o = options(q)[0]; return o ? mark(o) : null; }"
+
+# 저장 버튼은 확인된 참석자 창 안의 것만. 같은 훅이 창 밖에 있어도 누르지 않는다.
+SAVE_IN_PANEL = '[data-auto-attendee-panel="1"] ' + fe.ATTENDEE_SAVE
+SAVE_READY_JS = "(sel) => {" + s.PANEL_FN + """
+  const p = panel(), b = document.querySelector(sel);
+  return !!p && !!b && p.contains(b) && visible(b) && !b.disabled;
+}"""
+ROWS_IN_PANEL_JS = "(q) => {" + s.PANEL_FN + fe.MATCH_NAME_FN + """
+  const p = panel();
+  if (!p) return null;
+  const names = [...p.querySelectorAll('[role="row"][data-testid="data-row"]')]
+    .map(r => { const n = r.querySelector('[data-nuiexp="name"]'); return n ? (n.innerText || '').trim() : ''; })
+    .filter(Boolean);
+  return {rows: names.length, matching: names.filter(n => looksLike(q, n)).length};
+}"""
 
 
 def _say(text: str) -> None:
@@ -243,7 +278,10 @@ def create_foreign(survey, plan: dict) -> dict:
 
 
 def add_attendee(survey, plan: dict) -> dict:
-    """참석자 창에서 한 명을 골라 저장하고(화면), 창을 다시 열어 읽기 호출을 기록한다."""
+    """참석자 창에서 한 명을 골라 저장하고(화면), 창을 다시 열어 읽기 호출을 기록한다.
+
+    조사와 같은 확인(`open_search_box`)을 통과한 참석자 창 안에서만 치고·고르고·저장한다.
+    """
     page, expense, term = survey.page, plan['expense'], plan['term']
     survey.known['expenseId'] = expense.get('expenseId')
     survey.known['searchTerm'] = term
@@ -251,43 +289,57 @@ def add_attendee(survey, plan: dict) -> dict:
     step, pressed = '참석자 창 열기', False
 
     def leave(reason: str) -> dict:
-        page.goto(survey.report_url, wait_until='domcontentloaded')  # 저장을 누르지 않았다
+        out['leaving'] = survey.leave_expense()  # 저장을 누르지 않았다
         out['reason'] = reason
         _say(f'참석자를 추가하지 않았습니다: {reason}')
         return out
+
+    def rows():
+        return survey._js(ROWS_IN_PANEL_JS, term) or {}
     try:
         page.goto(ar.expense_url(survey.report_url, expense['expenseId']) + '?modal=attendees&context=entry',
                   wait_until='domcontentloaded')
+        survey.pause(3000)  # 경비 상세가 값을 다 채운 뒤에 '바뀌었나'의 기준을 잡는다
         selector, box = survey.open_search_box()
         out['search_box'] = box
         if not selector:
-            return leave('참석자 검색창을 찾지 못했습니다')
-        if survey._js(fe.ATTENDEE_NAMES_JS):
+            return leave('확인된 참석자 창의 검색창을 찾지 못했습니다')
+        if rows().get('rows'):
             return leave('창에 이미 참석자가 있습니다(목록 API 는 없다고 했습니다)')
         step = '검색'
-        survey.type_search(term)
+        if not survey.type_search(selector, term):
+            return leave('초점이 참석자 창의 검색창에 있지 않아 치지 않았습니다')
         survey._until(25, lambda: survey._js(COUNT_OPTIONS_JS, term))
-        page.wait_for_timeout(1500)  # 늦게 오는 결과까지 본 다음에 센다
+        survey.pause(1500)  # 늦게 오는 결과까지 본 다음에 센다
         matches = survey._js(COUNT_OPTIONS_JS, term) or 0
         out['matching_options'] = matches
         if matches != 1:
             return leave(f'검색 결과가 유일하지 않습니다({matches}건)')
         step = '결과 고르기'
-        page.click(survey._js(fe.SELECT_ATTENDEE_OPTION_JS, term))
-        if not survey._until(15, lambda: survey._js(fe.HAS_ATTENDEE_ROW_JS, term)):
-            return leave('고른 사람이 표에 올라오지 않았습니다')
-        rows = len(survey._js(fe.ATTENDEE_NAMES_JS) or [])
-        if rows != 1:
-            return leave(f'표에 {rows}명이 올라와 있습니다(한 명이어야 합니다)')
+        option = survey._js(SELECT_OPTION_JS, term)
+        if not option:
+            return leave('검색 결과가 사라졌습니다')
+        page.click(option)
+        if not survey._until(15, lambda: rows().get('matching')):
+            return leave('고른 사람이 참석자 창의 표에 올라오지 않았습니다')
+        found = rows()
+        if found.get('rows') != 1:
+            return leave(f"표에 {found.get('rows')}명이 올라와 있습니다(한 명이어야 합니다)")
+        step = '저장 전 확인'
+        changed = survey.form_changed()
+        if changed is None or changed:
+            return leave('경비 상세 폼의 값이 바뀌었습니다(또는 확인하지 못했습니다) - 저장하지 않았습니다')
+        if not survey._js(SAVE_READY_JS, SAVE_IN_PANEL):
+            return leave('참석자 창 안에서 저장 버튼을 찾지 못했습니다')
         step, pressed = '저장', True
-        page.click(fe.ATTENDEE_SAVE)
+        page.click(SAVE_IN_PANEL)
         out['modal_closed_after_save'] = bool(survey._until(30, lambda: survey._js(MODAL_GONE_JS)))
     except Exception as exc:  # 화면 오류 문구에는 값이 섞일 수 있다. 종류와 단계만 남긴다
         out.update(failed_at=step, error=type(exc).__name__, maybe_saved=pressed)
         _say(f"참석자 추가가 '{step}' 단계에서 멈췄습니다: {type(exc).__name__}"
              + (f' - 저장을 누른 뒤입니다. {_money(expense)} 경비의 참석자를 확인해 주세요.' if pressed else ''))
         try:
-            page.goto(survey.report_url, wait_until='domcontentloaded')
+            out['leaving'] = survey.leave_expense()
         except Exception:
             pass
         return out

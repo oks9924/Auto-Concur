@@ -5,7 +5,7 @@
 일반 사용자가 쓰는 run.bat(프로그램 창)과는 분리돼 있다. 개발·조사용이다.
 
 **이 파일은 아무것도 쓰지 않는다.** 읽기 질의만 보내고, 참석자 창은 열어서 검색어만 쳐 보고
-저장하지 않는다. 쓰기 작전(mutation)은 이 파일에 없다 - 테스트로 강제한다.
+저장하지 않는다. 치는 곳은 확인된 참석자 창 안의 검색창뿐이다 - 경비 상세 폼에는 손대지 않는다. 쓰기 작전(mutation)은 이 파일에 없다 - 테스트로 강제한다.
 필요한 자료가 리포트에 없을 때 시험 자료를 만드는 일은 `api_survey_testdata` 가 따로 하고,
 콘솔에서 START 를 받은 뒤에만 한다(기본은 아무것도 안 함).
 
@@ -178,54 +178,144 @@ def pick_attendee_expense(entries: list[dict]):
 
 
 # --- 참석자 검색창 ---------------------------------------------------------------
-# 예전 화면 경로(fix_expenses)의 방법 그대로다: 라벨로 콤보박스를 찾고, 실제 마우스로 눌러
-# 입력창을 연 다음 한 글자씩 친다(자동완성은 키 입력을 보고 검색을 보낸다). 라벨은 한글
-# 화면에서만 확인됐다('이름 또는 기업 이메일'). 영어 화면에 대비해 참석자 창(dialog) 안에서는
-# 느슨하게도 찾는다. 창 밖(경비 상세 폼)에서는 확인된 라벨만 받는다 - 엉뚱한 칸에 치지 않게.
-SEARCH_BOX_JS = "() => {" + fe.FIND_COMBO_FN + fe.MARK_FN + """
-  const root = surface();
-  const inDialog = root !== document;
-  const strict = /이름 또는 기업 이메일|name or .*e-?mail/i;
-  const loose = /이름 또는 기업 이메일|name or .*e-?mail|참석자|attendee/i;
+# 2026-12-10 실사고: 영어 화면·Individual Meals 에서 `?modal=attendees` 가 참석자 창을 열지
+# 않았는데, 경비 상세(옆 패널)를 '창'으로 보고 그 안의 첫 콤보박스(Expense Type)에 이름을 쳤다.
+# 그래서 이제는 **확인된 참석자 창 안의 입력창에만** 친다.
+#   - 창: 보이는 role=dialog (또는 attendees-dialog 훅) 이고, 경비 상세 폼의 칸을 품고 있지 않을 것
+#   - 참석자 창: 그 창의 제목·aria-label 에 참석자/Attendee 가 있거나 attendees-dialog 훅일 것
+#   - '할당' 길로 연 창: 누르기 전에는 없던 창이고, 이름/이메일 검색 입력이 있을 것
+#   - 입력창: 그 창 안에 있고, 라벨이 Expense Type·Vendor·Amount·Date·City·Payment 류가 아닐 것
+# 하나라도 확실하지 않으면 치지 않고, 화면에 무엇이 있었는지(제목·라벨·훅)만 남긴다.
+PANEL_FN = fe.FIND_COMBO_FN + fe.MARK_FN + r"""
+  const cut = (t, n) => (t || '').replace(/\s+/g, ' ').trim().slice(0, n || 60);
+  const ATT = /참석자|attendee/i;
+  const NAME = /이름|성명|name|e-?mail|이메일/i;
+  const BAD = new RegExp('expense\\s*type|경비\\s*유형|vendor|가맹점|공급|merchant|amount|금액|date|날짜|일자|city|도시'
+    + '|payment|지급|결제|currency|통화|comment|코멘트|purpose|목적|location|위치|country|국가|receipt|영수증'
+    + '|report|리포트|project|프로젝트|cost|비용|department|부서', 'i');
+  const FORM = '#businessPurpose, #comment, #vendorName, [name="businessPurpose"], [name="comment"], '
+    + '[name="vendorName"], [name="transactionAmount"], [name="expenseType"], [name="paymentType"], '
+    + '[name="transactionCurrencyName"], [data-nuiexp="exp-allocate-link"]';
+  const isForm = (p) => !!p.querySelector(FORM);
+  const hint = (el) => cut([labelOf(el), el.getAttribute('placeholder'), el.getAttribute('aria-label'),
+    el.getAttribute('title')].filter(Boolean).join(' | '), 120);
   const typable = (x) => {
     if (!x || x.tagName !== 'INPUT' || x.disabled || x.readOnly || !visible(x)) return false;
     return ['text', 'search', 'email'].includes((x.getAttribute('type') || 'text').toLowerCase());
   };
-  const out = (el, how) => ({input: typable(el), how, selector: mark(el)});
-  const combo = findCombo(inDialog ? loose : strict);
-  if (combo) {
-    const inner = typable(combo) ? combo : [...combo.querySelectorAll('input')].find(typable);
-    return out(inner || combo, inner ? '라벨로 찾은 콤보박스의 입력창' : '라벨로 찾은 콤보박스');
-  }
-  if (!inDialog) return null;
-  const inputs = [...root.querySelectorAll('input')].filter(typable);
-  const auto = inputs.find(x => x.getAttribute('role') === 'combobox' || x.getAttribute('aria-autocomplete'));
-  if (auto) return out(auto, '창 안의 자동완성 입력창');
-  const free = inputs.find(x => !x.getAttribute('name'));
-  if (free) return out(free, '창 안의 이름 없는 입력창');
-  const first = [...root.querySelectorAll('[role="combobox"]')].find(visible);
-  return first ? out(first, '창 안의 첫 콤보박스') : null;
-}"""
-
-# 콤보박스를 누른 뒤 초점이 간 입력창. 없으면 예전 경로의 ATTENDEE_INPUT_JS 로 찾는다.
-ACTIVE_INPUT_JS = "() => {" + fe.MARK_FN + """
-  const a = document.activeElement;
-  const type = a ? (a.getAttribute('type') || 'text').toLowerCase() : '';
-  return a && a.tagName === 'INPUT' && ['text', 'search', 'email'].includes(type) ? mark(a) : null;
-}"""
-
-# 못 찾았을 때 다음에 고칠 근거. 라벨·placeholder 만 남긴다(입력된 값·글자는 남기지 않는다).
-SEARCH_BOX_DUMP_JS = "() => {" + fe.FIND_COMBO_FN + """
-  const root = surface();
-  const cut = (t) => (t || '').trim().slice(0, 60) || null;
-  return {
-    inDialog: root !== document,
-    comboboxes: [...root.querySelectorAll('[role="combobox"]')].filter(visible).slice(0, 20).map(c => ({
-      tag: c.tagName.toLowerCase(), label: cut(labelOf(c)), hasInput: !!c.querySelector('input')})),
-    inputs: [...root.querySelectorAll('input')].filter(visible).slice(0, 30).map(x => ({
-      type: x.getAttribute('type'), hasName: !!x.getAttribute('name'),
-      ariaLabel: cut(x.getAttribute('aria-label')), placeholder: cut(x.getAttribute('placeholder'))})),
+  const titleOf = (p) => {
+    const by = (p.getAttribute('aria-labelledby') || '').split(/\s+/)
+      .map(id => (document.getElementById(id) || {}).innerText || '').join(' ');
+    const head = p.querySelector('h1, h2, h3, h4, [class*="modal-title"], [class*="dialog-title"], [class*="header__title"]');
+    return cut([p.getAttribute('aria-label'), by, head && head.innerText].filter(Boolean).join(' | '), 80);
   };
+  const dialogs = () => [...document.querySelectorAll(
+    '[role="dialog"], [role="alertdialog"], [data-nuiexp="attendees-dialog"]')].filter(visible);
+  const kindOf = (p) => {
+    if (isForm(p)) return null;                       // 경비 상세를 품은 창은 참석자 창이 아니다
+    if (p.getAttribute('data-nuiexp') === 'attendees-dialog' || ATT.test(titleOf(p))) return 'attendee';
+    return p.hasAttribute('data-auto-old') ? null : 'new';
+  };
+  const PANEL = '[data-auto-attendee-panel="1"]';
+  const panel = () => { const p = document.querySelector(PANEL); return p && visible(p) ? p : null; };
+  const inPanel = (el) => PANEL + ' ' + mark(el);
+"""
+
+# 확인된 창과 그 안의 검색 입력(또는 눌러야 입력창이 나오는 콤보박스). 없으면 null.
+FIND_SEARCH_JS = "(opt) => {" + PANEL_FN + """
+  for (const p of dialogs()) {
+    const kind = kindOf(p);
+    if (!kind || (kind === 'new' && !opt.allowNew)) continue;
+    const all = [...p.querySelectorAll('input, [role="combobox"]')]
+      .filter(el => visible(el) && (el.tagName !== 'INPUT' || typable(el)));
+    const ok = all.filter(el => !BAD.test(hint(el)));
+    let el = ok.find(x => NAME.test(hint(x)) || (kind === 'attendee' && ATT.test(hint(x))));
+    let how = '라벨이 이름·이메일 검색';
+    if (!el && kind === 'attendee' && all.length === ok.length && ok.filter(typable).length === 1) {
+      el = ok.find(typable);
+      how = '참석자 창의 하나뿐인 입력창';
+    }
+    if (!el) continue;
+    document.querySelectorAll(PANEL).forEach(e => e.removeAttribute('data-auto-attendee-panel'));
+    p.setAttribute('data-auto-attendee-panel', '1');
+    return {selector: inPanel(el), input: typable(el), how, panel: kind, title: titleOf(p)};
+  }
+  return null;
+}"""
+
+# 콤보박스를 누른 뒤 나온 입력창. 확인된 창 안에 있을 때만.
+INNER_INPUT_JS = "() => {" + PANEL_FN + """
+  const p = panel();
+  if (!p) return null;
+  const ok = (x) => typable(x) && p.contains(x) && !BAD.test(hint(x));
+  const a = document.activeElement;
+  if (ok(a)) return inPanel(a);
+  const free = [...p.querySelectorAll('input')].filter(x => ok(x) && !x.getAttribute('name'));
+  return free.length === 1 ? inPanel(free[0]) : null;
+}"""
+
+# 치기 직전의 마지막 확인: 초점이 확인된 창 안의, 칠 수 있는, 엉뚱한 라벨이 아닌 입력창에 있는가.
+FOCUS_OK_JS = "() => {" + PANEL_FN + """
+  const p = panel(), a = document.activeElement;
+  return !!p && typable(a) && p.contains(a) && !BAD.test(hint(a)) && !isForm(p);
+}"""
+
+# '할당' 길: 주소로 참석자 창이 안 열릴 때 경비 상세에서 누를 것. n 번째 후보.
+# 리포트 도구줄(sal-*)의 것과 다른 창 안의 것은 누르지 않는다.
+OPENER_JS = "(n) => {" + PANEL_FN + """
+  const text = (el) => cut(el.innerText, 40);
+  const mine = (el) => visible(el) && !/^sal-/.test(el.getAttribute('data-nuiexp') || '')
+    && !dialogs().some(d => !isForm(d) && d.contains(el)) && !el.disabled;
+  const clickable = [...document.querySelectorAll('button, a, [role="button"], [role="link"]')].filter(mine);
+  const found = [];
+  const add = (el, what) => { if (el && !found.some(f => f.el === el)) found.push({el, what}); };
+  add(clickable.find(el => /^(참석자|attendees?)\\s*(\\(\\d+\\))?$/i.test(text(el))), '참석자 버튼');
+  add([...document.querySelectorAll('[data-nuiexp="exp-allocate-link"]')].find(mine), 'exp-allocate-link(할당)');
+  add(clickable.find(el => /^(할당|allocate)$/i.test(text(el))), '글자가 할당/Allocate 인 버튼');
+  const one = found[n];
+  if (!one) return null;
+  document.querySelectorAll('[data-auto-opener]').forEach(e => e.removeAttribute('data-auto-opener'));
+  one.el.setAttribute('data-auto-opener', '1');
+  return {selector: '[data-auto-opener="1"]', what: one.what};
+}"""
+
+# 누르기 전에 떠 있던 창을 표시한다. 그 뒤에 새로 뜬 창만 '할당 길로 연 창'으로 본다.
+MARK_OLD_JS = "() => {" + PANEL_FN + """
+  dialogs().forEach(d => d.setAttribute('data-auto-old', '1'));
+  return true;
+}"""
+
+# 못 찾았을 때 다음에 고칠 근거. 제목·라벨·placeholder·훅만 남긴다(입력된 값은 남기지 않는다).
+SCREEN_DUMP_JS = "() => {" + PANEL_FN + """
+  const hooks = (root) => [...new Set([...root.querySelectorAll('button, a, [role="button"], [role="link"]')]
+    .filter(visible).map(el => el.getAttribute('data-nuiexp')).filter(Boolean))].slice(0, 60);
+  const fields = (root) => [...root.querySelectorAll('input, [role="combobox"]')].filter(visible).slice(0, 30)
+    .map(el => ({tag: el.tagName.toLowerCase(), type: el.getAttribute('type'), label: hint(el) || null,
+                 hasName: !!el.getAttribute('name')}));
+  return {
+    dialogs: dialogs().slice(0, 8).map(d => ({title: titleOf(d) || null, hook: d.getAttribute('data-nuiexp'),
+      holdsExpenseForm: isForm(d), kind: kindOf(d), fields: fields(d), hooks: hooks(d)})),
+    expenseFormVisible: [...document.querySelectorAll(FORM)].some(visible),
+    hooks: hooks(document),
+  };
+}"""
+
+# 경비 상세 폼의 값(메모리에서만 견준다). 확인된 창과 다른 창 안의 것은 뺀다.
+FORM_VALUES_JS = "() => {" + PANEL_FN + """
+  const out = {};
+  [...document.querySelectorAll('input, textarea, select, [role="combobox"]')].forEach((el, i) => {
+    const d = el.closest('[role="dialog"], [role="alertdialog"], [data-nuiexp="attendees-dialog"]');
+    if (d && !isForm(d)) return;
+    const key = el.getAttribute('name') || el.id || ('#' + i);
+    const box = el.tagName === 'INPUT' && ['checkbox', 'radio'].includes(el.type);
+    out[key] = box ? String(el.checked) : ('value' in el ? String(el.value) : cut(el.innerText, 200));
+  });
+  return out;
+}"""
+
+# 저장하지 않은 변경을 묻는 창이 떴는가.
+UNSAVED_JS = "() => {" + PANEL_FN + """
+  return dialogs().some(d => /저장되지 않|저장하지 않|unsaved|discard|변경 내용|변경사항|변경 사항/i.test(d.innerText || ''));
 }"""
 
 
@@ -294,6 +384,7 @@ class Survey:
                           'note': '값 없이 꼴·관계만 담았습니다. Concur 에는 아무것도 쓰지 않았습니다.'}
         self.known: dict = {}
         self.entries: list[dict] = []
+        self.patience = 1.0  # 기다림 배율. 시험에서만 줄인다
 
     # 각 절은 실패해도 다음 절로 간다. 실패 사유가 곧 조사 결과다.
     def section(self, name: str, fn) -> None:
@@ -493,42 +584,118 @@ class Survey:
 
     def _until(self, seconds: float, check, step: int = 300):
         """check 가 참을 줄 때까지 기다린다. 적어도 한 번은 본다."""
-        end = time.monotonic() + seconds
+        end = time.monotonic() + seconds * self.patience
         while True:
             found = check()
             if found or time.monotonic() >= end:
                 return found
             self.page.wait_for_timeout(step)
 
-    def open_search_box(self, seconds: float = 30):
-        """참석자 검색창을 찾아 눌러서 연다. (셀렉터 또는 None, 어떻게 찾았나). 저장·추가는 누르지 않는다."""
-        found = self._until(seconds, lambda: self._js(SEARCH_BOX_JS))
-        if not found:
-            return None, {'found': False, 'screen': self._js(SEARCH_BOX_DUMP_JS)}
-        selector, how = found['selector'], str(found.get('how'))
-        self.page.click(selector)  # 실제 마우스로 누른다. JS click 은 React 가 안 듣는다
-        if not found.get('input'):
-            inner = self._until(10, lambda: self._js(ACTIVE_INPUT_JS)
-                                or self._js(fe.ATTENDEE_INPUT_JS, fe.DETAIL_FIELD_IDS))
-            if inner:
-                selector, how = inner, how + ' → 누른 뒤 나온 입력창'
-                self.page.click(selector)
-            else:
-                how += ' → 입력창을 못 찾아 초점 자리에 그대로 입력'
-        return selector, {'found': True, 'how': how}
+    def pause(self, ms: int) -> None:
+        self.page.wait_for_timeout(max(1, int(ms * self.patience)))
 
-    def type_search(self, term: str) -> None:
-        """앞 검색어를 지우고 한 글자씩 친다. fill 은 자동완성이 검색을 보내지 않는다."""
-        self.page.keyboard.press('Control+A')
-        self.page.keyboard.press('Delete')
-        self.page.keyboard.type(term, delay=120)
+    def open_search_box(self, seconds: float = 20):
+        """확인된 참석자 창의 검색창을 눌러서 연다. (셀렉터 또는 None, 어떻게 열고 찾았나).
+
+        경비 상세 폼에는 아무것도 하지 않는다. 주소로 참석자 창이 안 열리면 '할당' 길
+        (참석자 버튼 -> exp-allocate-link -> 글자 할당)을 차례로 눌러 보고, 새로 뜬 창에
+        이름·이메일 검색 입력이 있을 때만 받는다. 확실하지 않으면 None 이고 치지 않는다.
+        """
+        self.form_before = self._js(FORM_VALUES_JS)
+        self.typed = False
+        info = {'found': False}
+        target = self._until(seconds, lambda: self._js(FIND_SEARCH_JS, {'allowNew': False}))
+        route = '주소(modal=attendees)'
+        if not target:
+            info['url_route'] = '참석자 창이 열리지 않았습니다'
+            tried = info['openers_tried'] = []
+            for n in range(3):
+                self._js(MARK_OLD_JS)
+                opener = self._js(OPENER_JS, n)
+                if not opener:
+                    break
+                tried.append(opener['what'])
+                self.page.click(opener['selector'])
+                target = self._until(10, lambda: self._js(FIND_SEARCH_JS, {'allowNew': True}))
+                if target:
+                    route = opener['what']
+                    break
+                self.page.keyboard.press('Escape')  # 확인되지 않은 창은 닫고 다음 길로
+                self.pause(500)
+        if not target:
+            info['screen'] = self._js(SCREEN_DUMP_JS)
+            return None, info
+        info.update(route=route, panel=target.get('panel'), title=target.get('title'))
+        selector, how = target['selector'], str(target.get('how'))
+        self.page.click(selector)  # 실제 마우스로 누른다. JS click 은 React 가 안 듣는다
+        if not target.get('input'):
+            selector = self._until(10, lambda: self._js(INNER_INPUT_JS))
+            if not selector:
+                info.update(how=how, reason='콤보박스를 눌렀지만 참석자 창 안에 입력창이 나오지 않았습니다',
+                            screen=self._js(SCREEN_DUMP_JS))
+                return None, info
+            how += ' → 누른 뒤 나온 입력창'
+            self.page.click(selector)
+        if not self._js(FOCUS_OK_JS):
+            info.update(how=how, reason='초점이 참석자 창 안의 입력창에 있지 않습니다',
+                        screen=self._js(SCREEN_DUMP_JS))
+            return None, info
+        info.update(found=True, how=how)
+        return selector, info
+
+    def type_search(self, selector: str, term: str) -> bool:
+        """확인된 입력창에만 친다. 치기 직전에 초점을 다시 확인하고, 아니면 치지 않는다."""
+        if not self._js(FOCUS_OK_JS):
+            return False
+        self.typed = True
+        self.page.press(selector, 'Control+A')  # 앞 검색어를 지운다. 대상은 그 입력창이다
+        self.page.press(selector, 'Delete')
+        self.page.type(selector, term, delay=120)  # fill 은 자동완성이 검색을 보내지 않는다
+        return True
+
+    def form_changed(self) -> list[str] | None:
+        """경비 상세 폼에서 값이 바뀐 칸. 못 읽으면 None. 값은 남기지 않고 칸 이름만 준다."""
+        before, after = getattr(self, 'form_before', None), self._js(FORM_VALUES_JS)
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            return None
+        return [k if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,39}', k) else '(이름 없는 칸)'
+                for k in before if k in after and before[k] != after[k]]
+
+    def leave_expense(self) -> dict:
+        """저장하지 않고 목록으로 돌아간다. 뭔가 쳤으면 Escape 로 닫고, 폼이 바뀌었는지 남긴다."""
+        out = {}
+        try:
+            changed = self.form_changed()
+            out['form_changed'] = None if changed is None else bool(changed)
+            if changed:
+                out['changed_fields'] = sorted(set(changed))[:20]
+            if getattr(self, 'typed', False):
+                self.page.keyboard.press('Escape')
+                self.pause(400)
+            out['unsaved_prompt'] = bool(self._js(UNSAVED_JS))
+        except Exception as exc:
+            out['error'] = type(exc).__name__
+        asked = []
+
+        def on_dialog(dialog):  # 브라우저가 '나가시겠습니까'를 물으면 나간다(저장하지 않는다)
+            asked.append(dialog.type)
+            dialog.accept()
+        self.page.on('dialog', on_dialog)
+        try:
+            self.page.goto(self.report_url, wait_until='domcontentloaded')
+        finally:
+            self.page.remove_listener('dialog', on_dialog)
+        out['browser_asked_on_leave'] = asked
+        self.typed = False
+        return out
 
     def watch_modal(self, expense: dict, term: str | None = None) -> dict:
         """경비의 참석자 창을 주소로 열고 화면이 보내는 요청을 기록한다. 저장하지 않고 목록으로 돌아온다.
 
-        `term` 을 주면 검색창에 쳐서 화면이 직접 검색 요청을 보내게 한다.
+        `term` 을 주면 확인된 참석자 창의 검색창에 쳐서 화면이 직접 검색 요청을 보내게 한다.
         """
         captured, responses, phase, box = [], [], {'name': 'open'}, None
+        self.typed, self.form_before = False, None
 
         def on_request(req):
             url = req.url
@@ -564,10 +731,10 @@ class Survey:
                     selector, box = self.open_search_box()
                     if selector:
                         phase['name'] = 'search'
-                        self.type_search(term)
-                        box['typed'] = True
-                        box['search_request_seen'] = bool(self._until(20, searched))
-                        self.page.wait_for_timeout(1500)  # 마지막 글자까지의 검색이 돌아오게
+                        box['typed'] = self.type_search(selector, term)
+                        if box['typed']:
+                            box['search_request_seen'] = bool(self._until(20, searched))
+                            self.pause(1500)  # 마지막 글자까지의 검색이 돌아오게
                 except Exception as exc:  # 못 쳐도 창을 열 때의 요청은 남긴다
                     first = (str(exc).splitlines() or [''])[0]
                     box = dict(box or {}, error=type(exc).__name__ + ': ' + _clean_error(first).replace(term, '<term>'))
@@ -580,9 +747,10 @@ class Survey:
                 bodies.append((res.request, res.json()))
             except Exception:
                 pass
-        self.page.goto(self.report_url, wait_until='domcontentloaded')  # 저장하지 않고 목록으로
+        leaving = self.leave_expense()  # 저장하지 않고 목록으로
         out = self._describe(captured, bodies)
         out['search_box'] = box
+        out['leaving'] = leaving
         return out
 
     def _describe(self, captured: list[dict], bodies: list) -> dict:

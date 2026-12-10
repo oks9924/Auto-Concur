@@ -1,0 +1,202 @@
+"""조사 도구의 화면 조작을 실제 DOM(가짜 페이지, 머리 없는 브라우저)에서 확인한다.
+
+2026-12-10 실사고: 참석자 창이 열리지 않은 화면에서 경비 상세의 Expense Type 칸에 이름을 쳤다.
+찾는 규칙이 페이지 안 JS 라서 파이썬 가짜로는 못 잡는다. 그래서 여기서는 진짜 브라우저에
+가짜 화면을 띄워 '어디에 쳤는가'를 본다. Concur 에는 가지 않는다 - 모든 요청을 가짜 화면으로 돌린다.
+"""
+import pytest
+
+from src import api_survey as s
+from src import api_survey_testdata as td
+
+URL = 'https://eu2.concursolutions.com/nui/expense/reports/R1'
+TERM = 'gildong.hong'
+
+SCRIPT = '''<script>
+document.addEventListener('input', e => note('input:' + (e.target.id || e.target.name)));
+function spawn() {
+  document.getElementById('slot').innerHTML = '<input type="text" id="srch">';
+  setTimeout(() => document.getElementById('srch').focus(), 0);
+}
+document.addEventListener('input', e => {
+  if (e.target.id !== 'srch' || e.target.value.length < 3) return;
+  const one = '<li role="option" onmousedown="pick()">Hong Gildong</li>';
+  document.getElementById('opts').innerHTML = one.repeat(window.OPTIONS || 1);
+});
+function pick() {
+  document.getElementById('opts').innerHTML = '';
+  document.getElementById('rows').innerHTML =
+    '<div role="row" data-testid="data-row"><span data-nuiexp="name">Hong Gildong</span></div>';
+  if (window.DIRTY) document.querySelector('[name="vendorName"]').value = 'changed';
+}
+function openAllocate() {
+  const d = document.createElement('div');
+  d.setAttribute('role', 'dialog');
+  d.style.cssText = 'position:fixed;top:5px;left:520px;width:400px;height:300px';
+  d.innerHTML = '<h2>할당</h2><input type="text" id="alloc" placeholder="' + window.ALLOCATE_HINT + '">';
+  document.body.appendChild(d);
+}
+</script>'''
+
+# 경비 상세(옆 패널). 실사고에서 이름이 들어간 곳이 이 Expense Type 칸이다.
+FORM = '''<div class="side-panel__side" style="width:500px">
+ <div role="combobox" aria-label="Expense Type" style="width:200px;height:30px"><input id="expenseTypeInput" type="text"></div>
+ <label>Vendor <input name="vendorName" value="ACME"></label>
+ <input type="text" id="free">
+ <textarea id="comment" name="comment"></textarea>
+ %s
+ <button data-nuiexp="sat-btn-save" onclick="note('save-outside')">Save</button>
+ <button data-nuiexp="sal-btn-allocate" onclick="note('toolbar-allocate')">할당</button>
+</div>'''
+ALLOCATE_LINK = '<a data-nuiexp="exp-allocate-link" href="javascript:void 0" onclick="openAllocate()">할당</a>'
+SAVE_INSIDE = ('<button data-nuiexp="sat-btn-save" onclick="note(\'save-inside\'); '
+               'this.closest(\'[role=dialog]\').remove()">저장</button>')
+KO_DIALOG = '''<div role="dialog" data-nuiexp="attendees-dialog" style="position:fixed;top:5px;left:520px;width:400px;height:400px">
+ <h2>참석자</h2>
+ <div class="form-field"><label id="l1">이름 또는 기업 이메일</label>
+  <div role="combobox" aria-labelledby="l1" style="width:200px;height:30px" onmousedown="spawn()">참석자 추가</div>
+  <span id="slot"></span></div>
+ <ul id="opts"></ul><div id="rows"></div>
+ %s
+</div>'''
+EN_DIALOG = '''<div role="dialog" aria-label="Attendees" style="position:fixed;top:5px;left:520px;width:400px;height:300px">
+ <input type="checkbox"><input type="text" id="en" placeholder="Search by name or email"></div>'''
+
+
+@pytest.fixture(scope='module')
+def browser():
+    try:
+        from playwright.sync_api import sync_playwright
+        pw = sync_playwright().start()
+        chrome = pw.chromium.launch()
+    except Exception as exc:  # 브라우저가 없는 환경
+        pytest.skip(f'브라우저를 띄우지 못했습니다: {type(exc).__name__}')
+    yield chrome
+    chrome.close()
+    pw.stop()
+
+
+@pytest.fixture
+def screen(browser):
+    """(가짜 화면을 띄우는 함수, 화면에서 일어난 일 목록)."""
+    page = browser.new_page()
+    notes = []
+    page.expose_function('note', lambda text: notes.append(text))
+
+    def show(body: str, **flags):
+        setup = '<script>' + ''.join(f'window.{k} = {v!r};' for k, v in flags.items()) + '</script>'
+        html = '<html><body>' + setup + SCRIPT + body + '</body></html>'
+        page.route('**/*', lambda route: route.fulfill(status=200, content_type='text/html; charset=utf-8', body=html))
+        survey = s.Survey(page, URL, None, {})
+        survey.patience = 0.05
+        return survey
+    yield show, notes
+    page.close()
+
+
+def typed_into(notes):
+    return sorted({n.split(':', 1)[1] for n in notes if n.startswith('input:')})
+
+
+def watch(survey):
+    return survey.watch_modal({'expenseId': 'E1'}, TERM)
+
+
+def test_form_only_page_is_never_typed_into(screen):
+    """실사고 그대로: 참석자 창은 없고 경비 상세만 있다. 아무 데도 치지 않고 화면만 남긴다."""
+    show, notes = screen
+    out = watch(show(FORM % ''))
+    box = out['search_box']
+    assert notes == [] and box['found'] is False and 'typed' not in box
+    assert box['url_route'] == '참석자 창이 열리지 않았습니다' and box['openers_tried'] == []
+    dump = box['screen']
+    assert dump['dialogs'] == [] and dump['expenseFormVisible'] is True
+    assert 'sat-btn-save' in dump['hooks'] and 'sal-btn-allocate' in dump['hooks']
+    assert 'ACME' not in str(out)                                  # 값은 남기지 않는다
+    assert out['leaving']['form_changed'] is False
+
+
+def test_dialog_that_holds_the_expense_form_is_not_an_attendee_dialog(screen):
+    show, notes = screen
+    body = '<div role="dialog" aria-label="참석자 경비">' + FORM % '' + '</div>'
+    box = watch(show(body))['search_box']
+    assert notes == [] and box['found'] is False
+    assert box['screen']['dialogs'][0]['holdsExpenseForm'] is True and box['screen']['dialogs'][0]['kind'] is None
+
+
+def test_attendee_dialog_search_box_is_typed_into(screen):
+    show, notes = screen
+    out = watch(show(FORM % '' + KO_DIALOG % SAVE_INSIDE))
+    box = out['search_box']
+    assert typed_into(notes) == ['srch'] and 'save-inside' not in notes and 'save-outside' not in notes
+    assert box['found'] and box['typed'] and box['route'] == '주소(modal=attendees)' and box['panel'] == 'attendee'
+    assert box['how'] == '라벨이 이름·이메일 검색 → 누른 뒤 나온 입력창' and '참석자' in box['title']
+    assert out['leaving']['form_changed'] is False and TERM not in str(out)
+
+
+def test_english_attendee_dialog(screen):
+    show, notes = screen
+    box = watch(show(FORM % '' + EN_DIALOG))['search_box']
+    assert typed_into(notes) == ['en'] and box['typed'] and box['title'] == 'Attendees'
+
+
+def test_allocate_route_opens_a_panel_with_a_name_search(screen):
+    """사용자 화면의 길: 경비 상세의 '할당'을 누르면 뜨는 창에서 이름을 찾는다."""
+    show, notes = screen
+    box = watch(show(FORM % ALLOCATE_LINK, ALLOCATE_HINT='이름 또는 이메일 검색'))['search_box']
+    assert typed_into(notes) == ['alloc'] and 'toolbar-allocate' not in notes     # 리포트 도구줄의 할당은 누르지 않는다
+    assert box['typed'] and box['route'] == 'exp-allocate-link(할당)' and box['panel'] == 'new'
+    assert box['url_route'] == '참석자 창이 열리지 않았습니다' and box['openers_tried'] == ['exp-allocate-link(할당)']
+
+
+def test_allocate_panel_without_a_name_search_is_not_typed_into(screen):
+    show, notes = screen
+    box = watch(show(FORM % ALLOCATE_LINK, ALLOCATE_HINT='Search cost object'))['search_box']
+    assert notes == [] and box['found'] is False and box['openers_tried'] == ['exp-allocate-link(할당)']
+
+
+# --- 시험 자료: 저장은 확인된 참석자 창 안에서만 -------------------------------
+
+PLAN = {'term': TERM, 'expense': {'expenseId': 'E1', 'attendeeCount': 0, 'transactionDate': '2026-11-20',
+                                  'transactionAmount': {'value': 1000, 'currencyCode': 'KRW'}}}
+
+
+def add(survey):
+    survey.vars = {'reportId': 'R1'}
+    survey.load_entries = lambda: [{'expenseId': 'E1', 'attendeeCount': 1}]
+    survey.watch_modal = lambda expense, term=None: {'calls': []}
+    return td.add_attendee(survey, PLAN)
+
+
+def test_test_data_saves_only_inside_the_attendee_dialog(screen):
+    show, notes = screen
+    out = add(show(FORM % '' + KO_DIALOG % SAVE_INSIDE))
+    assert out['saved'] is True and out['matching_options'] == 1 and out['modal_closed_after_save'] is True
+    assert typed_into(notes) == ['srch'] and 'save-inside' in notes and 'save-outside' not in notes
+
+
+def test_test_data_never_clicks_a_save_button_outside_the_dialog(screen):
+    show, notes = screen
+    out = add(show(FORM % '' + KO_DIALOG % ''))                    # 창 안에는 저장 버튼이 없다
+    assert out['saved'] is False and '저장 버튼' in out['reason']
+    assert 'save-outside' not in notes and 'save-inside' not in notes
+
+
+def test_test_data_does_nothing_on_a_form_only_page(screen):
+    show, notes = screen
+    out = add(show(FORM % ''))
+    assert notes == [] and out['saved'] is False and '찾지 못했습니다' in out['reason']
+
+
+def test_test_data_refuses_to_save_when_the_expense_form_changed(screen):
+    show, notes = screen
+    out = add(show(FORM % '' + KO_DIALOG % SAVE_INSIDE, DIRTY=1))
+    assert out['saved'] is False and '바뀌었습니다' in out['reason']
+    assert 'save-inside' not in notes and 'save-outside' not in notes
+    assert out['leaving']['form_changed'] is True and out['leaving']['changed_fields'] == ['vendorName']
+
+
+def test_test_data_refuses_when_the_result_is_not_unique(screen):
+    show, notes = screen
+    out = add(show(FORM % '' + KO_DIALOG % SAVE_INSIDE, OPTIONS=2))
+    assert out['saved'] is False and '유일하지 않습니다(2건)' in out['reason'] and 'save-inside' not in notes
