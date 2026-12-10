@@ -505,9 +505,12 @@ def _fill_and_save(page, report_url, row, map_path, draft_id, before):
 def _create_by_api(page, report_url, row, map_path):
     """GraphQL로 마일리지를 만든다. 만들었으면 경비 ID, 못 하면 None.
 
-    **만들기라서 화면 경로보다 더 조인다.** 폼이 '저장에 필요하다'고 한 칸 중
-    하나라도 값을 못 만들면 아무것도 보내지 않는다. 금액은 보내지 않는다 -
-    거리 x 정책 요율이라 우리가 계산하면 회사 요율을 덮어쓴다.
+    화면이 저장할 때 보내는 호출(SaveNewExpenseEntry, 2026-12-10 survey9)을 그대로 보낸다.
+    **만들기라서 화면 경로보다 더 조인다.** 보낼 값 하나라도 폼에서 유일하게 정하지 못하면
+    아무것도 보내지 않고(NotSent) None 을 돌려준다 - 그때만 화면 경로로 간다.
+
+    보낸 뒤에 결과를 모르거나(MaybeSent), 만든 경비를 다시 읽은 값이 계획과 다르면
+    UncertainMileageCreate 로 멈춘다. 화면으로 또 만들면 경비가 둘이 된다.
 
     지도는 만든 뒤에 붙인다. 업로드가 실패해도 경비는 이미 제대로 생겼고,
     영수증 보수 경로가 기존대로 받아 간다.
@@ -518,18 +521,26 @@ def _create_by_api(page, report_url, row, map_path):
     try:
         page.goto(report_url, wait_until='domcontentloaded')
         check_context(page, report_url)
-        saved = gq.create_mileage(
-            page, MILEAGE_TYPE_NAME, row['vehicle'], row['date'], row['origin'],
-            row['destination'], row['distance'],
-            passengers=row.get('passengers'), description=row.get('description', ''))
-    except gq.MaybeSent:
-        # 보냈는데 결과를 모른다. 화면으로 또 만들면 경비가 둘이 된다.
-        raise
     except Exception as why:
+        print(f'    (GraphQL 생성을 쓰지 못해 화면으로 만듭니다: {why})')
+        return None
+    try:
+        saved = gq.create_mileage(
+            page, gq.MILEAGE_TYPE_NAMES, row['vehicle'], row['date'],
+            row['origin'], row['destination'], row['distance'],
+            passengers=row.get('passengers'), description=row.get('description', ''),
+            rate=row.get('rate'))
+    except gq.NotSent as why:
         # 보내기 전에 막혔다. 지금까지 되던 화면 경로가 그대로 돌아야 한다 -
         # 새 길이 본 작업을 막으면 안 된다는 것을 fill_gaps 에서 한 번 배웠다.
         print(f'    (GraphQL 생성을 쓰지 못해 화면으로 만듭니다: {why})')
         return None
+    except gq.MileageMismatch as why:
+        print(f'    ({why})')
+        raise UncertainMileageCreate(str(why), why.expense_id) from why
+    except Exception as why:
+        # 보냈는데 결과를 모른다(create_mileage 는 보내기 전의 실패를 전부 NotSent 로 바꾼다).
+        raise UncertainMileageCreate(f'API 마일리지 생성 결과를 확인하지 못했습니다: {why}') from why
     for line in saved.messages[:3]:
         print(f'    (Concur: {line})')
     if map_path:
