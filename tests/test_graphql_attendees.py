@@ -135,7 +135,7 @@ def test_구형_라우터는_실측_헤더로_부른다():
     assert url.endswith(gq.LEGACY_PATH)
     assert kw['headers']['camelcase'] == 'Y' and kw['headers']['fixjson'] == 'Y'
     assert kw['data'] == {'action': 'Attendee', 'method': 'GetAttendeeTypes',
-                          'data': {'forEmpKey': 'U1'}}
+                          'data': {}}                 # 2026-12-10 실측: 빈 요청이 된다
 
 
 # --- 드라이버: 한 명이라도 못 고르면 아무것도 안 보낸다 ----------------------

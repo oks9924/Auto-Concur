@@ -311,18 +311,25 @@ def test_posted_amount_query_refused_falls_back_to_base(monkeypatch, capsys):
 
 
 def test_attendee_types_try_other_request_shapes(monkeypatch):
+    """2026-12-10 실측 순서: {} 10건 -> {forEmpKey: null} 10건 -> {forEmpKey: userId} null."""
     asked = []
 
     def legacy(page, action, method, data):
         asked.append(data)
-        if data:                                   # forEmpKey 를 주면 0건 (실측)
-            return {'attendee_GetAttendeeTypes': {'records': []}}
+        if data.get('forEmpKey'):                  # forEmpKey=userId 를 주면 records 가 null (실측)
+            return {'attendee_GetAttendeeTypes': {'records': None}}
         return {'attendee_GetAttendeeTypes': {'records': [{'atnTypeKey': 3}, {'atnTypeKey': 7, 'isDeleted': 'Y'}]}}
     monkeypatch.setattr(gq, 'legacy', legacy)
     assert gq.attendee_type_keys(None, 'U1') == [3]
-    assert asked[:2] == [{'forEmpKey': 'U1'}, {}]
+    assert asked == [{}]                           # 처음 것이 되면 뒤는 묻지 않는다
+    assert [data for _, data in gq._ATTENDEE_TYPE_REQUESTS('U1')] == [{}, {'forEmpKey': None}, {'forEmpKey': 'U1'}]
+    asked.clear()
+    monkeypatch.setattr(gq, 'legacy', lambda page, action, method, data: (
+        asked.append(data), {'attendee_GetAttendeeTypes': {'records': [{'atnTypeKey': 5}] if data else None}})[1])
+    assert gq.attendee_type_keys(None, 'U1') == [5]
+    assert asked == [{}, {'forEmpKey': None}]      # 빈 요청이 비면 다음 모양으로
     monkeypatch.setattr(gq, 'legacy', lambda *a: {'attendee_GetAttendeeTypes': {'records': []}})
-    with pytest.raises(gq.NotSent, match='forEmpKey 없이: 0건'):
+    with pytest.raises(gq.NotSent, match='forEmpKey 없이: 0건 / forEmpKey=null: 0건 / forEmpKey=userId: 0건'):
         gq.attendee_type_keys(None, 'U1')
 
 

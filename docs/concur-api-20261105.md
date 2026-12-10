@@ -562,3 +562,21 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
 - `[15/20]` 저장된 참석자 조회 30초 초과, `[20/20]` 참석자 검색 25초 초과.
   둘 다 **화면 쪽 확인** 단계다. 참석자 쓰기가 GraphQL 로 갔는지 화면으로 갔는지도
   위 로그로 확정된다.
+
+- **2026-12-10 조사(`survey.bat`) 실측과 그에 따른 변경.**
+  - `Attendee.GetAttendeeTypes`(스위치 헤더 있음): `data={}` → records 10건,
+    `{forEmpKey: null}` → 10건, `{forEmpKey: userId}` → records null. 스위치 헤더를 빼면
+    응답 키가 `Attendee_GetAttendeeTypes` 로 바뀌고 records 가 null 이다.
+    → `attendee_type_keys` 는 이 순서로 시도한다. `forEmpKey = userId` 추정은 틀렸다.
+  - 우리가 저장해 둔 `GetAttendeesByPredictiveSearch` 문서는 유형 키 10개를 넣어도
+    **HTTP 400**(`An error occurred` 여러 건)이었다. 문서나 변수가 화면 것과 다르다.
+    → 조사가 참석자 창의 검색창에 직접 검색어를 쳐서 화면이 보내는 문서·변수 꼴을 잡고
+    (`attendee_screen_calls.documents`), 같은 문서로 다시 물어본다(`attendee_search_variants`).
+  - 이 계정은 경비유형이 영어로 온다(목록: `MEALS · Individual Meals`, `OTHER · Parking`).
+    상세 폼의 `expenseType` 값은 숫자 코드다. 18건 모두 `attendeeCount=0`, 통화는 KRW 뿐.
+    → 참석자를 읽는 호출과 해외 결제의 `postedAmount` 는 자료가 없어 못 봤다. 조사가
+    START 를 받으면 시험 자료를 만들어 확인한다(`src/api_survey_testdata.py`).
+  - 상세 폼 칸 ID: `comment`(TEXT_AREA), `expenseType`, `vendorName`, `transactionDate`,
+    `postedAmount`, `custom13`, `custom14`. 이 세 유형에는 `businessPurpose` 가 없다.
+  - 목록 필드 `postedAmount/approvedAmount/claimedAmount/attendeeCount/rpeKey/
+    meta.hasAttendees/vendor.name` 은 전부 받는다.

@@ -784,8 +784,13 @@ def legacy(page, action: str, method: str, data) -> dict:
 def attendee_type_keys(page, user_id: str) -> list[int]:
     """검색에 넘길 참석자 유형 키(`includeAtnTypeKeys`). 구형 라우터 `Attendee.GetAttendeeTypes`.
 
-    `forEmpKey` 가 GraphQL userId 와 같다는 추정(2026-11-05)은 2026-12-10 실측에서
-    틀렸다(records 0건). 그래서 요청 모양을 몇 가지 시도하고, 된 것을 기억해 로그에 남긴다.
+    `forEmpKey` 가 GraphQL userId 와 같다는 추정(2026-11-05)은 틀렸다. 2026-12-10 조사
+    (survey.bat, 스위치 헤더 있음) 실측:
+      - `data={}`                  -> records 10건
+      - `data={forEmpKey: null}`   -> records 10건
+      - `data={forEmpKey: userId}` -> records null
+    스위치 헤더(`LEGACY_HEADERS`)를 빼면 응답 키가 `Attendee_GetAttendeeTypes` 로 바뀌고
+    records 가 null 이다. 그래서 된 순서대로 시도하고, 된 것을 로그에 남긴다.
     모두 비면 멈추고 부르는 쪽이 화면 경로로 간다 - 빈 목록으로 검색하지 않는다
     (그러면 후보가 안 나와 참석자를 못 찾는다).
     """
@@ -808,10 +813,10 @@ def attendee_type_keys(page, user_id: str) -> list[int]:
 
 
 def _ATTENDEE_TYPE_REQUESTS(user_id: str):
-    """시도할 요청 모양. 앞의 것이 되면 뒤는 묻지 않는다."""
-    yield 'forEmpKey=userId', {'forEmpKey': user_id}
+    """시도할 요청 모양. 앞의 것이 되면 뒤는 묻지 않는다. 순서는 2026-12-10 실측에서 된 순서다."""
     yield 'forEmpKey 없이', {}
     yield 'forEmpKey=null', {'forEmpKey': None}
+    yield 'forEmpKey=userId', {'forEmpKey': user_id}
 
 
 def _local_part(text: str) -> str:

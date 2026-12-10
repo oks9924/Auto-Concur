@@ -5,9 +5,14 @@ rem Concur API survey (read-only). Separate from run.bat on purpose: run.bat is
 rem the program window everyone uses; this is a one-off investigation tool.
 rem
 rem It opens the browser. Log in and open the expense list of the report to
-rem survey. It only READS from Concur (no saves) and writes one file:
+rem survey. It only READS from Concur and writes one file:
 rem   inspect-out\api-survey-YYYYMMDD-HHMMSS.json
 rem The file holds shapes and relations only - no names, amounts or IDs.
+rem
+rem If the report lacks data the survey needs (an expense with attendees, a
+rem foreign-currency expense), it lists the test data it would create and
+rem asks. Nothing is written unless you type START. Use an UNSUBMITTED report
+rem and remove the test data afterwards (the console tells you what).
 rem
 rem Optional: pass the work folder (e.g. 2026-11-01_2026-11-30) to compare
 rem foreign-currency amounts with its card slips. Without it, the folder and

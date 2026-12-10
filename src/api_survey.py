@@ -4,13 +4,16 @@
 
 일반 사용자가 쓰는 run.bat(프로그램 창)과는 분리돼 있다. 개발·조사용이다.
 
-**아무것도 쓰지 않는다.** 읽기 질의만 보내고, 참석자 창은 열기만 하고 저장하지 않는다.
-쓰기 작전(mutation)은 이 파일에 없다 - 테스트로 강제한다.
+**이 파일은 아무것도 쓰지 않는다.** 읽기 질의만 보내고, 참석자 창은 열어서 검색어만 쳐 보고
+저장하지 않는다. 쓰기 작전(mutation)은 이 파일에 없다 - 테스트로 강제한다.
+필요한 자료가 리포트에 없을 때 시험 자료를 만드는 일은 `api_survey_testdata` 가 따로 하고,
+콘솔에서 START 를 받은 뒤에만 한다(기본은 아무것도 안 함).
 
 **값은 남기지 않는다.** 이름·메일·금액·ID 같은 실제 값 대신 '어떤 꼴인가'(str:len9-32,
 date-iso, int …)와 '이미 아는 어느 ID와 같은가'(=userId, =expenseId …)만 적는다. 그래서 결과
 파일을 그대로 보내도 된다. 남기는 글자는 칸 ID·화면 라벨·경비유형 코드/이름·통화 코드·
-구형 라우터 스위치 헤더 값(Y/N)·숙박위치/Booking channel 선택지 이름뿐이다.
+구형 라우터 스위치 헤더 값(Y/N)·숙박위치/Booking channel 선택지 이름, 그리고 화면이 보낸
+GraphQL 문서(문자열·숫자 리터럴을 지운 것 - 문서는 스키마이지 자료가 아니다)뿐이다.
 
 조사하는 것 (2026-12-10 기준 남은 문제):
   1. 목록 API에서 쓸 수 있는 필드(postedAmount 등)를 하나씩 시험 - 해외 결제, 참석자 수
@@ -18,9 +21,12 @@ date-iso, int …)와 '이미 아는 어느 ID와 같은가'(=userId, =expenseId
   3. 숙박 명세 자식 행 합계가 원래 금액과 맞는지 - 명세 금액 확인을 API로
   4. 경비유형별 상세 폼 칸(참석자 칸 포함) - 결과 확인, 이미 들어간 참석자 읽기
   5. 참석자 유형(구형 라우터) 요청 모양·헤더를 여러 가지로 시험 - '유형 목록이 비어 있습니다'
-  6. 식음료 경비의 참석자 창이 실제로 보내는 요청(사용자 키가 어느 ID인지, 헤더) - 참석자 저장
-  7. 6에서 얻은 방법으로 기본 참석자를 검색(찾았나만) - 참석자 저장 경로 확정
+  6. 참석자 창이 실제로 보내는 요청 - 창을 열 때(이미 들어간 참석자를 읽는 호출)와 검색창에
+     검색어를 쳤을 때(GetAttendeesByPredictiveSearch 의 문서·변수 꼴). 2026-12-10 실측에서
+     우리가 저장해 둔 검색 문서는 HTTP 400 이었다
+  7. 6에서 얻은 방법으로 기본 참석자를 검색(찾았나만) - 우리 문서와 화면 문서를 나란히
   8. 가맹점이 빈 경비·음수 금액(취소) 경비 수 - 호텔 예약·취소 건
+  9. (START 를 받았을 때만) 시험 자료: 참석자 한 명 저장 뒤 읽기 호출, THB 경비의 원화 금액
 """
 from __future__ import annotations
 
@@ -32,6 +38,7 @@ from pathlib import Path
 
 from . import attach_receipts as ar
 from . import concur_graphql as gq
+from . import fix_expenses as fe
 from . import paths
 
 OUT_DIR = paths.at('inspect-out')
@@ -112,6 +119,140 @@ def _strings(value, path='', out=None):
     return out
 
 
+# --- 화면이 보낸 문서 ------------------------------------------------------------
+_LITERALS = re.compile(
+    r'"{3}.*?"{3}|"(?:\\.|[^"\\\n])*"|#[^\n]*'
+    r'|(?<![A-Za-z0-9_$])-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![A-Za-z0-9_])', re.S)
+
+
+def strip_literals(document):
+    """GraphQL 문서에서 문자열·숫자 리터럴과 주석을 지운다. 남는 것은 스키마(필드·변수 이름)뿐이다.
+
+    지운 자리에 `"<str>"`·`0` 을 둬서 문서가 문법상 그대로 남는다 - 복사해 쓸 수 있다.
+    """
+    if not isinstance(document, str):
+        return None
+
+    def swap(match):
+        token = match.group(0)
+        return '"<str>"' if token.startswith('"') else '#' if token.startswith('#') else '0'
+    return _LITERALS.sub(swap, document)
+
+
+def _is_read(document) -> bool:
+    """읽기 질의인가. 다시 보내도 되는 것은 이것뿐이다."""
+    head = strip_literals(document)
+    return bool(head) and head.lstrip().startswith(('query', '{'))
+
+
+# --- 참석자 창을 열 경비 고르기 ---------------------------------------------------
+# 2026-12-10 실측: 이 계정은 경비유형이 영어로 온다(목록: 코드 MEALS · Individual Meals).
+# 한글 '식음료' 와 코드 01182 만 찾아서 한 건도 못 골랐다.
+MEAL_WORDS = ('식음료', 'meal')
+MEAL_CODES = ('01182', 'MEALS')
+FALLBACK_TERM = 'ki'  # 기본 참석자가 없을 때 칠 두 글자. 누구의 이름도 아니다
+
+
+def is_meal(entry: dict) -> bool:
+    kind = entry.get('expenseType') or {}
+    code, name = str(kind.get('code') or ''), str(kind.get('name') or '')
+    return code.upper() in MEAL_CODES or any(w in name.casefold() or w in code.casefold() for w in MEAL_WORDS)
+
+
+def has_attendees(entry: dict) -> bool:
+    count = entry.get('attendeeCount')
+    return (isinstance(count, int) and count > 0) or bool((entry.get('meta') or {}).get('hasAttendees'))
+
+
+def pick_attendee_expense(entries: list[dict]):
+    """(경비, 고른 규칙). 참석자가 이미 있는 것이 먼저다 - 읽는 호출을 보려는 것이라서."""
+    tops = [e for e in entries if not e.get('parentExpenseId')]
+    rules = (('참석자 있음 + 식음료 유형', lambda e: has_attendees(e) and is_meal(e)),
+             ('참석자 있음(attendeeCount>0 또는 hasAttendees)', has_attendees),
+             ('식음료 유형(이름·코드에 식음료/meal/MEALS/01182)', is_meal))
+    for label, rule in rules:
+        hit = next((e for e in tops if rule(e)), None)
+        if hit is not None:
+            return hit, label
+    return None, '참석자가 있는 경비도, 식음료(meal) 유형 경비도 없습니다'
+
+
+# --- 참석자 검색창 ---------------------------------------------------------------
+# 예전 화면 경로(fix_expenses)의 방법 그대로다: 라벨로 콤보박스를 찾고, 실제 마우스로 눌러
+# 입력창을 연 다음 한 글자씩 친다(자동완성은 키 입력을 보고 검색을 보낸다). 라벨은 한글
+# 화면에서만 확인됐다('이름 또는 기업 이메일'). 영어 화면에 대비해 참석자 창(dialog) 안에서는
+# 느슨하게도 찾는다. 창 밖(경비 상세 폼)에서는 확인된 라벨만 받는다 - 엉뚱한 칸에 치지 않게.
+SEARCH_BOX_JS = "() => {" + fe.FIND_COMBO_FN + fe.MARK_FN + """
+  const root = surface();
+  const inDialog = root !== document;
+  const strict = /이름 또는 기업 이메일|name or .*e-?mail/i;
+  const loose = /이름 또는 기업 이메일|name or .*e-?mail|참석자|attendee/i;
+  const typable = (x) => {
+    if (!x || x.tagName !== 'INPUT' || x.disabled || x.readOnly || !visible(x)) return false;
+    return ['text', 'search', 'email'].includes((x.getAttribute('type') || 'text').toLowerCase());
+  };
+  const out = (el, how) => ({input: typable(el), how, selector: mark(el)});
+  const combo = findCombo(inDialog ? loose : strict);
+  if (combo) {
+    const inner = typable(combo) ? combo : [...combo.querySelectorAll('input')].find(typable);
+    return out(inner || combo, inner ? '라벨로 찾은 콤보박스의 입력창' : '라벨로 찾은 콤보박스');
+  }
+  if (!inDialog) return null;
+  const inputs = [...root.querySelectorAll('input')].filter(typable);
+  const auto = inputs.find(x => x.getAttribute('role') === 'combobox' || x.getAttribute('aria-autocomplete'));
+  if (auto) return out(auto, '창 안의 자동완성 입력창');
+  const free = inputs.find(x => !x.getAttribute('name'));
+  if (free) return out(free, '창 안의 이름 없는 입력창');
+  const first = [...root.querySelectorAll('[role="combobox"]')].find(visible);
+  return first ? out(first, '창 안의 첫 콤보박스') : null;
+}"""
+
+# 콤보박스를 누른 뒤 초점이 간 입력창. 없으면 예전 경로의 ATTENDEE_INPUT_JS 로 찾는다.
+ACTIVE_INPUT_JS = "() => {" + fe.MARK_FN + """
+  const a = document.activeElement;
+  const type = a ? (a.getAttribute('type') || 'text').toLowerCase() : '';
+  return a && a.tagName === 'INPUT' && ['text', 'search', 'email'].includes(type) ? mark(a) : null;
+}"""
+
+# 못 찾았을 때 다음에 고칠 근거. 라벨·placeholder 만 남긴다(입력된 값·글자는 남기지 않는다).
+SEARCH_BOX_DUMP_JS = "() => {" + fe.FIND_COMBO_FN + """
+  const root = surface();
+  const cut = (t) => (t || '').trim().slice(0, 60) || null;
+  return {
+    inDialog: root !== document,
+    comboboxes: [...root.querySelectorAll('[role="combobox"]')].filter(visible).slice(0, 20).map(c => ({
+      tag: c.tagName.toLowerCase(), label: cut(labelOf(c)), hasInput: !!c.querySelector('input')})),
+    inputs: [...root.querySelectorAll('input')].filter(visible).slice(0, 30).map(x => ({
+      type: x.getAttribute('type'), hasName: !!x.getAttribute('name'),
+      ariaLabel: cut(x.getAttribute('aria-label')), placeholder: cut(x.getAttribute('placeholder'))})),
+  };
+}"""
+
+
+def _with_term(value, term: str):
+    """잡은 변수에서 searchTerms 만 바꾼 사본."""
+    if isinstance(value, dict):
+        return {k: term if k == 'searchTerms' and isinstance(v, str) else _with_term(v, term)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_with_term(v, term) for v in value]
+    return value
+
+
+def _attendees_in(value, depth: int = 0) -> list[dict]:
+    """응답 어디에 있든 `attendees` 목록."""
+    if depth > 6 or not isinstance(value, dict):
+        return []
+    found = value.get('attendees')
+    if isinstance(found, list):
+        return [a for a in found if isinstance(a, dict)]
+    for inner in value.values():
+        hit = _attendees_in(inner, depth + 1)
+        if hit:
+            return hit
+    return []
+
+
 # --- 조사 -----------------------------------------------------------------------
 PROBE_FIELDS = {
     'postedAmount': 'postedAmount { value currencyCode }',
@@ -171,6 +312,8 @@ class Survey:
         self.section('attendee_types', self.attendee_types)
         self.section('attendee_screen_calls', self.attendee_screen_calls)
         self.section('attendee_search', self.attendee_search)
+        self.section('attendee_search_variants', self.attendee_search_variants)
+        self.section('test_data', self.test_data)
         return self.out
 
     def session(self):
@@ -190,12 +333,17 @@ class Survey:
                 result[name] = 'error: ' + _clean_error(exc)
         return result
 
-    def entries_summary(self):
-        extra = ' '.join(s for s in self.ok_fields if not s.startswith('vendor'))
-        vendor = 'vendor { description name }' if 'vendor { description name }' in self.ok_fields else 'vendor { description }'
+    def load_entries(self) -> list[dict]:
+        """목록을 읽는다(entry_fields 에서 된 필드까지)."""
+        ok = getattr(self, 'ok_fields', [])
+        extra = ' '.join(s for s in ok if not s.startswith('vendor'))
+        vendor = 'vendor { description name }' if 'vendor { description name }' in ok else 'vendor { description }'
         data = gq.call(self.page.context, 'SurveyEntries', FULL % (vendor + ' ' + extra), self.vars)
         raw = (data.get('reportEntriesDetails') or {}).get('entries') or []
-        self.entries = [dict((x or {}).get('summary') or {}, expenseId=(x or {}).get('expenseId')) for x in raw]
+        return [dict((x or {}).get('summary') or {}, expenseId=(x or {}).get('expenseId')) for x in raw]
+
+    def entries_summary(self):
+        self.entries = self.load_entries()
         slips = self._slips()
         parents = [e for e in self.entries if not e.get('parentExpenseId')]
         children = [e for e in self.entries if e.get('parentExpenseId')]
@@ -204,22 +352,8 @@ class Survey:
             t = e.get('expenseType') or {}
             key = f"{t.get('code')} · {t.get('name')}"
             types[key] = types.get(key, 0) + 1
-        foreign = []
-        for e in parents:
-            money = e.get('transactionAmount') or {}
-            if money.get('currencyCode') in (None, 'KRW'):
-                continue
-            row = {'currency': money.get('currencyCode'), 'transactionAmount': shape(money.get('value'))}
-            day = str(e.get('transactionDate') or '')[:10]
-            for field in ('postedAmount', 'approvedAmount', 'claimedAmount'):
-                m = e.get(field)
-                if not isinstance(m, dict):
-                    row[field] = shape(m)
-                    continue
-                row[field] = {'currencyCode': m.get('currencyCode'), 'value': shape(m.get('value'))}
-                if m.get('currencyCode') == 'KRW' and isinstance(m.get('value'), (int, float)):
-                    row[field]['matches_card_slip'] = self._slip_match(slips, day, m.get('value'))
-            foreign.append(row)
+        foreign = [self.foreign_row(e, slips) for e in parents
+                   if (e.get('transactionAmount') or {}).get('currencyCode') not in (None, 'KRW')]
         itemized = []
         for p in parents:
             if not (p.get('meta') or {}).get('hasItemizations'):
@@ -244,6 +378,21 @@ class Survey:
             'card_slips_loaded': len(slips),
             'entry_shape': shape(parents[0]) if parents else None,
         }
+
+    def foreign_row(self, e: dict, slips) -> dict:
+        """해외 결제 한 건의 금액 필드 꼴. 통화 코드와 '전표와 맞는가'만 남긴다."""
+        money = e.get('transactionAmount') or {}
+        row = {'currency': money.get('currencyCode'), 'transactionAmount': shape(money.get('value'))}
+        day = str(e.get('transactionDate') or '')[:10]
+        for field in ('postedAmount', 'approvedAmount', 'claimedAmount'):
+            m = e.get(field)
+            if not isinstance(m, dict):
+                row[field] = shape(m)
+                continue
+            row[field] = {'currencyCode': m.get('currencyCode'), 'value': shape(m.get('value'))}
+            if m.get('currencyCode') == 'KRW' and isinstance(m.get('value'), (int, float)):
+                row[field]['matches_card_slip'] = self._slip_match(slips, day, m.get('value'))
+        return row
 
     def _slips(self):
         if not self.folder:
@@ -330,18 +479,56 @@ class Survey:
             raise gq.GraphQLError(f'HTTP {res.status}')
         return res.json() or {}
 
-    def attendee_screen_calls(self):
-        """식음료 경비 하나의 참석자 창을 열기만 하고, 화면이 보내는 요청을 기록한다. 저장하지 않는다."""
-        meal = next((e for e in self.entries if not e.get('parentExpenseId')
-                     and ((e.get('expenseType') or {}).get('code') == '01182'
-                          or '식음료' in str((e.get('expenseType') or {}).get('name') or ''))
-                     and (e.get('attendeeCount') or 0) > 0), None)
-        meal = meal or next((e for e in self.entries if not e.get('parentExpenseId')
-                             and '식음료' in str((e.get('expenseType') or {}).get('name') or '')), None)
-        if meal is None:
-            return {'skipped': '식음료 경비가 없습니다'}
-        self.known['expenseId'] = meal.get('expenseId')
-        captured, bodies = [], []
+    # --- 참석자 창 ---------------------------------------------------------------
+    def search_term(self) -> tuple[str, str]:
+        """(검색창에 칠 글자, 그 출처). 글자 자체는 파일에 남기지 않는다."""
+        who = fe.parse_attendees(str(self.cfg.get('attendee_default') or ''))
+        return (who[0], '설정의 기본 참석자 첫 항목') if who else (FALLBACK_TERM, f'기본값({FALLBACK_TERM})')
+
+    def _js(self, script: str, arg=None):
+        try:
+            return self.page.evaluate(script, arg)
+        except Exception:
+            return None  # 화면이 다시 그려지는 중이다. 다음 번에 다시 본다
+
+    def _until(self, seconds: float, check, step: int = 300):
+        """check 가 참을 줄 때까지 기다린다. 적어도 한 번은 본다."""
+        end = time.monotonic() + seconds
+        while True:
+            found = check()
+            if found or time.monotonic() >= end:
+                return found
+            self.page.wait_for_timeout(step)
+
+    def open_search_box(self, seconds: float = 30):
+        """참석자 검색창을 찾아 눌러서 연다. (셀렉터 또는 None, 어떻게 찾았나). 저장·추가는 누르지 않는다."""
+        found = self._until(seconds, lambda: self._js(SEARCH_BOX_JS))
+        if not found:
+            return None, {'found': False, 'screen': self._js(SEARCH_BOX_DUMP_JS)}
+        selector, how = found['selector'], str(found.get('how'))
+        self.page.click(selector)  # 실제 마우스로 누른다. JS click 은 React 가 안 듣는다
+        if not found.get('input'):
+            inner = self._until(10, lambda: self._js(ACTIVE_INPUT_JS)
+                                or self._js(fe.ATTENDEE_INPUT_JS, fe.DETAIL_FIELD_IDS))
+            if inner:
+                selector, how = inner, how + ' → 누른 뒤 나온 입력창'
+                self.page.click(selector)
+            else:
+                how += ' → 입력창을 못 찾아 초점 자리에 그대로 입력'
+        return selector, {'found': True, 'how': how}
+
+    def type_search(self, term: str) -> None:
+        """앞 검색어를 지우고 한 글자씩 친다. fill 은 자동완성이 검색을 보내지 않는다."""
+        self.page.keyboard.press('Control+A')
+        self.page.keyboard.press('Delete')
+        self.page.keyboard.type(term, delay=120)
+
+    def watch_modal(self, expense: dict, term: str | None = None) -> dict:
+        """경비의 참석자 창을 주소로 열고 화면이 보내는 요청을 기록한다. 저장하지 않고 목록으로 돌아온다.
+
+        `term` 을 주면 검색창에 쳐서 화면이 직접 검색 요청을 보내게 한다.
+        """
+        captured, responses, phase, box = [], [], {'name': 'open'}, None
 
         def on_request(req):
             url = req.url
@@ -351,62 +538,125 @@ class Survey:
                 payload = req.post_data_json
             except Exception:
                 payload = None
-            captured.append({'req': req, 'payload': payload,
+            captured.append({'req': req, 'payload': payload, 'phase': phase['name'],
                              'headers': {k.lower(): v for k, v in (req.headers or {}).items()}})
-
-        responses = []
 
         def on_response(res):
             if 'expenseRouter.ashx' in res.url or 'graphql' in res.url:
                 responses.append(res)  # 본문은 기다림이 끝난 뒤에 읽는다(이벤트 안에서 읽지 않는다)
+
+        def text_of(c) -> str:
+            return json.dumps(c['payload'] if c['payload'] is not None else {}, default=str)[:400]
+
+        def searched():
+            return any(c['phase'] == 'search' and 'PredictiveSearch' in text_of(c)
+                       and any(r.request is c['req'] for r in responses) for c in captured)
         self.page.on('request', on_request)
         self.page.on('response', on_response)
         try:
-            self.page.goto(ar.expense_url(self.report_url, meal['expenseId']) + '?modal=attendees&context=entry',
+            self.page.goto(ar.expense_url(self.report_url, expense['expenseId']) + '?modal=attendees&context=entry',
                            wait_until='domcontentloaded')
             start = time.monotonic()
-            while time.monotonic() - start < 15:
-                self.page.wait_for_timeout(500)
-                seen = any('GetAttendeeTypes' in json.dumps(c['payload'] or {}, default=str) for c in captured)
-                if seen and time.monotonic() - start > 6:
-                    break
+            self._until(15, lambda: time.monotonic() - start > 6
+                        and any('GetAttendeeTypes' in text_of(c) for c in captured), step=500)
+            if term:
+                try:
+                    selector, box = self.open_search_box()
+                    if selector:
+                        phase['name'] = 'search'
+                        self.type_search(term)
+                        box['typed'] = True
+                        box['search_request_seen'] = bool(self._until(20, searched))
+                        self.page.wait_for_timeout(1500)  # 마지막 글자까지의 검색이 돌아오게
+                except Exception as exc:  # 못 쳐도 창을 열 때의 요청은 남긴다
+                    first = (str(exc).splitlines() or [''])[0]
+                    box = dict(box or {}, error=type(exc).__name__ + ': ' + _clean_error(first).replace(term, '<term>'))
         finally:
             self.page.remove_listener('request', on_request)
             self.page.remove_listener('response', on_response)
+        bodies = []
         for res in responses:
             try:
                 bodies.append((res.request, res.json()))
             except Exception:
                 pass
         self.page.goto(self.report_url, wait_until='domcontentloaded')  # 저장하지 않고 목록으로
-        # 응답 속 문자열을 출처 후보로 둔다 (사용자 키가 어디서 오는지)
-        sources = {}
+        out = self._describe(captured, bodies)
+        out['search_box'] = box
+        return out
+
+    def _describe(self, captured: list[dict], bodies: list) -> dict:
+        """잡은 요청을 꼴로 바꾼다. GraphQL 문서는 리터럴을 지워 `documents` 에 한 번씩만 둔다."""
+        sources = {}  # 응답 속 문자열을 출처 후보로 둔다 (사용자 키가 어디서 오는지)
         for _, body in bodies:
             _strings(body, '', sources)
-        rows = []
+        rows, documents = [], {}
         for c in captured:
-            payload, headers = c['payload'] or {}, c['headers']
-            row = {'kind': 'legacy' if 'expenseRouter.ashx' in c['req'].url else 'graphql'}
-            if row['kind'] == 'legacy':
-                row['call'] = f"{payload.get('action')}.{payload.get('method')}"
-                row['switch_headers'] = {k: headers.get(k) for k in ('camelcase', 'fixjson', 'x-nui', 'content-type')}
-                row['header_names'] = sorted(h for h in headers if not h.startswith(':'))[:40]
-                data = payload.get('data')
-                row['data'] = shape(data, self.known)
-                if isinstance(data, dict):
-                    row['data_sources'] = {k: sources.get(str(v), '모름') for k, v in data.items()
-                                           if isinstance(v, (str, int)) and len(str(v)) >= 8}
-            else:
-                row['call'] = payload.get('operationName') if isinstance(payload, dict) else None
-                variables = payload.get('variables') if isinstance(payload, dict) else None
-                row['variables'] = shape(variables, self.known)
-                if isinstance(variables, dict) and isinstance(variables.get('includeAtnTypeKeys'), list):
-                    self.atn_keys = [k for k in variables['includeAtnTypeKeys'] if isinstance(k, int)]
-                    row['includeAtnTypeKeys_count'] = len(self.atn_keys)
+            headers = c['headers']
             match = next((b for r, b in bodies if r is c['req']), None)
-            row['response'] = shape(match, self.known) if match is not None else None
-            rows.append(row)
-        return {'expense': '식음료 · attendeeCount=' + str(meal.get('attendeeCount')), 'calls': rows}
+            batched = isinstance(c['payload'], list)
+            for n, payload in enumerate(c['payload'] if batched else [c['payload']]):
+                payload = payload if isinstance(payload, dict) else {}
+                row = {'kind': 'legacy' if 'expenseRouter.ashx' in c['req'].url else 'graphql', 'phase': c['phase']}
+                text = ''
+                if row['kind'] == 'legacy':
+                    row['call'] = f"{payload.get('action')}.{payload.get('method')}"
+                    row['switch_headers'] = {k: headers.get(k) for k in ('camelcase', 'fixjson', 'x-nui', 'content-type')}
+                    row['header_names'] = sorted(h for h in headers if not h.startswith(':'))[:40]
+                    data = payload.get('data')
+                    row['data'] = shape(data, self.known)
+                    if isinstance(data, dict):
+                        row['data_sources'] = {k: sources.get(str(v), '모름') for k, v in data.items()
+                                               if isinstance(v, (str, int)) and len(str(v)) >= 8}
+                else:
+                    name, document = payload.get('operationName'), payload.get('query')
+                    text = strip_literals(document) or ''
+                    row['call'] = name if isinstance(name, str) else None
+                    row['document'] = self._keep_document(documents, row['call'], text) if text else None
+                    if not text:
+                        row['extensions'] = shape(payload.get('extensions'), self.known)
+                    variables = payload.get('variables')
+                    row['variables'] = shape(variables, self.known)
+                    row['header_names'] = sorted(h for h in headers if not h.startswith(':'))[:40]
+                    row['same_endpoint_as_ours'] = c['req'].url.split('?')[0] == gq.ENDPOINT
+                    if isinstance(variables, dict) and isinstance(variables.get('includeAtnTypeKeys'), list):
+                        self.atn_keys = [k for k in variables['includeAtnTypeKeys'] if isinstance(k, int)]
+                        row['includeAtnTypeKeys_count'] = len(self.atn_keys)
+                    if 'PredictiveSearch' in str(name) + text and _is_read(document):
+                        self.page_search = payload  # 값은 메모리에만. 같은 문서로 다시 물어볼 때 쓴다
+                        row['is_search'] = True
+                one = match[n] if batched and isinstance(match, list) and n < len(match) else match
+                row['response'] = shape(one, self.known) if one is not None else None
+                seen = (str(row.get('call')) + text + json.dumps(row['response'], ensure_ascii=False)).casefold()
+                row['mentions_attendee'] = 'attendee' in seen
+                rows.append(row)
+        reads = [r['call'] for r in rows if r['phase'] == 'open' and r['mentions_attendee']]
+        return {'calls': rows, 'documents': documents,
+                'attendee_calls_on_open': sorted(set(str(x) for x in reads))}
+
+    @staticmethod
+    def _keep_document(documents: dict, name, text: str) -> str:
+        base = str(name or '(이름 없음)')
+        key, n = base, 1
+        while key in documents and documents[key] != text:
+            n += 1
+            key = f'{base}#{n}'
+        documents[key] = text
+        return key
+
+    def attendee_screen_calls(self):
+        """경비 하나의 참석자 창을 열고 검색어를 쳐서, 화면이 보내는 요청을 기록한다. 저장하지 않는다."""
+        expense, rule = pick_attendee_expense(self.entries)
+        if expense is None:
+            return {'skipped': rule}
+        self.known['expenseId'] = expense.get('expenseId')
+        term, origin = self.search_term()
+        self.known['searchTerm'] = term
+        kind = expense.get('expenseType') or {}
+        picked = {'picked_by': rule, 'type': f"{kind.get('code')} · {kind.get('name')}",
+                  'attendeeCount': expense.get('attendeeCount'),
+                  'hasAttendees': (expense.get('meta') or {}).get('hasAttendees')}
+        return {'expense': picked, 'search_term': origin, **self.watch_modal(expense, term)}
 
     def attendee_search(self):
         """기본 참석자(설정)로 검색해 본다. 찾았는지·유일한지만 남긴다."""
@@ -422,11 +672,51 @@ class Survey:
                 return {'skipped': '유형 키를 얻지 못했습니다: ' + _clean_error(exc)}
         result = {'type_keys_from': source, 'type_keys': len(keys), 'people': []}
         for name in who[:3]:
-            found = gq.search_attendees(self.page, name, keys)
-            result['people'].append({'candidates': len(found),
-                                     'picked_uniquely': gq.pick_attendee(name, found) is not None,
-                                     'candidate_shape': shape(found[0]) if found else None})
+            try:
+                result['people'].append(self._found(name, gq.search_attendees(self.page, name, keys)))
+            except gq.GraphQLError as exc:  # 2026-12-10 실측: 우리 문서는 HTTP 400. 사유가 곧 결과다
+                result['people'].append({'error': _clean_error(exc).replace(name, '<term>')})
         return result
+
+    def _found(self, term: str, found: list[dict]) -> dict:
+        return {'candidates': len(found), 'picked_uniquely': gq.pick_attendee(term, found) is not None,
+                'candidate_shape': shape(found[0]) if found else None}
+
+    def attendee_search_variants(self):
+        """같은 검색어를 우리 문서와 화면이 보낸 문서로 각각 보낸다. 읽기 질의뿐이다."""
+        term, origin = self.search_term()
+
+        def scrub(exc):
+            return _clean_error(exc).replace(term, '<term>')
+        ours = {}
+        try:
+            body = gq.legacy(self.page, 'Attendee', 'GetAttendeeTypes', {})
+            records = ((body.get('attendee_GetAttendeeTypes') or {}).get('records')) or []
+            keys = [r['atnTypeKey'] for r in records if isinstance(r, dict) and isinstance(r.get('atnTypeKey'), int)]
+            ours['type_keys'] = len(keys)
+            ours.update(ok=True, **self._found(term, gq.search_attendees(self.page, term, keys)))
+        except gq.GraphQLError as exc:
+            ours.update(ok=False, error=scrub(exc))
+        sent = getattr(self, 'page_search', None)
+        if not sent:
+            page = {'skipped': '참석자 창이 보낸 검색 요청을 잡지 못했습니다'}
+        else:
+            variables = sent.get('variables') if isinstance(sent.get('variables'), dict) else {}
+            page = {'variable_names': sorted(variables),
+                    'document_differs_from_ours': strip_literals(sent['query']) != strip_literals(gq.SEARCH_ATTENDEES)}
+            try:
+                data = gq.call(self.page.context, sent.get('operationName'), sent['query'],
+                               _with_term(variables, term))
+                page.update(ok=True, **self._found(term, [a for a in _attendees_in(data) if a.get('atnKey')]),
+                            response=shape(data, self.known))
+            except gq.GraphQLError as exc:
+                page.update(ok=False, error=scrub(exc))
+        return {'search_term': origin, 'our_saved_query': ours, 'page_request_resent': page}
+
+    def test_data(self):
+        """리포트에 없는 자료를 시험용으로 만든다. 물어서 START 를 받았을 때만 - 쓰는 코드는 저 모듈에 있다."""
+        from . import api_survey_testdata
+        return api_survey_testdata.run(self)
 
 
 def save(out: dict) -> Path:
@@ -440,7 +730,8 @@ def run_in_browser(folder: Path | None = None, cfg: dict | None = None) -> int:
     """브라우저를 열고 사람이 로그인·리포트 목록을 열면 조사한다. Concur 에는 쓰지 않는다."""
     from . import settings
     cfg = dict(settings.load() if cfg is None else cfg)
-    print('Concur API 조사 (변경 없음) · 로그인한 뒤 조사할 리포트의 경비 목록을 열어 주세요.')
+    print('Concur API 조사 · 로그인한 뒤 조사할 리포트의 경비 목록을 열어 주세요.\n'
+          '  읽기만 합니다. 시험 자료가 필요하면 만들기 전에 따로 묻습니다(START 를 쳐야만 만듭니다).')
     pw, ctx, page, report = ar.open_report(automatic=True)
     try:
         out = Survey(page, report.url, folder, cfg).run()
