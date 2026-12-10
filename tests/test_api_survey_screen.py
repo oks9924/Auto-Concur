@@ -4,6 +4,8 @@
 찾는 규칙이 페이지 안 JS 라서 파이썬 가짜로는 못 잡는다. 그래서 여기서는 진짜 브라우저에
 가짜 화면을 띄워 '어디에 쳤는가'를 본다. Concur 에는 가지 않는다 - 모든 요청을 가짜 화면으로 돌린다.
 """
+import json
+
 import pytest
 
 from src import api_survey as s
@@ -11,6 +13,9 @@ from src import api_survey_testdata as td
 
 URL = 'https://eu2.concursolutions.com/nui/expense/reports/R1'
 TERM = 'gildong.hong'
+# 화면의 검색 응답(API 후보). 보이는 결과는 'Hong Gildong' 이다 - 검색어(메일 계정)와 글자가 다르다
+HONG = {'atnKey': 'K' * 20, 'firstName': 'Gildong', 'lastName': 'Hong', 'preferredName': None,
+        'emailAddress': 'gildong.hong@x.com', 'versionNumber': 1}
 
 SCRIPT = '''<script>
 document.addEventListener('input', e => note('input:' + (e.target.id || e.target.name)));
@@ -20,9 +25,25 @@ function spawn() {
 }
 document.addEventListener('input', e => {
   if (!['srch', 'popin'].includes(e.target.id) || e.target.value.length < 3) return;
-  fetch('/graphql', {method: 'POST', body: '{}'}).catch(() => {});   // 화면의 검색 요청(조사는 응답을 기다린다)
-  const one = '<li role="option" onmousedown="pick()">Hong Gildong</li>';
-  document.getElementById(e.target.id === 'popin' ? 'popopts' : 'opts').innerHTML = one.repeat(window.OPTIONS || 1);
+  fetch('/graphql', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({
+    operationName: 'GetAttendeesByPredictiveSearch', variables: {searchTerms: e.target.value},
+    query: 'query GetAttendeesByPredictiveSearch($searchTerms: String!) { a(q: $searchTerms) { atnKey } }'})})
+    .catch(() => {});   // 화면의 검색 요청(조사는 응답에서 그 사람을 읽는다)
+  const texts = window.TEXTS || Array(window.OPTIONS || 1).fill('Hong Gildong');
+  const html = texts.map(x => '<li role="option" onmousedown="pick()">' + x + '</li>').join('');
+  if (window.OUTSIDE) {             // 결과가 팝오버 밖, body 끝의 목록에 그려진다
+    let box = document.getElementById('outside');
+    if (!box) {
+      box = document.createElement('ul');
+      box.id = 'outside';
+      box.setAttribute('role', 'listbox');
+      box.style.cssText = 'position:fixed;top:560px;left:520px;width:300px;height:80px';
+      document.body.appendChild(box);
+    }
+    box.innerHTML = html;
+    return;
+  }
+  document.getElementById(e.target.id === 'popin' ? 'popopts' : 'opts').innerHTML = html;
 });
 // 실측(다섯 번째 조사): 검색 콤보박스를 누르면 입력창이 창 안이 아니라 새로 뜬 팝오버(제목·훅 없는 dialog)에 생긴다
 function pop(mode) {
@@ -31,12 +52,13 @@ function pop(mode) {
   d.id = 'popover';
   d.style.cssText = 'position:fixed;top:420px;left:520px;width:300px;height:120px';
   d.innerHTML = (mode === 'form' ? '<input name="vendorName" value="x">' : '')
-    + '<div>검색</div><input type="text" id="popin"><ul id="popopts"></ul>';
+    + '<div>검색</div><input type="text" id="popin"' + (window.LINK ? ' aria-controls="outside"' : '')
+    + '><ul id="popopts"></ul>';
   document.body.appendChild(d);
   if (mode === 'focus') setTimeout(() => document.getElementById('popin').focus(), 0);
 }
 function pick() {
-  document.getElementById('opts').innerHTML = '';
+  document.querySelectorAll('#opts, #outside').forEach(x => { x.innerHTML = ''; });
   if (document.getElementById('popopts')) document.getElementById('popopts').innerHTML = '';
   document.getElementById('rows').innerHTML =
     '<div role="row" data-testid="data-row"><span data-nuiexp="name">Hong Gildong</span></div>';
@@ -103,10 +125,16 @@ def screen(browser):
     notes = []
     page.expose_function('note', lambda text: notes.append(text))
 
-    def show(body: str, **flags):
+    def show(body: str, people=(HONG,), **flags):
         setup = '<script>' + ''.join(f'window.{k} = {v!r};' for k, v in flags.items()) + '</script>'
         html = '<html><body>' + setup + SCRIPT + body + '</body></html>'
-        page.route('**/*', lambda route: route.fulfill(status=200, content_type='text/html; charset=utf-8', body=html))
+        answer = json.dumps({'data': {'attendeesByPredictiveSearch': {'attendees': list(people)}}})
+
+        def fulfill(route):
+            if '/graphql' in route.request.url:
+                return route.fulfill(status=200, content_type='application/json', body=answer)
+            return route.fulfill(status=200, content_type='text/html; charset=utf-8', body=html)
+        page.route('**/*', fulfill)
         survey = s.Survey(page, URL, None, {})
         survey.patience = 0.05
         return survey
@@ -332,3 +360,62 @@ def test_remove_refuses_when_the_remove_button_is_outside_the_dialog(screen):
     out = remove(show(FORM % REMOVE_BUTTON + REMOVE_DIALOG % (ROW % 'Hong Gildong', '')))
     assert 'remove' not in notes and 'save-inside' not in notes and out['saved'] is False
     assert 'sat-btn-remove-attendee' in out['reason']
+
+
+# --- 일곱 번째 실측: 결과는 화면의 검색 응답(API 후보)으로 맞춘다 --------------------
+POPOVER = POP_DIALOG % ('aria-controls="popover"', 'plain')
+
+
+def test_option_is_matched_by_the_candidates_email(screen):
+    """보이는 결과에 이름 토막이 없어도 후보의 메일 주소가 들어 있으면 그 사람이다."""
+    show, notes = screen
+    korean = dict(HONG, firstName='길동', lastName='홍')
+    out = add(show(FORM % '' + KO_DIALOG % SAVE_INSIDE, people=[korean], TEXTS=['GH · Gildong.Hong@X.com']))
+    assert out['saved'] is True and out['matching_options'] == 1 and out['page_search']['candidates'] == 1
+    item = out['options_seen']['items'][0]
+    assert item == {'where': 'panel', 'contains_email': True, 'contains_last': False, 'contains_first': False,
+                    'length': len('GH · Gildong.Hong@X.com')}
+
+
+def test_option_is_matched_by_name_tokens_in_reversed_order(screen):
+    show, notes = screen
+    out = add(show(FORM % '' + POPOVER, TEXTS=['Hong, Gildong · Employee']))
+    assert out['saved'] is True and out['matching_options'] == 1 and 'save-inside' in notes
+    item = out['options_seen']['items'][0]
+    assert item['where'] == 'popover' and item['contains_last'] and item['contains_first'] and not item['contains_email']
+
+
+def test_two_options_with_the_same_name_are_refused(screen):
+    show, notes = screen
+    out = add(show(FORM % '' + POPOVER, TEXTS=['Hong Gildong', 'Hong Gildong (Sales)']))
+    assert out['saved'] is False and '하나가 아닙니다(2건)' in out['reason'] and 'save-inside' not in notes
+    assert out['options_seen']['options'] == 2 and out['options_seen']['matched'] == 2
+
+
+def test_options_in_a_linked_listbox_outside_the_popover(screen):
+    show, notes = screen
+    out = add(show(FORM % '' + POPOVER, OUTSIDE=1, LINK=1))
+    assert out['saved'] is True and out['matching_options'] == 1 and 'save-inside' in notes
+    assert out['options_seen']['where'] == {'popover': 0, 'panel': 0, 'linked_listbox': 1}
+
+
+def test_options_in_an_unlinked_listbox_are_counted_but_never_picked(screen):
+    show, notes = screen
+    out = add(show(FORM % '' + POPOVER, OUTSIDE=1))
+    assert out['saved'] is False and '(0건)' in out['reason'] and 'save-inside' not in notes
+    assert out['options_seen']['unlinked_fresh'] == 1 and out['options_seen']['options'] == 0
+
+
+def test_diagnostic_keeps_no_option_text(screen):
+    show, notes = screen
+    out = add(show(FORM % '' + POPOVER, TEXTS=['Hong Gildong', 'Kim Chulsoo']))
+    assert out['saved'] is True and out['options_seen']['matched'] == 1
+    shown = json.dumps(out, ensure_ascii=False)
+    assert 'Gildong' not in shown and 'Chulsoo' not in shown and 'gildong.hong@' not in shown
+
+
+def test_search_response_with_two_unpickable_candidates_is_refused(screen):
+    show, notes = screen
+    other = dict(HONG, atnKey='L' * 20, emailAddress='gildong.hong2@x.com')
+    out = add(show(FORM % '' + POPOVER, people=[dict(HONG, emailAddress='gh@x.com'), other]))
+    assert out['saved'] is False and '후보 2명' in out['reason'] and notes.count('save-inside') == 0

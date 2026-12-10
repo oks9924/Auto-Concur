@@ -662,6 +662,44 @@ def relation_keys(bodies: list, wanted: set) -> dict:
     return out
 
 
+# 이 경비유형의 정책 항목에서 자리 인자와 견줄 키(일곱 번째 실측: 12번 자리 6글자 문자열이 아직 모른다).
+POLICY_TYPE_KEYS = ('code', 'expKey', 'expCode', 'atnListFormKey', 'formKey', 'itemizeFormKey')
+
+# 자리 인자 가운데 뜻을 확인한 자리(일곱 번째 실측). 결과 파일에 `known_as` 로 붙인다.
+KNOWN_ARGS = {'Attendee.GetAttendeesForProdCode': {3: 'policyKey(legacyReportDetails)'}}
+
+
+def policy_types(value) -> list[dict]:
+    """`policyExpenseTypes` 의 항목들. 목록으로 오거나 `{expenseTypesList: [...]}`
+    (legacyReportDetails.policyExpenseTypes.expenseTypesList, 일곱 번째 실측)로 온다."""
+    found = _find_any(value, 'policyExpenseTypes')
+    if isinstance(found, dict):
+        found = found.get('expenseTypesList')
+    return [t for t in found if isinstance(t, dict)] if isinstance(found, list) else []
+
+
+def _is_this_type(item: dict, wanted: set) -> bool:
+    values = [str(v) for v in item.values() if isinstance(v, (str, int)) and not isinstance(v, bool)]
+    return any(_same_value(w, v) for w in wanted for v in values)
+
+
+def policy_type_keys(bodies: list, wanted: set) -> dict:
+    """이 경비유형의 정책 항목(code·expKey·expCode·참석자 목록 폼 키 …). 이름은 '키(policyExpenseTypes)'.
+
+    값은 메모리에만 두고 자리 인자와 문자열로 견준다(`_same_value`). 파일에는 이름만 남는다.
+    """
+    out: dict = {}
+    for body in bodies:
+        mine = [t for t in policy_types(body) if _is_this_type(t, wanted)][:3]
+        for n, item in enumerate(mine, 1):
+            for key in POLICY_TYPE_KEYS:
+                value = item.get(key)
+                if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value) != '':
+                    name = f'{key}(policyExpenseTypes)' + (f'#{n}' if len(mine) > 1 else '')
+                    out.setdefault(name, value)
+    return out
+
+
 TYPE_RECORD_FIELDS = ('atnTypeKey', 'atnTypeCode', 'isIncluded', 'isPublic', 'permitAdds', 'systemRecord', 'name')
 
 
@@ -1440,6 +1478,7 @@ class Survey:
         wanted = {str(v) for v in (kind.get('id'), kind.get('code'), kind.get('name')) if v}
         # 자리 인자는 아는 ID 와 더불어 응답 속 설정 키(crnKey·policyKey·formKey …)와 경비유형 id·code 와도 견준다
         arg_known = dict(relation_keys([b for _, b in bodies], wanted), **self.known)
+        arg_known.update(policy_type_keys([b for _, b in bodies], wanted))
         arg_known.update({'expenseType.id': kind.get('id'), 'expenseType.code': kind.get('code')})
         rows, documents = [], {}
         for c in captured:
@@ -1458,6 +1497,9 @@ class Survey:
                     row['data'] = shape(data, self.known)
                     if isinstance(data, list):  # 자리로 넘기는 인자: 자리마다 무엇인지
                         row['args'] = [describe_arg(v, arg_known) for v in data[:60]]
+                        for at, meaning in KNOWN_ARGS.get(row['call'], {}).items():
+                            if at < len(row['args']) and len(data) >= 20:  # 23개짜리 그 모양에서만
+                                row['args'][at]['known_as'] = meaning
                     if str(payload.get('method') or '').startswith('Get'):  # 읽기 호출만. 같은 모양으로 다시 물을 때 쓴다
                         self.page_legacy[row['call']] = {'payload': payload, 'headers': dict(row['switch_headers'])}
                     if isinstance(data, dict):
@@ -1531,7 +1573,7 @@ class Survey:
             out.update(type_records=detail, sent_equals_types_where=keys_where(detail, sent))
         kind = (getattr(self, 'current_expense', None) or {}).get('expenseType') or {}
         wanted = {str(v) for v in (kind.get('id'), kind.get('code'), kind.get('name')) if v}
-        policies = next((x for x in (_find_any(b, 'policyExpenseTypes') for _, b in bodies) if isinstance(x, list)), [])
+        policies = next((x for x in (policy_types(b) for _, b in bodies) if x), [])
         mine = [t for t in policies if isinstance(t, dict) and wanted & {str(v) for v in t.values() if isinstance(v, (str, int))}]
         out['policy_types_matching_this_expense'] = len(mine)
         if len(mine) == 1:

@@ -5,7 +5,8 @@
 
   1. 참석자를 저장하는 호출을 모른다 -> 화면이 저장할 때 보내는 요청을 잡아야 한다(여섯 번째 실측까지
      읽기 호출은 다 봤다). 폼에 참석자 칸(attendees)이 있고 참석자가 0명인 Business Meals 경비가 **딱 한 건**일
-     때만, 그 경비의 참석자 창에서 기본 참석자 첫 항목을 검색해 이름이 맞는 결과가 **하나뿐일 때만** 골라
+     때만, 그 경비의 참석자 창에서 기본 참석자 첫 항목을 검색해, 화면의 검색 응답이 가리키는 그 사람
+     (메일 또는 성·이름)과 맞는 결과가 **하나뿐일 때만** 골라
      창 안의 저장(sat-btn-save)을 누른다(phase 'save'). 목록 API 로 참석자 수가 1 이 됐는지, 화면이 보낸
      `Attendee.GetAttendeesForProdCode` 를 다시 보내 1건이 오는지 본다. 그 다음 창을 다시 열어 그 사람 한 줄만
      체크하고 제거(sat-btn-remove-attendee) → 저장(phase 'remove'), 참석자 수가 0 으로 돌아왔는지 본다.
@@ -50,27 +51,81 @@ FOREIGN_STEPS = (
 
 MODAL_GONE_JS = "() => {" + s.PANEL_FN + " return !panel(); }"
 
-# 검색 결과는 창 밖(body 끝)에 그려질 수 있다. 그래도 경비 상세 폼 쪽의 목록은 받지 않는다:
-# 확인된 창 안에 있거나, 초점 입력창이 aria 로 가리키는 목록이거나, 폼을 품은 조상이 없어야 한다.
-SAFE_OPTION_FN = s.PANEL_FN + fe.REAL_ATTENDEE_FN + fe.MATCH_NAME_FN + """
-  const safe = (o) => {
-    const p = panel(), a = document.activeElement;
-    const pop = document.querySelector('[data-auto-attendee-popover="1"]');   // 확인된 검색 팝오버
-    if (!p || !a || !(p.contains(a) || (pop && pop.contains(a)))) return false;
-    if (p.contains(o) || (pop && pop.contains(o))) return true;
-    const box = o.closest('[role="listbox"]');
-    const ids = ((a.getAttribute('aria-controls') || '') + ' ' + (a.getAttribute('aria-owns') || '')).split(/\\s+/);
-    if (box && box.id && ids.includes(box.id)) return true;
-    for (let n = o.parentElement; n && n !== document.body; n = n.parentElement) {
-      if (isForm(n)) return false;
-    }
-    return true;
+# 검색 결과를 **화면의 검색 응답(API 후보)** 으로 맞춘다. 2026-12-10 일곱 번째 실측: 같은 검색을 API 로 다시
+# 보내면 후보가 딱 하나였는데, 보이는 결과를 검색어 글자로 맞추던 규칙은 0건이었다. 검색어(메일 계정 등)가
+# 결과에 보이는 글자('Last, First' 등)와 다를 수 있다. 그래서 후보의 메일 주소가 들어 있거나, 성(lastName)과
+# 이름(firstName 또는 preferredName)의 토막이 순서와 상관없이 모두 들어 있는 결과를 그 사람으로 본다.
+# 결과를 찾는 곳: 확인된 검색 팝오버 안 / 확인된 참석자 창 안 / 검색창·콤보박스가 aria(controls·owns·
+# activedescendant·labelledby)로 이어 둔 목록. 경비 상세 폼을 품은 조상이 있으면 받지 않는다.
+# 이어지지 않은 채 새로 생긴 목록은 세기만 하고(`unlinked_fresh`) 받지 않는다.
+# 진단에는 글자를 남기지 않는다: 결과마다 어디서 찾았는지, 메일·성·이름이 들어 있는지(참/거짓), 글자 수뿐.
+OPTION_FN = s.PANEL_FN + fe.REAL_ATTENDEE_FN + r"""
+  const low = (t) => (t || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const toks = (t) => low(t).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const person = (c) => ({email: low(c && c.emailAddress), last: toks(c && c.lastName),
+    firsts: [toks(c && c.firstName), toks(c && c.preferredName)].filter(x => x.length)});
+  const judge = (who, text) => {
+    const t = low(text), has = (ts) => ts.length > 0 && ts.every(x => t.includes(x));
+    const e = !!who.email && t.includes(who.email), l = has(who.last), f = who.firsts.some(has);
+    return {contains_email: e, contains_last: l, contains_first: f, length: (text || '').length, match: e || (l && f)};
   };
-  const options = (q) => [...document.querySelectorAll('li[role="option"]')]
-    .filter(o => visible(o) && isRealAttendee(o) && looksLike(q, o.innerText) && safe(o));
+  const idsOf = (el) => !el ? [] : ['aria-controls', 'aria-owns', 'aria-activedescendant']
+    .flatMap(k => (el.getAttribute(k) || '').split(/\s+/)).filter(Boolean);
+  const linkedRoots = () => {
+    const pop = document.querySelector('[data-auto-attendee-popover="1"]');
+    const from = [document.activeElement, document.querySelector('[data-auto-combo="1"]'),
+                  ...(pop ? [...pop.querySelectorAll('input')] : [])].filter(Boolean);
+    const roots = from.flatMap(idsOf).map(id => document.getElementById(id)).filter(Boolean)
+      .map(el => el.closest('[role="listbox"]') || el);
+    const own = new Set(from.map(el => el.id).filter(Boolean));
+    for (const box of document.querySelectorAll('[role="listbox"]')) {   // 목록 쪽에서 검색창을 가리키는 경우
+      if ((box.getAttribute('aria-labelledby') || '').split(/\s+/).some(id => own.has(id))) roots.push(box);
+    }
+    return [...new Set(roots)];
+  };
+  const underForm = (o) => {
+    for (let n = o.parentElement; n && n !== document.body; n = n.parentElement) if (isForm(n)) return true;
+    return false;
+  };
+  const scan = (c) => {
+    const who = person(c), p = panel(), a = document.activeElement;
+    const pop = document.querySelector('[data-auto-attendee-popover="1"]');
+    const focus = !!p && !!a && (p.contains(a) || (!!pop && pop.contains(a)));
+    const roots = linkedRoots();
+    const where = (o) => (pop && pop.contains(o)) ? 'popover' : (p && p.contains(o)) ? 'panel'
+      : roots.some(r => r.contains(o)) ? 'linked_listbox' : null;
+    let found = [...document.querySelectorAll('[role="option"]')];
+    for (const r of [pop, ...roots].filter(Boolean)) {                     // role 없이 li 로 그린 결과
+      if (!r.querySelector('[role="option"]')) found.push(...r.querySelectorAll('li'));
+    }
+    found = [...new Set(found)].filter(o => visible(o) && isRealAttendee(o));
+    found = found.filter(o => !found.some(x => x !== o && o.contains(x)));  // 가장 안쪽 것만
+    const items = [], counts = {popover: 0, panel: 0, linked_listbox: 0};
+    let unlinked = 0;
+    for (const o of found) {
+      const w = where(o);
+      if (!w || underForm(o) && w !== 'panel') {
+        if (!o.closest('[data-auto-old-option]')) unlinked += 1;
+        continue;
+      }
+      counts[w] += 1;
+      items.push(Object.assign({where: w, el: o}, judge(who, o.innerText)));
+    }
+    const hits = focus ? items.filter(x => x.match) : [];
+    return {hits, diag: {options: items.length, where: counts, unlinked_fresh: unlinked, focus_in_dialog: focus,
+      matched: hits.length, items: items.slice(0, 10).map(({el, match, ...rest}) => rest)}};
+  };
 """
-COUNT_OPTIONS_JS = "(q) => {" + SAFE_OPTION_FN + " return options(q).length; }"
-SELECT_OPTION_JS = "(q) => {" + SAFE_OPTION_FN + " const o = options(q)[0]; return o ? mark(o) : null; }"
+# 치기 전에 떠 있던 결과를 표시한다(새로 생긴 이어지지 않은 목록을 세려고).
+MARK_OLD_OPTIONS_JS = """() => {
+  document.querySelectorAll('[role="option"], [role="listbox"]').forEach(e => e.setAttribute('data-auto-old-option', '1'));
+  return true;
+}"""
+OPTIONS_JS = "(c) => {" + OPTION_FN + " return scan(c).diag; }"
+SELECT_OPTION_JS = "(c) => {" + OPTION_FN + """
+  const hits = scan(c).hits;
+  return hits.length === 1 ? mark(hits[0].el) : null;
+}"""
 
 # 확인된 창이 **참석자 창 훅(attendees-dialog)** 을 단 창인가. 쓰기(저장·제거)는 이 창 안에서만 한다.
 VERIFIED_FN = s.PANEL_FN + """
@@ -99,7 +154,8 @@ BUTTON_READY_JS = "(sel) => {" + VERIFIED_FN + """
   return p.contains(b) && visible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
 }"""
 
-ROWS_FN = s.PANEL_FN + fe.MATCH_NAME_FN + """
+ROWS_FN = OPTION_FN + fe.MATCH_NAME_FN + """
+  const same = (q, n) => looksLike(q.term, n) || (!!q.who && judge(person(q.who), n).match);
   const rowsOf = (p) => [...p.querySelectorAll('[role="row"][data-testid="data-row"]')];
   const nameOf = (r) => { const n = r.querySelector('[data-nuiexp="name"]'); return n ? (n.innerText || '').trim() : ''; };
   const boxOf = (r) => r.querySelector('input[type="checkbox"], [role="checkbox"]');
@@ -109,13 +165,13 @@ ROWS_IN_PANEL_JS = "(q) => {" + ROWS_FN + """
   const p = panel();
   if (!p) return null;
   const names = rowsOf(p).map(nameOf).filter(Boolean);
-  return {rows: rowsOf(p).length, matching: names.filter(n => looksLike(q, n)).length};
+  return {rows: rowsOf(p).length, matching: names.filter(n => same(q, n)).length};
 }"""
 # 빼기: 표에 **한 줄뿐**이고 그 줄이 검색어와 맞을 때만, 그 줄의 체크박스를 표시한다.
 PICK_ROW_JS = "(q) => {" + ROWS_FN + """
   const p = panel();
   if (!p) return null;
-  const rows = rowsOf(p), mine = rows.filter(r => looksLike(q, nameOf(r)));
+  const rows = rowsOf(p), mine = rows.filter(r => same(q, nameOf(r)));
   if (rows.length !== 1 || mine.length !== 1) return null;
   const b = boxOf(mine[0]);
   if (!b) return null;
@@ -128,7 +184,7 @@ CHECKED_JS = "(q) => {" + ROWS_FN + """
   const p = panel();
   if (!p) return null;
   const on = rowsOf(p).filter(r => isChecked(boxOf(r)));
-  return {checked: on.length, matching: on.filter(r => looksLike(q, nameOf(r))).length};
+  return {checked: on.length, matching: on.filter(r => same(q, nameOf(r))).length};
 }"""
 
 
@@ -246,6 +302,48 @@ def _wait_count(survey, expense: dict, out: dict, suffix: str, want: int) -> boo
     return bool(survey._until(20, lambda: _count_now(survey, expense, out, suffix) == want, step=2000))
 
 
+SEARCH_NAME = 'PredictiveSearch'
+
+
+def page_candidate(survey, term: str) -> dict:
+    """화면이 보낸 검색(phase 'search')의 **마지막 응답**에서 고를 사람. 값은 메모리에만 둔다.
+
+    {'responses': 받은 검색 응답 수, 'candidates': 마지막 응답의 후보 수(묶음 제외), 'candidate': 그 사람 또는 None}.
+    후보가 여럿이면 `gq.pick_attendee` 가 유일하게 고를 때만 그 사람이다(실제 경로와 같은 규칙).
+    """
+    cap = getattr(survey, '_cap', None) or {'captured': [], 'responses': []}
+    found = []
+    for c in cap['captured']:
+        if c['phase'] != 'search' or 'graphql' not in c['req'].url:
+            continue
+        payloads = c['payload'] if isinstance(c['payload'], list) else [c['payload']]
+        if not any(isinstance(x, dict) and (SEARCH_NAME in str(x.get('operationName')) + str(x.get('query'))
+                                            or s._has_term(x.get('variables'), term)) for x in payloads):
+            continue
+        for res in cap['responses']:
+            if res.request is not c['req']:
+                continue
+            try:
+                body = res.json()
+            except Exception:
+                continue
+            for one in body if isinstance(body, list) else [body]:
+                if isinstance(one, dict) and isinstance(one.get('data'), dict):  # 오류 응답은 세지 않는다
+                    found.append([a for a in s._attendees_in(one) if a.get('atnKey')])  # 묶음(atnKey 없음)은 뺀다
+    if not found:
+        return {'responses': 0, 'candidates': None, 'candidate': None}
+    last = found[-1]
+    one = last[0] if len(last) == 1 else gq.pick_attendee(term, last) if last else None
+    return {'responses': len(found), 'candidates': len(last), 'candidate': one}
+
+
+def _who(survey, term: str) -> dict:
+    """표의 줄을 알아볼 때: 검색어, 그리고 화면의 검색 응답에서 고른 사람(있으면)."""
+    c = getattr(survey, 'picked_attendee', None)
+    return {'term': term, 'who': {k: c.get(k) for k in ('emailAddress', 'firstName', 'lastName', 'preferredName')}
+            if isinstance(c, dict) else None}
+
+
 def add_attendee(survey, plan: dict) -> dict:
     """참석자 창에서 한 명을 골라 저장한다(화면). 저장 직전부터 창이 닫힐 때까지의 요청을 phase 'save' 로 잡는다.
 
@@ -257,6 +355,7 @@ def add_attendee(survey, plan: dict) -> dict:
     survey.known['searchTerm'] = term
     survey.current_expense = expense
     survey.page_legacy = {}  # 이 경비에서 잡은 것만 다시 보낸다
+    survey.picked_attendee = None
     out = {'attendeeCount_before': expense.get('attendeeCount'), 'saved': False}
     survey.start_capture()
     try:
@@ -284,7 +383,7 @@ def _add_on_screen(survey, expense: dict, term: str, out: dict) -> None:
         _say(f'참석자를 넣지 않았습니다: {reason}')
 
     def rows():
-        return survey._js(ROWS_IN_PANEL_JS, term) or {}
+        return survey._js(ROWS_IN_PANEL_JS, _who(survey, term)) or {}
     try:
         page.goto(ar.expense_url(survey.report_url, expense['expenseId']) + '?modal=attendees&context=entry',
                   wait_until='domcontentloaded')
@@ -298,18 +397,29 @@ def _add_on_screen(survey, expense: dict, term: str, out: dict) -> None:
         if rows().get('rows') != 0:
             return leave('창의 표가 비어 있다고 확인되지 않았습니다(목록 API 는 0명이라고 했습니다)')
         step, survey.phase = '검색', 'search'
+        survey._js(MARK_OLD_OPTIONS_JS)  # 치기 전에 떠 있던 결과(최근 참석자 등)는 '새로 생긴 것'으로 세지 않는다
         if not survey.type_search(selector, term):
             return leave('초점이 참석자 창의 검색창에 있지 않아 치지 않았습니다')
         if not survey._until(20, lambda: survey._answered('search')):
             return leave('검색어를 친 뒤 화면의 검색 응답이 오지 않았습니다')
-        survey._until(10, lambda: survey._js(COUNT_OPTIONS_JS, term))
-        survey.pause(1500)  # 늦게 오는 결과까지 본 다음에 센다
-        matches = survey._js(COUNT_OPTIONS_JS, term) or 0
-        out['matching_options'] = matches
+        step = '검색 응답 읽기'
+        survey._until(5, lambda: page_candidate(survey, term)['candidate'])  # 마지막 글자의 응답까지 기다린다
+        seen = page_candidate(survey, term)
+        out['page_search'] = {k: v for k, v in seen.items() if k != 'candidate'}
+        who = seen.get('candidate')
+        if not who:
+            return leave(f"화면의 검색 응답에서 그 사람을 하나로 정하지 못했습니다(후보 {seen.get('candidates')}명)")
+        survey.picked_attendee = who  # 메모리에만. 표의 줄을 알아볼 때도 쓴다
+        step = '검색 결과 맞추기'
+        survey._until(5, lambda: (survey._js(OPTIONS_JS, who) or {}).get('matched'))
+        survey.pause(1000)  # 늦게 오는 결과까지 본 다음에 센다
+        diag = survey._js(OPTIONS_JS, who) or {}
+        out['options_seen'] = diag
+        matches = out['matching_options'] = diag.get('matched') or 0
         if matches != 1:
             return leave(f'검색 결과 중 이름이 맞는 것이 하나가 아닙니다({matches}건)')
         step = '결과 고르기'
-        option = survey._js(SELECT_OPTION_JS, term)
+        option = survey._js(SELECT_OPTION_JS, who)
         if not option:
             return leave('검색 결과가 사라졌습니다')
         page.click(option)
@@ -376,7 +486,7 @@ def _remove_on_screen(survey, expense: dict, term: str, out: dict) -> None:
         _say(f'참석자를 빼지 못했습니다: {reason}')
 
     def rows():
-        return survey._js(ROWS_IN_PANEL_JS, term) or {}
+        return survey._js(ROWS_IN_PANEL_JS, _who(survey, term)) or {}
     try:
         survey.typed = False
         page.goto(ar.expense_url(survey.report_url, expense['expenseId']) + '?modal=attendees&context=entry',
@@ -391,11 +501,11 @@ def _remove_on_screen(survey, expense: dict, term: str, out: dict) -> None:
         if found.get('rows') != 1 or found.get('matching') != 1:
             return leave(f"창의 표가 그 사람 한 줄이 아닙니다({found.get('rows')}줄, 이름이 맞는 줄 {found.get('matching')})")
         step = '그 줄 체크'
-        box = survey._js(PICK_ROW_JS, term)
+        box = survey._js(PICK_ROW_JS, _who(survey, term))
         if not box:
             return leave('그 줄의 체크박스를 찾지 못했습니다')
         page.click(box)
-        if survey._until(5, lambda: survey._js(CHECKED_JS, term)) != {'checked': 1, 'matching': 1}:
+        if survey._until(5, lambda: survey._js(CHECKED_JS, _who(survey, term))) != {'checked': 1, 'matching': 1}:
             return leave('그 사람 한 줄만 체크됐다고 확인되지 않았습니다')
         if not survey._js(BUTTON_READY_JS, REMOVE_IN_PANEL):
             return leave('참석자 창 안에서 제거 버튼(sat-btn-remove-attendee)을 찾지 못했습니다')

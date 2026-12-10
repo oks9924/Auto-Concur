@@ -4,6 +4,7 @@
 """
 import itertools
 import json
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,10 @@ VEHICLES = [{'id': '11', 'value': '12가3456'}, {'id': '22', 'value': '34나5678
 FORM_DOC = 'query GetMileageFormSomehow($reportId: String!) { newForm(reportId: $reportId) { fields { id options { id value } } } }'
 SAVE_DOC = 'mut' + 'ation SaveNewExpenseEntry($fields: F!) { createExpense(dataContext: {fields: $fields}) { id } }'
 REMOVE_DOC = 'mut' + 'ation RemoveEntries($ids: [ID!]!) { removeEntries(ids: $ids) { ok } }'
+# 화면이 리포트를 열 때마다 스스로 보내는 쓰기(일곱 번째 실측)
+MATCH_DOC = 'mut' + 'ation MatchAvailableExpensesToReport($reportId: ID!) { matchAvailableExpensesToReport(reportId: $reportId) { ok } }'
+WHAT = {spec[0]: spec[2] for spec in (m.DATE_HOOK, m.ORIGIN_HOOK, m.DESTINATION_HOOK, m.DISTANCE_HOOK,
+                                     m.PASSENGER_HOOK, m.COMMENT_HOOK)}
 
 
 def summary(eid, code='MILEG', name='Personal Car Mileage'):
@@ -29,21 +34,22 @@ def summary(eid, code='MILEG', name='Personal Car Mileage'):
 
 
 class Concur:
-    def __init__(self, monkeypatch, draft_on_open=False, confirm_dialog=True, options=VEHICLES, vehicles=('12가3456',)):
+    def __init__(self, monkeypatch, draft_on_open=False, confirm_dialog=True, options=VEHICLES, vehicles=('12가3456',),
+                 auto_match=False, screen_cars=('12가3456', '34나5678')):
         self.rows = [summary('M1'), summary('P1', 'PARK', 'Parking')]
         self.comments = {'M1': '사람이 쓴 코멘트'}
         self.state, self.draft_on_open, self.confirm_dialog, self.options = 'list', draft_on_open, confirm_dialog, options
         self.clicked, self.keys, self.visited, self.filled, self.handlers = [], [], [], [], {}
         self.url = URL
+        self.auto_match, self.screen_cars, self.car_open, self.car_shown, self.values = auto_match, screen_cars, False, None, {}
         self.keyboard = SimpleNamespace(press=self.keys.append)
         self.context = SimpleNamespace(request=SimpleNamespace(post=lambda *a, **k: pytest.fail('API 로 쓰면 안 된다')))
         monkeypatch.setattr(gq, 'call', self.call)
         monkeypatch.setattr(gq, '_write', lambda *a, **k: pytest.fail('API 로 쓰면 안 된다'))
         monkeypatch.setattr(s.time, 'monotonic', itertools.count(0, 20).__next__)
         monkeypatch.setattr(m, 'registered_vehicles', lambda: list(vehicles))
-        monkeypatch.setattr(mc, '_fill', lambda page, labels, value, what: self.fill(what, value))
-        monkeypatch.setattr(mc, '_select_vehicle', lambda page, vehicle: self.fill('차량', vehicle))
-        monkeypatch.setattr(ui, 'click_target', self.click_target)
+        monkeypatch.setattr(mc, '_fill', lambda *a: pytest.fail('라벨로 찾지 않는다 - 화면 훅으로 친다'))
+        monkeypatch.setattr(ui, 'click_target', lambda *a, **k: pytest.fail('글자로 저장 단추를 찾지 않는다'))
         self.answers = {
             m.ADD_BUTTON_JS: lambda a: '[data-auto-m-add="1"]' if self.state == 'list' else None,
             m.PICK_TEXT_JS: self.pick,
@@ -53,6 +59,12 @@ class Concur:
             m.COMMENT_VALUES_JS: lambda a: [m.MARK] if self.state == 'detail' else [],
             m.CONFIRM_JS: lambda a: ({'selector': 'CONFIRM', 'title': 'Delete Expense', 'button': 'Delete'}
                                      if self.state == 'confirm' and self.confirm_dialog else None),
+            m.HOOK_INPUT_JS: lambda a: ({'selector': 'HOOK:' + a['hook'], 'tag': 'input'} if self.state == 'form'
+                                        else {'hooks': 0}),
+            m.VEHICLE_BOX_JS: lambda a: ({'selector': 'CARBOX', 'hook': a[0], 'count': 1} if self.state == 'form' else None),
+            m.VEHICLE_OPTION_JS: self.car_option,
+            m.VEHICLE_SHOWN_JS: lambda a: {'shown': self.car_shown == a['name'], 'popper_open': False},
+            m.SAVE_BUTTON_JS: lambda a: ({'selector': 'SAVEBTN', 'count': 1} if self.state == 'form' else {'count': 0}),
         }
 
     # --- 화면
@@ -79,6 +91,16 @@ class Concur:
         self.visited.append(url)
         self.url = url
         self.state = 'detail' if '/expenses/' in url else 'list'
+        if self.auto_match and self.state == 'list':  # 리포트 화면이 열릴 때마다 화면이 스스로 보낸다
+            self.emit({'operationName': 'MatchAvailableExpensesToReport', 'query': MATCH_DOC,
+                       'variables': {'reportId': 'R1'}}, {'data': {'matchAvailableExpensesToReport': {'ok': True}}})
+
+    def car_option(self, arg):
+        if not self.car_open:
+            return {'options': 0, 'exact': 0, 'prefix': 0}
+        hits = [c for c in self.screen_cars if c == arg['name']]
+        out = {'options': len(self.screen_cars), 'exact': len(hits), 'prefix': 0}
+        return dict(out, selector='CAROPT') if len(hits) == 1 else out
 
     def pick(self, opt):
         names = opt['names']
@@ -102,6 +124,14 @@ class Concur:
                 self.rows.append(summary('DRAFT'))
             self.emit({'operationName': 'GetMileageFormSomehow', 'query': FORM_DOC, 'variables': {'reportId': 'R1'}},
                       {'data': {'newForm': {'fields': [{'id': 'carKey', 'options': self.options}]}}})
+        elif selector == 'CARBOX':
+            assert self.state == 'form'
+            self.car_open = True
+        elif selector == 'CAROPT':
+            self.car_open, self.car_shown = False, next(c for c in self.screen_cars if c)
+            self.filled.append(('차량', self.car_shown))
+        elif selector == 'SAVEBTN':
+            self.save()
         elif selector == '[data-auto-m-del="1"]':
             self.state = 'confirm'
         elif selector == 'CONFIRM':
@@ -110,12 +140,16 @@ class Concur:
             self.rows = [r for r in self.rows if r['expenseId'] != 'NEW1']
             self.state = 'list'
 
-    def fill(self, what, value):
-        assert self.state == 'form', '새 마일리지 폼에만 친다'
-        self.filled.append((what, value))
+    def fill(self, selector, value):
+        assert self.state == 'form' and selector.startswith('HOOK:'), '새 마일리지 폼의 훅 칸에만 친다'
+        self.values[selector] = value
+        self.filled.append((WHAT[selector[5:]], value))
 
-    def click_target(self, page, script, what, arg=None, timeout=15000):
-        assert script == ui.SAVE_BUTTONS_JS and self.state == 'form'
+    def input_value(self, selector):
+        return self.values.get(selector, '')
+
+    def save(self):
+        assert self.state == 'form'
         self.clicked.append('SAVE')
         self.emit({'operationName': 'SaveNewExpenseEntry', 'query': SAVE_DOC, 'variables': {'fields': {
             'fromLocation': m.TEST_ORIGIN, 'toLocation': m.TEST_DESTINATION, 'carKey': '11',
@@ -199,9 +233,14 @@ def test_start_creates_one_test_expense_records_the_save_and_deletes_it(monkeypa
     test = out['test']
     assert test['confirmed'] and test['saved'] and test['deleted'] and 'stopped' not in test
     assert test['count_before'] == test['count_after'] == 2 and 'manual_steps' not in test
-    assert [w for w, _ in page.filled] == ['거래 날짜', '출발지', '도착지', '차량', '거리', '탑승자 수', '코멘트']
-    assert ('차량', '12가3456') in page.filled and ('코멘트', m.MARK) in page.filled
-    assert page.clicked[-3:] == ['SAVE', '[data-auto-m-del="1"]', 'CONFIRM']
+    assert [w for w, _ in page.filled] == ['차량', '거래 날짜', '출발지', '도착지', '거리', '탑승자 수', '설명(코멘트)']
+    assert page.filled[1:] == [('거래 날짜', date.today().isoformat()), ('출발지', 'TEST A'), ('도착지', 'TEST B'),
+                               ('거리', '1'), ('탑승자 수', '1'), ('설명(코멘트)', m.MARK)]
+    assert ('차량', '12가3456') in page.filled
+    assert page.clicked[-4:] == ['SAVEBTN', 'SAVE', '[data-auto-m-del="1"]', 'CONFIRM']
+    assert [f['hook'] for f in test['filled']] == ['field-carKey__input', 'field-transactionDate', 'field-fromLocation',
+                                                   'field-toLocation', 'field-businessDistance', 'field-passengerCount',
+                                                   'field-comment']
     # 저장 요청: 문서와 fields 의 입력 키, 그리고 어느 키에 우리가 친 값이 갔는지(값 대신 이름)
     save = test['save_requests'][0]
     assert save['call'] == 'SaveNewExpenseEntry'
@@ -375,3 +414,95 @@ def test_screen_error_in_read_only_still_checks_the_count(monkeypatch):
     ro = m.run(survey_of(page))['read_only']
     assert 'RuntimeError' in ro['stopped'] and ro['opened'] is False
     assert ro['count_unchanged'] is True and page.visited[-1] == URL      # 리포트로 돌아와 경비 수를 대조했다
+
+
+# --- 일곱 번째 실측: 화면이 스스로 보내는 MatchAvailableExpensesToReport ----------------
+def test_page_sent_match_available_expenses_is_allowed_and_recorded(monkeypatch):
+    page = Concur(monkeypatch, auto_match=True)
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: False)
+    out = m.run(survey_of(page))
+    ro = out['read_only']
+    assert ro['page_auto_writes'] == ['MatchAvailableExpensesToReport'] and ro['writes_seen'] == []
+    assert out['test']['ready'] is True and out['test']['confirmed'] is False     # 막지 않고 물었다
+
+
+def test_any_other_write_in_read_only_is_still_refused(monkeypatch):
+    page = Concur(monkeypatch, auto_match=True)
+    real = page.click
+
+    def click(selector):
+        real(selector)
+        if selector == 'TYPE':  # 폼이 뜰 때 다른 쓰기
+            page.emit({'operationName': 'SaveDraftEntry', 'query': SAVE_DOC.replace('SaveNewExpenseEntry', 'SaveDraftEntry'),
+                       'variables': {'fields': {}}}, {'data': {}})
+    page.click = click
+    monkeypatch.setattr(console, 'confirm_action', never)
+    out = m.run(survey_of(page))
+    assert out['read_only']['writes_seen'] == ['SaveDraftEntry']
+    assert out['read_only']['page_auto_writes'] == ['MatchAvailableExpensesToReport']
+    assert 'SaveDraftEntry' in out['test']['skipped'] and 'Match' not in out['test']['skipped']
+
+
+def test_match_available_expenses_is_allowed_only_as_that_one_mutation_while_navigating():
+    docs = {'A': s.strip_literals(MATCH_DOC),
+            'B': s.strip_literals(MATCH_DOC + '\n' + SAVE_DOC),                       # 다른 쓰기가 같은 문서에
+            'C': s.strip_literals(MATCH_DOC.replace('MatchAvailableExpensesToReport(', 'Other('))}
+    row = {'kind': 'graphql', 'is_read': False, 'call': 'MatchAvailableExpensesToReport', 'phase': 'leave', 'document': 'A'}
+    assert m._is_page_auto_write(row, docs) is True
+    assert m._is_page_auto_write(dict(row, phase='fill'), docs) is False                # 우리가 치는 동안이면 아니다
+    assert m._is_page_auto_write(dict(row, phase='save'), docs) is False
+    assert m._is_page_auto_write(dict(row, document='B'), docs) is False
+    assert m._is_page_auto_write(dict(row, document='C'), docs) is False
+    assert m._is_page_auto_write(dict(row, call='SaveNewExpenseEntry'), docs) is False
+
+
+def test_screen_vehicle_list_that_does_not_match_uniquely_refuses_before_saving(monkeypatch, capsys):
+    page = Concur(monkeypatch, screen_cars=('12가3456', '12가3456'))
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: True)
+    test = m.run(survey_of(page))['test']
+    assert test['saved'] is False and test['pressed_save'] is False and 'SAVEBTN' not in page.clicked
+    assert '차량 선택지 2개' in test['stopped'] and test['failed_at'] == '입력' and page.keys == ['Escape']
+    assert test['left_behind'] == 0 and 'manual_steps' not in test and page.filled == []
+
+
+def test_missing_save_hook_never_presses_save(monkeypatch):
+    page = Concur(monkeypatch)
+    page.answers[m.SAVE_BUTTON_JS] = lambda a: {'count': 2}
+    monkeypatch.setattr(console, 'confirm_action', lambda message, action: True)
+    test = m.run(survey_of(page))['test']
+    assert test['pressed_save'] is False and 'exp-save-expense' in test['stopped'] and 'SAVE' not in page.clicked
+
+
+FORM_HTML = (
+    '<div data-nuiexp="field-transactionDate"><input id="transactionDate-date-input-field-input" type="text">'
+    '<button>달력</button></div>'
+    '<div data-nuiexp="field-fromLocation"><input type="text"></div>'
+    '<div data-nuiexp="field-comment"><label>설명</label><textarea></textarea></div>'
+    '<div data-nuiexp="field-twice"><input type="text"><input type="text"></div>'
+    '<div data-nuiexp="field-carKey"><input data-nuiexp="field-carKey__input" aria-controls="cars" type="text"></div>'
+    '<ul id="cars" role="listbox"><li role="option">12가3456</li><li role="option">34나5678 (회사)</li>'
+    '<li role="option">34나5678 (개인)</li></ul>'
+    '<ul role="listbox"><li role="option">99다0000</li></ul>'
+    '<button data-nuiexp="exp-save-expense">Save</button>')
+
+
+def test_form_hooks_find_one_input_each(show):
+    page = show(FORM_HTML)
+    date_box = page.evaluate(m.HOOK_INPUT_JS, {'hook': m.DATE_HOOK[0], 'id': m.DATE_HOOK[1]})
+    assert page.locator(date_box['selector']).get_attribute('id') == 'transactionDate-date-input-field-input'
+    assert page.evaluate(m.HOOK_INPUT_JS, {'hook': 'field-comment', 'id': None})['tag'] == 'textarea'
+    assert page.evaluate(m.HOOK_INPUT_JS, {'hook': 'field-twice', 'id': None}) == {'hooks': 1, 'inputs': 2}
+    assert page.evaluate(m.HOOK_INPUT_JS, {'hook': 'field-toLocation', 'id': None}) == {'hooks': 0}
+    assert page.evaluate(m.SAVE_BUTTON_JS, m.SAVE_HOOK)['count'] == 1
+
+
+def test_vehicle_option_must_match_uniquely_inside_the_linked_list(show):
+    page = show(FORM_HTML)
+    box = page.evaluate(m.VEHICLE_BOX_JS, list(m.VEHICLE_HOOKS))
+    assert box['hook'] == 'field-carKey__input'
+    pick = page.evaluate(m.VEHICLE_OPTION_JS, {'name': '12가3456', 'popper': m.VEHICLE_POPPER})
+    assert pick['options'] == 3 and page.locator(pick['selector']).inner_text() == '12가3456'
+    two = page.evaluate(m.VEHICLE_OPTION_JS, {'name': '34나5678', 'popper': m.VEHICLE_POPPER})
+    assert 'selector' not in two and two['prefix'] == 2                       # 둘과 맞으면 고르지 않는다
+    other = page.evaluate(m.VEHICLE_OPTION_JS, {'name': '99다0000', 'popper': m.VEHICLE_POPPER})
+    assert 'selector' not in other                                             # 차량 칸과 이어지지 않은 목록

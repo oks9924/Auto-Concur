@@ -153,7 +153,7 @@ class Concur:
             s.FOCUS_OK_JS: lambda arg: search_box is not None,
             s.FORM_VALUES_JS: lambda arg: {'vendorName': 'X'},
             td.ROWS_IN_PANEL_JS: lambda arg: {'rows': self.table, 'matching': self.ours},
-            td.COUNT_OPTIONS_JS: lambda arg: 1,
+            td.OPTIONS_JS: lambda arg: {'matched': 1 if arg == PERSON else 0, 'options': 1},
             td.SELECT_OPTION_JS: lambda arg: 'OPTION',
             td.BUTTON_READY_JS: lambda arg: self.ready.get(arg, True),
             td.MODAL_GONE_JS: lambda arg: self.modal_gone,
@@ -654,7 +654,7 @@ def test_unknown_attendee_flag_is_not_a_target(monkeypatch):
 
 def test_ambiguous_option_match_is_refused(monkeypatch):
     page = meals(monkeypatch)
-    page.answers[td.COUNT_OPTIONS_JS] = lambda arg: 2
+    page.answers[td.OPTIONS_JS] = lambda arg: {'matched': 2, 'options': 2}
     attendee = run(page)['test_data']['attendee']
     add = attendee['add']
     assert add['saved'] is False and '하나가 아닙니다(2건)' in add['reason'] and add['calls']['calls_after_save'] == []
@@ -752,6 +752,38 @@ def test_positional_args_are_compared_with_config_keys_as_strings():
     assert s.describe_arg('1234', known)['relation'] == '=policyKey(legacyReportDetails)'
     assert s.describe_arg('BMEALS', known)['relation'] == '=expCode(expenseTypesList[이 경비유형])|expKey(expenseTypesList[이 경비유형])'
     assert 'relation' not in s.describe_arg('5678', known)
+
+
+def test_arg12_candidates_come_from_this_expense_types_policy_entry():
+    """일곱 번째 실측: 12번 자리(6글자)를 정책 경비유형 목록(legacyReportDetails.policyExpenseTypes.expenseTypesList)의
+    이 경비유형 항목의 code·expKey·expCode·참석자 목록 폼 키와 견준다. 문자열로 견준다."""
+    bodies = [{'data': {'legacyReportDetails': {'policyKey': 1234, 'policyExpenseTypes': {'expenseTypesList': [
+        {'code': 'BMEAL1', 'expKey': 'BMEALS', 'expCode': 'BM0001', 'atnListFormKey': 61, 'name': 'Business Meals'},
+        {'code': 'PARK01', 'expKey': 'PARKG', 'expCode': 'PK0001', 'atnListFormKey': 62, 'name': 'Parking'}]}}}}]
+    known = s.policy_type_keys(bodies, {'BMEALS', 'Business Meals'})
+    assert known == {'code(policyExpenseTypes)': 'BMEAL1', 'expKey(policyExpenseTypes)': 'BMEALS',
+                     'expCode(policyExpenseTypes)': 'BM0001', 'atnListFormKey(policyExpenseTypes)': 61}
+    assert s.describe_arg('BM0001', known)['relation'] == '=expCode(policyExpenseTypes)'
+    assert s.describe_arg('61', known)['relation'] == '=atnListFormKey(policyExpenseTypes)'
+    assert 'relation' not in s.describe_arg('PK0001', known)                       # 다른 경비유형의 것은 아니다
+    assert s.policy_types(bodies[0])[1]['code'] == 'PARK01'                      # 목록이 dict 아래에 와도 읽는다
+
+
+def test_arg3_of_the_23_arg_call_is_labelled_policy_key(monkeypatch):
+    page = Concur(monkeypatch, [entry('M1', 'BMEAL', 'Business Meals', count=1)])
+    real = page.goto
+
+    def goto(url, **kw):
+        real(url, **kw)
+        if 'modal=attendees' in url:
+            page.emit('https://eu2.concursolutions.com' + gq.LEGACY_PATH,
+                      {'action': 'Attendee', 'method': 'GetAttendeesForProdCode', 'data': ['x'] * 3 + ['1234'] + ['y'] * 19},
+                      {'attendee_GetAttendeesForProdCode': {'records': []}})
+    page.goto = goto
+    screen = run(page)['attendee_screen_calls']
+    call = next(c for c in screen['calls'] if c['call'] == 'Attendee.GetAttendeesForProdCode' and len(c['args']) == 23)
+    assert call['args'][3]['known_as'] == 'policyKey(legacyReportDetails)'
+    assert all('known_as' not in a for n, a in enumerate(call['args']) if n != 3)
 
 
 def test_foreign_expense_is_never_created_only_explained(monkeypatch, capsys):

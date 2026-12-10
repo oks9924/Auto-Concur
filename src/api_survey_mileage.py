@@ -46,14 +46,23 @@ NEW_EXPENSE_TEXTS = ('Create New Expense', 'New Expense', 'Create Expense Manual
                      '수동으로 경비 생성', '새 경비', '새 경비 생성')
 VEHICLE_FIELDS = ('carKey', 'vehicleId')  # 기존 경비 폼은 carKey(실측), 우리 짐작은 vehicleId
 
-# 시험 경비 입력칸. 라벨(한/영)과 기존 경비 폼의 칸 ID. mileage_concur 의 찾기 규칙이 하나로 정해질 때만 친다.
-DATE_LABELS = ['거래 날짜', 'Transaction Date', 'Date', 'transactionDate']
-ORIGIN_LABELS = ['출발지', '출발 위치', 'From Location', 'From', 'Origin', 'fromLocation']
-DESTINATION_LABELS = ['도착지', '도착 위치', 'To Location', 'To', 'Destination', 'toLocation']
-DISTANCE_LABELS = ['업무 거리', 'Business Distance', '거리', 'Distance', 'businessDistance']
-PASSENGER_LABELS = ['탑승자 수', 'Number of Passengers', 'Passengers', 'Passenger Count', 'passengerCount']
-COMMENT_LABELS = ['코멘트', 'Comment', 'Comments', 'comment']
-SAVE_TEXTS = '경비 저장,저장,Save Expense,Save'
+# 시험 경비 입력칸: 새 경비 화면의 훅(2026-12-10 일곱 번째 실측). 훅이 정확히 하나이고 그 안의 입력칸이 하나일
+# 때만 친다. (훅, 입력칸 id, 무엇) - id 는 그 훅 안에서 먼저 찾는다.
+DATE_HOOK = ('field-transactionDate', 'transactionDate-date-input-field-input', '거래 날짜')
+ORIGIN_HOOK = ('field-fromLocation', None, '출발지')
+DESTINATION_HOOK = ('field-toLocation', None, '도착지')
+DISTANCE_HOOK = ('field-businessDistance', None, '거리')
+PASSENGER_HOOK = ('field-passengerCount', None, '탑승자 수')
+COMMENT_HOOK = ('field-comment', None, '설명(코멘트)')
+VEHICLE_HOOKS = ('field-carKey__input', 'field-carKey')   # 앞의 것부터. 차량 선택칸(콤보박스)
+VEHICLE_POPPER = 'popper-carKey'
+SAVE_HOOK = 'exp-save-expense'
+# 결제수단(field-paymentType__input)은 건드리지 않는다 - 화면의 기본값 그대로 둔다.
+
+# 화면이 리포트를 열 때마다 스스로 보내는 쓰기(일곱 번째 실측: 지난 조사의 열기 단계마다 있었다). 우리는 보내지 않는다.
+# 이 이름 **하나만**, 그리고 우리가 아무것도 치지 않은 이동 단계에서 화면이 보냈을 때만 읽기 단계의 쓰기로 보지 않는다.
+PAGE_AUTO_WRITES = ('MatchAvailableExpensesToReport',)
+NAVIGATION_PHASES = ('open', 'menu', 'type_list', 'form_load', 'leave')
 
 COUNT_CHANGED_STEPS = (
     '리포트를 새로 고쳐 경비 목록을 봅니다',
@@ -155,6 +164,82 @@ DELETE_BUTTON_JS = "() => {" + _HELPERS + """
 COMMENT_VALUES_JS = "() => {" + _HELPERS + """
   return [...document.querySelectorAll('#comment, [name="comment"], textarea[id*="comment" i]')]
     .filter(visible).map(el => String(el.value || ''));
+}"""
+
+# 훅이 정확히 하나 보이고, 그것이(또는 그 안의 것이) 칠 수 있는 입력칸 하나일 때만 표시한다.
+HOOK_INPUT_JS = "(opt) => {" + _HELPERS + """
+  const editable = (el) => !!el && ['INPUT', 'TEXTAREA'].includes(el.tagName) && usable(el) && !el.readOnly
+    && !['hidden', 'file', 'checkbox', 'radio'].includes((el.getAttribute('type') || '').toLowerCase());
+  const hosts = [...document.querySelectorAll('[data-nuiexp="' + opt.hook + '"]')].filter(visible);
+  if (hosts.length !== 1) return {hooks: hosts.length};
+  const h = hosts[0];
+  let found = [];
+  if (opt.id) {
+    const el = document.getElementById(opt.id);
+    if (editable(el) && (h === el || h.contains(el))) found = [el];
+  }
+  if (!found.length) found = editable(h) ? [h] : [...h.querySelectorAll('input, textarea')].filter(editable);
+  if (found.length !== 1) return {hooks: 1, inputs: found.length};
+  if (found[0].closest('[data-nuiexp="attendees-dialog"]')) return {hooks: 1, inputs: 0};
+  document.querySelectorAll('[data-auto-m-field]').forEach(e => e.removeAttribute('data-auto-m-field'));
+  found[0].setAttribute('data-auto-m-field', '1');
+  return {selector: '[data-auto-m-field="1"]', tag: found[0].tagName.toLowerCase()};
+}"""
+
+# 차량 선택칸: 앞의 훅부터, 보이는 것이 정확히 하나일 때만.
+VEHICLE_BOX_JS = "(hooks) => {" + _HELPERS + """
+  for (const hook of hooks) {
+    const hits = [...document.querySelectorAll('[data-nuiexp="' + hook + '"]')].filter(usable);
+    if (!hits.length) continue;
+    if (hits.length !== 1) return {hook, count: hits.length};
+    document.querySelectorAll('[data-auto-m-car]').forEach(e => e.removeAttribute('data-auto-m-car'));
+    hits[0].setAttribute('data-auto-m-car', '1');
+    return {selector: '[data-auto-m-car="1"]', hook, count: 1};
+  }
+  return null;
+}"""
+
+# 차량 선택지: 차량 팝퍼(popper-carKey) 안이나, 차량 칸이 aria 로 가리키는 목록 안의 것만. 글자가 차량 이름과
+# 정확히 같은 것이 하나 - 정확히 같은 것이 없으면 '이름 + 공백' 으로 시작하는 것이 하나일 때만. 아니면 고르지 않는다.
+VEHICLE_OPTION_JS = "(opt) => {" + _HELPERS + """
+  const box = document.querySelector('[data-auto-m-car="1"]');
+  const roots = [...document.querySelectorAll('[data-nuiexp="' + opt.popper + '"]')].filter(visible);
+  const from = [box, ...(box ? [...box.querySelectorAll('input, [role="combobox"]')] : [])].filter(Boolean);
+  for (const el of from) for (const k of ['aria-controls', 'aria-owns'])
+    for (const id of (el.getAttribute(k) || '').split(/\\s+/).filter(Boolean)) {
+      const r = document.getElementById(id);
+      if (r && visible(r)) roots.push(r);
+    }
+  let found = [...new Set(roots.flatMap(r => [...r.querySelectorAll('[role="option"], li')]))].filter(usable);
+  found = found.filter(o => !found.some(x => x !== o && o.contains(x)));
+  const want = norm(opt.name).toLowerCase();
+  const exact = found.filter(o => norm(o.innerText).toLowerCase() === want);
+  const prefix = found.filter(o => norm(o.innerText).toLowerCase().startsWith(want + ' '));
+  const hits = exact.length ? exact : prefix;
+  const out = {options: found.length, exact: exact.length, prefix: prefix.length};
+  if (!want || hits.length !== 1) return out;
+  document.querySelectorAll('[data-auto-m-car-opt]').forEach(e => e.removeAttribute('data-auto-m-car-opt'));
+  hits[0].setAttribute('data-auto-m-car-opt', '1');
+  return Object.assign(out, {selector: '[data-auto-m-car-opt="1"]'});
+}"""
+
+# 고른 뒤 차량 칸이 그 차량을 보이는가(값이나 글자). 팝퍼가 아직 보이는가.
+VEHICLE_SHOWN_JS = "(opt) => {" + _HELPERS + """
+  const box = document.querySelector('[data-auto-m-car="1"]');
+  const want = norm(opt.name).toLowerCase();
+  const text = box ? norm([box.value, box.innerText, ...[...box.querySelectorAll('input')].map(x => x.value)]
+    .filter(Boolean).join(' ')).toLowerCase() : '';
+  const open = [...document.querySelectorAll('[data-nuiexp="' + opt.popper + '"]')].some(visible);
+  return {shown: !!want && text.includes(want), popper_open: open};
+}"""
+
+# 저장 단추: 훅이 정확히 하나 보이고 누를 수 있을 때만.
+SAVE_BUTTON_JS = "(hook) => {" + _HELPERS + """
+  const hits = [...document.querySelectorAll('[data-nuiexp="' + hook + '"]')].filter(usable);
+  if (hits.length !== 1) return {count: hits.length};
+  document.querySelectorAll('[data-auto-m-save]').forEach(e => e.removeAttribute('data-auto-m-save'));
+  hits[0].setAttribute('data-auto-m-save', '1');
+  return {selector: '[data-auto-m-save="1"]', count: 1};
 }"""
 
 MARK_OLD_DIALOGS_JS = "() => {" + _HELPERS + """
@@ -294,11 +379,40 @@ def _quiet(survey, seconds: float, calm: float = 3.0) -> None:
     survey._until(seconds, calm_now, step=500)
 
 
+def _only_write_op(document, name) -> bool:
+    """문서의 맨 바깥 작전이 그 이름의 쓰기 작전 하나뿐인가(fragment 는 괜찮다)."""
+    words = s._top_level_words(document or '')
+    ops = [(w, words[n + 1] if n + 1 < len(words) else None) for n, w in enumerate(words)
+           if w in ('query', 'subscription') or w in s.WRITE_OPERATIONS]
+    return ops == [('mut' + 'ation', name)]
+
+
+def _is_page_auto_write(row: dict, documents: dict) -> bool:
+    """화면이 이동하는 동안 스스로 보낸 MatchAvailableExpensesToReport 인가. 다른 쓰기는 아니다.
+
+    잡는 요청은 화면(page)의 것뿐이다 - 우리 API 호출(`page.context.request`)은 page 의 request 이벤트에
+    잡히지 않는다. 그래도 이름·단계·문서를 모두 본다.
+    """
+    return (row.get('kind') == 'graphql' and row.get('is_read') is False
+            and row.get('call') in PAGE_AUTO_WRITES and row.get('phase') in NAVIGATION_PHASES
+            and _only_write_op(documents.get(row.get('document')), row.get('call')))
+
+
+def _page_auto_writes(calls: dict) -> list[str]:
+    docs = calls.get('documents') or {}
+    return [str(r.get('call')) for r in calls.get('calls') or [] if _is_page_auto_write(r, docs)]
+
+
 def _writes_seen(calls: dict, phases=None) -> list[str]:
-    """잡은 요청 가운데 읽기가 아닌 것(GraphQL 쓰기 작전·구형 라우터의 저장류)의 이름."""
-    out = []
+    """잡은 요청 가운데 읽기가 아닌 것(GraphQL 쓰기 작전·구형 라우터의 저장류)의 이름.
+
+    화면이 이동 중에 스스로 보낸 MatchAvailableExpensesToReport 는 뺀다(`_page_auto_writes` 에 따로 남는다).
+    """
+    out, docs = [], calls.get('documents') or {}
     for row in calls.get('calls') or []:
         if phases and row.get('phase') not in phases:
+            continue
+        if _is_page_auto_write(row, docs):
             continue
         if row.get('kind') == 'graphql' and row.get('is_read') is False:
             out.append(str(row.get('call')))
@@ -403,6 +517,7 @@ def read_only(survey) -> dict:
     out['opened'] = opened
     out['calls_by_phase'] = _by_phase(out['calls'])
     out['writes_seen'] = _writes_seen(out['calls'])
+    out['page_auto_writes'] = _page_auto_writes(out['calls'])
     out['new_form_vehicle_options'] = len(vehicle_options(survey._new_form))
     after = expense_ids(survey)
     out['count_after'] = len(after)
@@ -499,10 +614,61 @@ def _wait_ids(survey, want, seconds: float = 20):
     return seen['ids']
 
 
+def _fill_hook(survey, spec, value) -> dict:
+    """훅으로 찾은 입력칸 하나에 친다. 못 찾거나 값이 들어가지 않았으면 Stop(저장 전이다)."""
+    hook, field_id, what = spec
+    found = survey._js(HOOK_INPUT_JS, {'hook': hook, 'id': field_id}) or {}
+    if not found.get('selector'):
+        raise Stop(f'{what} 입력칸({hook})을 하나로 찾지 못했습니다({found}) - 저장하지 않았습니다')
+    survey.page.fill(found['selector'], str(value))
+    shown = (survey.page.input_value(found['selector']) or '').strip()
+    kept = shown == str(value)
+    if not (kept or (hook == DATE_HOOK[0] and shown)):  # 날짜는 화면이 꼴을 바꿔 보일 수 있다
+        raise Stop(f'{what} 입력칸({hook})에 친 값이 들어가지 않았습니다 - 저장하지 않았습니다')
+    return {'what': what, 'hook': hook, 'tag': found.get('tag'), 'value_kept': kept}
+
+
+def _pick_vehicle(survey, name: str) -> dict:
+    """차량 칸을 열고, 선택지 가운데 기본 차량과 **유일하게** 맞는 것만 고른다. 아니면 Stop(저장 전이다)."""
+    page = survey.page
+    box = survey._js(VEHICLE_BOX_JS, list(VEHICLE_HOOKS)) or {}
+    if not box.get('selector'):
+        raise Stop(f"차량 선택칸({'/'.join(VEHICLE_HOOKS)})을 하나로 찾지 못했습니다({box or '없음'}) - 저장하지 않았습니다")
+    page.click(box['selector'])
+    arg = {'name': name, 'popper': VEHICLE_POPPER}
+    survey._until(10, lambda: (survey._js(VEHICLE_OPTION_JS, arg) or {}).get('options'))
+    option = survey._js(VEHICLE_OPTION_JS, arg) or {}
+    out = {'what': '차량', 'hook': box.get('hook'), 'options': option.get('options'), 'exact': option.get('exact'),
+           'prefix': option.get('prefix')}
+    if not option.get('selector'):
+        page.keyboard.press('Escape')
+        raise Stop(f"화면의 차량 선택지 {option.get('options')}개 가운데 기본 차량과 맞는 것이 하나가 아닙니다"
+                   ' - 저장하지 않았습니다')
+    page.click(option['selector'])
+    survey._until(5, lambda: (survey._js(VEHICLE_SHOWN_JS, arg) or {}).get('shown'))
+    state = survey._js(VEHICLE_SHOWN_JS, arg) or {}
+    if state.get('popper_open'):  # 열린 목록이 다음 칸·저장 단추를 가리지 않게 닫는다
+        page.keyboard.press('Escape')
+    if not state.get('shown'):
+        raise Stop('차량을 골랐지만 차량 칸에 그 차량이 보이지 않습니다 - 저장하지 않았습니다')
+    return out
+
+
+def fill_form(survey, vehicle: str, today: date) -> list:
+    """새 마일리지 폼을 화면 훅으로 채운다: 차량 → 날짜 → 출발·도착 → 거리 → 탑승자 → 설명(시험 표시).
+
+    차량을 먼저 고른다(차량에 따라 칸이 다시 그려질 수 있다). 결제수단은 건드리지 않는다.
+    """
+    done = [_pick_vehicle(survey, vehicle)]
+    for spec, value in ((DATE_HOOK, today.isoformat()), (ORIGIN_HOOK, TEST_ORIGIN),
+                        (DESTINATION_HOOK, TEST_DESTINATION), (DISTANCE_HOOK, TEST_DISTANCE),
+                        (PASSENGER_HOOK, TEST_PASSENGERS), (COMMENT_HOOK, MARK)):
+        done.append(_fill_hook(survey, spec, value))
+    return done
+
+
 def create_and_delete(survey, p: dict, today: date) -> dict:
     """화면으로 시험 경비 한 건을 만들고 지운다. 그동안 화면이 보낸 요청을 남긴다."""
-    from . import concur_ui as ui
-    from . import mileage_concur as mc
     page = survey.page
     out = {'saved': False, 'deleted': False, 'pressed_save': False, 'pressed_delete': False}
     survey.known.update(testOrigin=TEST_ORIGIN, testDestination=TEST_DESTINATION, testComment=MARK,
@@ -518,17 +684,14 @@ def create_and_delete(survey, p: dict, today: date) -> dict:
         if not out.get('form_ready'):
             raise Stop('새 마일리지 폼이 뜬 것을 확인하지 못했습니다')
         step, survey.phase = '입력', 'fill'
-        mc._fill(page, DATE_LABELS, today.isoformat(), '거래 날짜')
-        mc._fill(page, ORIGIN_LABELS, TEST_ORIGIN, '출발지')
-        mc._fill(page, DESTINATION_LABELS, TEST_DESTINATION, '도착지')
-        mc._select_vehicle(page, p['vehicle'])
-        mc._fill(page, DISTANCE_LABELS, TEST_DISTANCE, '거리')
-        mc._fill(page, PASSENGER_LABELS, TEST_PASSENGERS, '탑승자 수')
-        mc._fill(page, COMMENT_LABELS, MARK, '코멘트')
+        out['filled'] = fill_form(survey, p['vehicle'], today)
         _quiet(survey, 10, calm=2)
+        save = survey._js(SAVE_BUTTON_JS, SAVE_HOOK) or {}
+        if not save.get('selector'):
+            raise Stop(f"저장 단추({SAVE_HOOK})를 하나로 찾지 못했습니다({save.get('count')}개) - 누르지 않았습니다")
         step, survey.phase = '저장', 'save'
         out['pressed_save'] = True
-        ui.click_target(page, ui.SAVE_BUTTONS_JS, '마일리지 저장', SAVE_TEXTS)
+        page.click(save['selector'])
         _quiet(survey, 20)
         out['screen_after_save'] = survey._js(FORM_DUMP_JS)
         step, survey.phase = '저장 확인', 'after_save'

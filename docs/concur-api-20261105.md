@@ -835,3 +835,37 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
     바꾼다. 새 문서를 넣으면 `tests/test_graphql_scope.py` 의 `ALLOWED` 도 고친다.
   - 덤: 이 계정은 영어 화면이라 화면 경로(`mileage_concur.MILEAGE_TYPE_JS`)의 유형 이름 '자동차 마일리지'가
     'Personal Car Mileage' 와 맞지 않을 수 있다 - 조사의 `type_item` 으로 확인한 뒤 고친다(이번에는 손대지 않았다).
+- **2026-12-10 일곱 번째 조사(dd84bc4): START 흐름의 막힌 곳 둘.** Concur 에는 아무것도 쓰지 않았다
+  (참석자 `restored: true`, 마일리지는 시작하지 않음).
+  - **참석자: 결과 맞추기가 0건.** 확인된 팝오버의 검색창에 쳤고 화면은 `GetAttendeesByPredictiveSearch` 를 보냈다.
+    같은 검색을 API 로 다시 보내면 후보가 딱 하나(`picked_uniquely: true`)였는데, 보이는 결과를 **검색어 글자**로
+    맞추던 규칙(`looksLike`)은 0건이었다. 검색어(메일 계정)와 결과에 보이는 글자('Last, First', 메일·유형 꼬리표)가
+    다를 수 있다. → 이제 **화면의 검색 응답(마지막 것)** 의 후보를 기준으로 삼는다(`page_candidate`, 메모리에만).
+    후보가 하나면 그 사람, 여럿이면 `gq.pick_attendee` 가 유일하게 고를 때만. 보이는 결과 가운데 그 사람의 메일 주소가
+    들어 있거나(대소문자 무시), 성과 이름(firstName 또는 preferredName)의 토막이 순서와 상관없이 모두 든 것을 센다.
+    찾는 곳: 확인된 팝오버 안 / 참석자 창 안 / 검색창·콤보박스가 aria(controls·owns·activedescendant, 목록 쪽
+    labelledby)로 이어 둔 목록. 이어지지 않은 새 목록은 세기만 한다(`unlinked_fresh`). 5초까지 기다리고, **딱 하나일
+    때만** 고른다. 진단 `options_seen` 에는 글자 없이 결과 수·찾은 곳·결과마다 `contains_email/last/first`·글자 수만
+    남는다. 표의 줄을 알아볼 때도 검색어 또는 그 후보로 본다(줄 수 1 조건은 그대로). 다른 관문(저장은 확인된
+    `attendees-dialog` 안에서만, 수 확인, 빼기, 손으로 고칠 순서)은 바꾸지 않았다.
+  - **마일리지: 읽기 단계가 쓰기를 봤다며 거절.** `MatchAvailableExpensesToReport ×2` 는 Concur 리포트 화면이 열릴 때마다
+    **스스로** 보내는 쓰기다(지난 조사의 열기 단계마다 있었다). 우리는 보내지 않는다(우리 API 호출은 page 의 요청
+    이벤트에 잡히지도 않는다). → 이 이름 하나만, 이동 단계(`open/menu/type_list/form_load/leave`)에서, 문서의 맨 바깥
+    작전이 그 쓰기 하나뿐일 때만 `page_auto_writes` 로 따로 남기고 막지 않는다. 다른 쓰기는 여전히 거절한다.
+    경비 수는 22 → 22 로 그대로였다.
+  - 읽기 단계는 화면의 진짜 `GetNewExpenseEntry` 문서를 잡았다(칸 42개, `backendMileageConfigs.Car_GetCarConfigs` 에 차량 2대).
+  - **새 경비 화면의 훅**으로 채운다(라벨 찾기 규칙을 버렸다): 차량 `field-carKey__input`(없으면 `field-carKey`) →
+    날짜 `field-transactionDate`(입력칸 `#transactionDate-date-input-field-input`, ISO) → `field-fromLocation` TEST A →
+    `field-toLocation` TEST B → `field-businessDistance` 1 → `field-passengerCount` 1 → `field-comment`(textarea '설명')
+    시험 표시. 결제수단(`field-paymentType__input`)은 건드리지 않는다. 저장은 `exp-save-expense` 가 하나일 때만.
+    훅마다 보이는 것이 하나이고 그 안의 입력칸이 하나여야 치고, 친 값이 칸에 남았는지 본다(날짜는 비지 않았는지만).
+    **차량:** 선택지는 `popper-carKey` 안이나 차량 칸이 aria 로 가리키는 목록 안의 것만 보고, 글자가 기본 차량과 정확히
+    같은 것이 하나(없으면 '이름 + 공백' 으로 시작하는 것이 하나)일 때만 고른다. 아니면 저장 전에 멈춘다. 고른 뒤 차량
+    칸에 그 이름이 보여야 한다. 저장·확인·삭제 순서는 그대로다.
+  - **자리 인자.** 23개짜리 `Attendee.GetAttendeesForProdCode` 의 3번 자리는 `policyKey`(legacyReportDetails) 로
+    확인됐다 - 결과에 `known_as` 로 붙는다. 12번 자리(6글자 문자열)는 아직 모른다. 이제 정책 경비유형 목록
+    (`legacyReportDetails.policyExpenseTypes.expenseTypesList`, dict 아래 목록)에서 **이 경비유형 항목**의
+    `code`·`expKey`·`expCode`·`atnListFormKey`·`formKey`·`itemizeFormKey` 도 후보로 문자열로 견준다
+    (`키(policyExpenseTypes)`). 유형 키 관계(`_type_key_relations`)도 이 꼴을 읽는다.
+  - **검색 유형 키.** 화면이 보낸 `includeAtnTypeKeys [2, 2001]` 은 EMPLOYEE·SYSEMP 였다. GetAttendeeTypes 의 10개 전부로
+    다시 보내도 후보 1명으로 됐다 - 전체 키로 묻는 지금 기본값을 바꿀 이유는 없다.
