@@ -300,3 +300,19 @@ def test_new_expense_without_receipt_is_not_marked_fully_verified(tmp_path,monke
     assert saved['concur_state']=='receipt_missing'
     assert saved['concur_receipt_verified'] is False
     assert mileage_concur.status(tmp_path)['pending']==1
+
+
+def test_rate_mismatch_hold_stops_without_creating(tmp_path,monkeypatch):
+    prepared(tmp_path)
+    calls=[]
+    def held(*a,**k):
+        calls.append(1)
+        raise mileage_concur.MileageRateHold('Concur 차량 환급률(280원/km)이 계획(470원/km)과 다릅니다')
+    monkeypatch.setattr(mileage_concur,'create_one',held)
+    result=mileage_concur.run_in_session(object(),'https://example/reports/R',tmp_path,True,None)
+    assert result==1 and len(calls)==1
+    assert '환급률 불일치' in result.summary
+    saved=MileageBook(tmp_path).rows[0]
+    assert saved['concur_state']=='retryable' and saved['concur_stage']=='pre_save'
+    assert '280원/km' in saved['concur_note']
+    assert 'concur_expense_id' not in saved and 'concur_draft_id' not in saved

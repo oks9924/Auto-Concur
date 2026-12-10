@@ -37,6 +37,11 @@ class UncertainMileageCreate(MileageConcurError):
         self.expense_id = expense_id
 
 
+class MileageRateHold(MileageConcurError):
+    """Concur's own vehicle rate differs from the planned rate. Nothing was sent; the screen path must
+    not take over either (Concur recomputes the amount from the vehicle, so it would be wrong too)."""
+
+
 ADD_EXPENSE_JS = """() => {
   const b = document.querySelector('[data-nuiexp="add-expense-menu-button"]');
   if (!b || b.disabled) return null;
@@ -530,6 +535,9 @@ def _create_by_api(page, report_url, row, map_path):
             row['origin'], row['destination'], row['distance'],
             passengers=row.get('passengers'), description=row.get('description', ''),
             rate=row.get('rate'))
+    except gq.MileageRateMismatch as why:
+        # 보내기 전에 막혔지만 화면으로 넘기면 같은 차량·같은 Concur 요율로 틀린 경비가 생긴다. 멈춘다.
+        raise MileageRateHold(str(why)) from why
     except gq.NotSent as why:
         # 보내기 전에 막혔다. 지금까지 되던 화면 경로가 그대로 돌아야 한다 -
         # 새 길이 본 작업을 막으면 안 된다는 것을 fill_gaps 에서 한 번 배웠다.
@@ -732,6 +740,19 @@ def run_in_session(page, report_url, folder: Path, apply=True, limit=None):
             book.save()
             summary = ('마일리지 저장 결과 확인 필요 1건 · 자동 재생성하지 않습니다. '
                        'Concur에서 해당 경비를 확인해 주세요.')
+            print('  ' + summary)
+            print('  ' + str(exc))
+            return RunResult(1, summary)
+        except MileageRateHold as exc:
+            current['concur_state'] = 'retryable'
+            current['concur_stage'] = 'pre_save'
+            current['concur_note'] = str(exc)
+            current.pop('concur_expense_id', None)
+            current.pop('concur_draft_id', None)
+            book.rows = book.validate_rows(book.rows)
+            book.save()
+            summary = ('마일리지 환급률 불일치 1건 · Concur 에는 아무것도 만들지 않았습니다. '
+                       '차량 이름/종류(long/short)를 확인한 뒤 다시 실행하세요.')
             print('  ' + summary)
             print('  ' + str(exc))
             return RunResult(1, summary)

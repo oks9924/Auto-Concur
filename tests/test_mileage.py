@@ -16,16 +16,16 @@ def image(tmp_path):
 
 def ready(book,tmp_path):
     return {**new_row(),'date':'2026-09-18','origin':'테스트 출발','destination':'테스트 도착','vehicle':'My Car',
-            'kind':'long','rate':'470','distance':'12.5','passengers':'1','description':'업무 방문',
+            'kind':'long','rate':'280','distance':'12.5','passengers':'1','description':'업무 방문',
             **book.attach_image(image(tmp_path))}
 
 
 def test_estimate_and_vehicle_no_inference(tmp_path):
     book=MileageBook(tmp_path);row=ready(book,tmp_path)
-    assert checked_row(row)['estimate']=='5875.0'
+    assert checked_row(row)['estimate']=='3500.0'
     row['passengers']='4'
-    assert checked_row(row)['estimate']=='5875.0'
-    assert validate_vehicles([{'vehicle':'I choose my own name','kind':'short'}])[0]['rate']=='280'
+    assert checked_row(row)['estimate']=='3500.0'
+    assert validate_vehicles([{'vehicle':'I choose my own name','kind':'short'}])[0]['rate']=='470'
 
 
 @pytest.mark.parametrize('field,value',[('origin',''),('destination',''),('distance','0'),('distance','-1'),
@@ -123,7 +123,7 @@ def test_add_panel_form_separate_rows_and_image(editor):
     assert form.apply()
     panel=editor.mileage_panel
     assert len(panel.book.rows)==1 and len(editor.tables.panes())==2
-    assert panel.book.rows[0]['estimate']=='4935.0'
+    assert panel.book.rows[0]['estimate']=='2940.0'
     assert panel.save() and editor.model.rows==original
     assert editor.model.target.read_bytes()==original_disk
     panel.undo();assert not panel.book.rows
@@ -149,7 +149,7 @@ def test_vehicle_manager_save_and_cancel(editor,monkeypatch):
     from src.mileage_ui import VehicleManager
     from src.mileage import vehicles_store
     dialog=VehicleManager(editor);dialog.vehicle.set('Unique name');dialog.kind.set('short');assert dialog.save()
-    assert vehicles_store().rows==[{'vehicle':'Unique name','kind':'short','rate':'280'}]
+    assert vehicles_store().rows==[{'vehicle':'Unique name','kind':'short','rate':'470'}]
     dialog=VehicleManager(editor);dialog.vehicle.set('Discarded')
     monkeypatch.setattr('src.mileage_ui.messagebox.askyesno',lambda *a,**k:True)
     dialog.close();assert len(vehicles_store().rows)==1
@@ -257,12 +257,25 @@ def test_copy_to_many_dates_needs_a_selected_row(editor,monkeypatch):
     assert panel.copy_dates() is None and shown
 
 
-def test_long_470_short_280_and_old_rows_migrate(tmp_path):
-    assert validate_vehicles([{'vehicle':'long-car','kind':'long'}])[0]['rate']=='470'
-    assert validate_vehicles([{'vehicle':'short-car','kind':'short'}])[0]['rate']=='280'
+def test_corrected_long_short_rates_and_old_rows_migrate(tmp_path):
+    assert validate_vehicles([{'vehicle':'long-car','kind':'long'}])[0]['rate']=='280'
+    assert validate_vehicles([{'vehicle':'short-car','kind':'short'}])[0]['rate']=='470'
     book=MileageBook(tmp_path)
     row=ready(book,tmp_path)
-    row['kind']='long';row['rate']='280'  # 2026-09-18~12-10 에 뒤바뀌어 저장된 행
+    row['kind']='long';row['rate']='470'
     migrated=checked_row(row)
-    assert migrated['rate']=='470'
-    assert migrated['estimate']=='5875.0'
+    assert migrated['rate']=='280'
+    assert migrated['estimate']=='3500.0'
+
+
+def test_rows_from_swapped_period_recompute_unless_created_in_concur(tmp_path):
+    """2026-12-10 a734894 저장분(long 470 · short 280)은 Concur 에 만들기 전이면 바로잡고, 만든 행은 그대로 둔다."""
+    book=MileageBook(tmp_path)
+    row=ready(book,tmp_path)
+    row['kind']='long';row['rate']='470'
+    assert checked_row(row)['rate']=='280'
+    made=dict(row,concur_expense_id='EXP-1',concur_state='needs_review')
+    kept=checked_row(made)
+    assert kept['rate']=='470' and kept['estimate']==format(Decimal(kept['distance'])*470,'f')
+    made['rate']='123'  # 알 수 없는 값은 지키지 않고 구분에서 다시 정한다
+    assert checked_row(made)['rate']=='280'

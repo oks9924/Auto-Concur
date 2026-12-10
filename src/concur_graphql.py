@@ -1496,6 +1496,109 @@ def car_details(configs) -> list[dict]:
     return [c for c in found if str(c.get('IsDeleted') or 'N').strip().upper() != 'Y']
 
 
+class MileageRateMismatch(NotSent):
+    """보내기 전에 막혔다 - Concur 의 차량 환급률이 계획과 다르다. 아무것도 만들지 않았다.
+
+    다른 NotSent 와 달리 **화면 경로로 넘기면 안 된다**. 화면도 같은 차량을 고르고 Concur 는 그 차량의
+    요율로 금액을 다시 계산하므로, 똑같이 틀린 경비가 생긴다(2026-12-10 실측: 계획 470원/km, Concur 280원/km).
+    """
+
+
+# CarDetail[].CarRateTypes 안의 요율 기록. 모양을 실측하지 못했다(survey 에 '(깊음)' 으로만 남았다).
+# 그래서 **키 이름이 정확히 Rate** 인 숫자만 요율로 보고, 기간 칸이 있으면 거래 날짜로 거른다.
+# 날짜·숫자를 하나라도 못 읽으면 '모름'(None) 이다 - 그때는 만든 뒤 다시 읽은 금액으로만 막는다.
+RATE_KEYS = frozenset({'rate'})
+RATE_START_KEYS = frozenset({'startdate', 'fromdate', 'effectivedate', 'begindate', 'effectivefromdate'})
+RATE_END_KEYS = frozenset({'enddate', 'todate', 'expirationdate', 'effectivetodate'})
+
+
+def _rate_key(record: dict):
+    hit = [k for k in record if str(k).casefold() in RATE_KEYS
+           and isinstance(record[k], (str, int, float)) and not isinstance(record[k], bool)]
+    return hit[0] if len(hit) == 1 else None
+
+
+def _rate_records(value, depth: int = 0):
+    if depth > 12:
+        raise ValueError('too deep')
+    if isinstance(value, list):
+        for item in value:
+            yield from _rate_records(item, depth + 1)
+    elif isinstance(value, dict):
+        if _rate_key(value) is not None:
+            yield value
+        for inner in value.values():
+            if isinstance(inner, (dict, list)):
+                yield from _rate_records(inner, depth + 1)
+
+
+def car_rates(car, day=None):
+    """고른 차량(CarDetail)의 Concur 요율 후보(서로 다른 값, 오름차순). 읽을 수 없으면 None."""
+    from decimal import Decimal, InvalidOperation
+    types = car.get('CarRateTypes') if isinstance(car, dict) else None
+    if isinstance(types, str):
+        try:
+            import json
+            types = json.loads(types)
+        except ValueError:
+            return None
+    if not isinstance(types, (dict, list)):
+        return None
+    found = set()
+    try:
+        records = list(_rate_records(types))
+    except ValueError:
+        return None
+    for record in records:
+        if str(record.get('IsDeleted') or 'N').strip().upper() == 'Y':
+            continue
+        start = end = None
+        for key, value in record.items():
+            name = str(key).casefold()
+            if name not in RATE_START_KEYS and name not in RATE_END_KEYS:
+                continue
+            if value in (None, ''):
+                continue
+            when = _iso_day(value)
+            if when is None:
+                return None
+            if name in RATE_START_KEYS:
+                start = when
+            else:
+                end = when
+        if day is not None and ((start and day < start) or (end and day > end)):
+            continue
+        try:
+            rate = Decimal(str(record[_rate_key(record)]).strip())
+        except (InvalidOperation, ValueError):
+            return None
+        if not rate.is_finite() or rate <= 0:
+            return None
+        found.add(rate)
+    return sorted(found) or None
+
+
+def _won(value) -> str:
+    return format(value.normalize(), 'f')
+
+
+def check_car_rate(car, day, planned) -> str:
+    """계획 요율과 Concur 차량 요율을 보내기 **전에** 맞춰 본다.
+
+    'match'(하나뿐이고 같다) / 'unknown'(읽지 못함) / 'ambiguous'(여럿인데 계획이 그 가운데 있다).
+    계획이 후보 어디에도 없으면 MileageRateMismatch - 보내면 틀린 금액의 경비가 생긴다.
+    """
+    rates = car_rates(car, day)
+    if rates is None:
+        return 'unknown'
+    if planned in rates:
+        return 'match' if len(rates) == 1 else 'ambiguous'
+    shown = '/'.join(_won(r) for r in rates)
+    raise MileageRateMismatch(
+        f'Concur 차량 환급률({shown}원/km)이 계획({_won(planned)}원/km)과 다릅니다 - '
+        '차량 이름/종류(long/short)를 확인해 주세요. Concur 에는 아무것도 만들지 않았습니다')
+
+
 def _whole(value, what: str) -> int:
     from decimal import Decimal, InvalidOperation
     try:
@@ -1569,6 +1672,8 @@ def mileage_fields(form: dict, *, type_id: str, vehicle: str, when, origin: str,
     day = when.isoformat() if hasattr(when, 'isoformat') else str(when or '')
     if _iso_day(day) is None or len(day) != 10:
         raise NotSent(f'거래 날짜가 ISO 날짜가 아닙니다: {day!r}')
+    # Concur 는 보낸 금액 대신 차량 요율로 다시 계산한다. 다르면 보내기 전에 멈춘다.
+    check_car_rate(cars[0], _iso_day(day), Decimal(str(rate).strip()))
 
     # --- 폼 값 -----------------------------------------------------------
     ours = {}

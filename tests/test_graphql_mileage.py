@@ -8,6 +8,7 @@
 """
 import hashlib
 from datetime import date
+from decimal import Decimal
 
 import pytest
 
@@ -780,3 +781,99 @@ def test_어떤_예외도_화면_경로를_막지_않는다(capsys):
     from src import mileage_concur as mc
     assert mc._create_by_api(object(), 'https://eu2.concursolutions.com/x', dict(ROW), None) is None
     assert '화면으로 만듭니다' in capsys.readouterr().out
+
+
+# --- Concur 차량 요율 대조 (2026-12-10 실측: 계획 470원/km, Concur 280원/km 로 만들어졌다) ---------
+# CarRateTypes 의 실측 모양은 '(깊음)' 으로만 남았다. 아래 모양은 지어낸 것이고,
+# 해석은 '키 이름이 정확히 Rate 인 숫자' 만 본다 - 모양이 달라도 그 키만 있으면 읽힌다.
+
+def rated(rate_types, key=701):
+    cars = car_configs()['Car_GetCarConfigs']['CarConfigs']['CarConfig']['CarDetails']['CarDetail']
+    for car in cars:
+        if car['CarKey'] == key:
+            car['CarRateTypes'] = rate_types
+    return car_configs(cars)
+
+
+def one_rate(rate, **extra):
+    return {'CarRateType': {'CarRateTypeKey': 1, 'CarRates': {'CarRate': dict({'Rate': rate}, **extra)}}}
+
+
+def test_차량_요율을_읽는다():
+    car = {'CarRateTypes': one_rate('280.00000000')}
+    assert gq.car_rates(car) == [Decimal('280')]
+    assert gq.car_rates({'CarRateTypes': {'CarRateType': [one_rate(280)['CarRateType'],
+                                                          one_rate('280')['CarRateType']]}}) == [Decimal('280')]
+    # 기간이 있으면 거래 날짜에 맞는 것만
+    periods = {'CarRateType': {'CarRates': {'CarRate': [
+        {'Rate': '470', 'StartDate': '2025-01-01T00:00:00', 'EndDate': '2025-12-31T00:00:00'},
+        {'Rate': '280', 'StartDate': '2026-01-01T00:00:00', 'EndDate': None}]}}}
+    assert gq.car_rates({'CarRateTypes': periods}, date(2026, 11, 5)) == [Decimal('280')]
+    assert gq.car_rates({'CarRateTypes': periods}) == [Decimal('280'), Decimal('470')]
+    # JSON 문자열로 와도
+    import json
+    assert gq.car_rates({'CarRateTypes': json.dumps(one_rate(280))}) == [Decimal('280')]
+    # 지운 기록은 뺀다
+    assert gq.car_rates({'CarRateTypes': one_rate('470', IsDeleted='Y')}) is None
+
+
+def test_차량_요율을_못_읽으면_모름이다():
+    assert gq.car_rates({}) is None
+    assert gq.car_rates({'CarRateTypes': {'CarRateType': '(깊음)'}}) is None
+    assert gq.car_rates({'CarRateTypes': one_rate('n/a')}) is None
+    assert gq.car_rates({'CarRateTypes': one_rate('280', StartDate='05/11/2026')}) is None
+    assert gq.car_rates({'CarRateTypes': one_rate('0')}) is None
+    assert gq.check_car_rate({}, None, Decimal('470')) == 'unknown'
+
+
+def test_차량_요율이_계획과_다르면_보내지_않는다(monkeypatch):
+    wire(monkeypatch)
+    page = Page(replies(GetNewExpenseEntry=new_form(cars=rated(one_rate('280')))))
+    with pytest.raises(gq.MileageRateMismatch, match=r'Concur 차량 환급률\(280원/km\)이 계획\(470원/km\)과 다릅니다'):
+        run(page, rate='470')
+    assert 'SaveNewExpenseEntry' not in page.names()
+    assert issubclass(gq.MileageRateMismatch, gq.NotSent)
+
+
+def test_차량_요율이_계획과_같으면_보낸다(monkeypatch):
+    wire(monkeypatch)
+    page = Page(replies(GetNewExpenseEntry=new_form(cars=rated(one_rate('280.0')))))
+    saved = run(page, rate='280')
+    assert saved.expense_id == 'NEW1'
+    assert save_call(page)['variables']['fields']['transactionAmount']['value'] == 112000
+
+
+def test_다른_차량의_요율은_보지_않는다(monkeypatch):
+    """고른 차량(701)만 본다. 다른 차량(702)이 470 이어도 701 이 280 이면 280 계획은 보낸다."""
+    wire(monkeypatch)
+    cars = rated(one_rate('280'))
+    cars['Car_GetCarConfigs']['CarConfigs']['CarConfig']['CarDetails']['CarDetail'][1]['CarRateTypes'] = one_rate('470')
+    page = Page(replies(GetNewExpenseEntry=new_form(cars=cars)))
+    assert run(page, rate='280').expense_id == 'NEW1'
+    page = Page(replies(GetNewExpenseEntry=new_form(cars=cars)))
+    with pytest.raises(gq.MileageRateMismatch):
+        run(page, rate='470')
+    assert 'SaveNewExpenseEntry' not in page.names()
+
+
+def test_요율_후보가_여럿이면_계획이_그_가운데_있을_때만_보낸다(monkeypatch):
+    wire(monkeypatch)
+    both = {'CarRateType': [one_rate('280')['CarRateType'], one_rate('470')['CarRateType']]}
+    page = Page(replies(GetNewExpenseEntry=new_form(cars=rated(both))))
+    assert run(page, rate='280').expense_id == 'NEW1'   # 모름 - 만든 뒤 다시 읽은 금액으로 막는다
+    other = {'CarRateType': [one_rate('300')['CarRateType'], one_rate('350')['CarRateType']]}
+    page = Page(replies(GetNewExpenseEntry=new_form(cars=rated(other))))
+    with pytest.raises(gq.MileageRateMismatch, match='300/350'):
+        run(page, rate='280')
+    assert 'SaveNewExpenseEntry' not in page.names()
+
+
+def test_요율_불일치는_화면_경로로_넘기지_않는다(monkeypatch, capsys):
+    from src import mileage_concur as mc
+    monkeypatch.setattr(mc, 'check_context', lambda *a: None)
+    monkeypatch.setattr(gq, 'create_mileage', lambda *a, **k: (_ for _ in ()).throw(
+        gq.MileageRateMismatch('Concur 차량 환급률(280원/km)이 계획(470원/km)과 다릅니다')))
+    page = type('P', (), {'goto': lambda s, *a, **k: None})()
+    with pytest.raises(mc.MileageRateHold, match='280원/km'):
+        mc._create_by_api(page, URL, dict(ROW), None)
+    assert '화면으로 만듭니다' not in capsys.readouterr().out

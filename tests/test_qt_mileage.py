@@ -32,7 +32,7 @@ def image(folder, name='map.png'):
 
 def ready(book, folder, **over):
     return {**new_row(), 'date': '2026-09-18', 'origin': '테스트 출발', 'destination': '테스트 도착',
-            'vehicle': 'My Car', 'kind': 'long', 'rate': '470', 'distance': '12.5', 'passengers': '1',
+            'vehicle': 'My Car', 'kind': 'long', 'rate': '280', 'distance': '12.5', 'passengers': '1',
             'description': '업무 방문', **book.attach_image(image(folder)), **over}
 
 
@@ -107,11 +107,11 @@ def test_add_via_form_adds_row_and_is_dirty(panel, folder):
     assert form.windowTitle() == '차량 마일리지 추가'
     assert form.fields['passengers'].text() == '1'  # 새 행 기본값
     fill(form, folder)
-    assert '4,935' in form.estimate.text() and 'long · 470원/km' in form.estimate.text()
+    assert '2,940' in form.estimate.text() and 'long · 280원/km' in form.estimate.text()
     assert form.apply()
     assert len(panel.book.rows) == 1 and panel.book.dirty and seen
     row = panel.book.rows[0]
-    assert row['estimate'] == '4935.0' and row['passengers'] == '2' and row['map_name'] == 'route.png'
+    assert row['estimate'] == '2940.0' and row['passengers'] == '2' and row['map_name'] == 'route.png'
     assert (folder / row['map']).is_file()
     assert '저장 전 변경 있음' in panel.note.text()
     assert panel.table.item(0, 0).text() == '생성 대상'
@@ -140,7 +140,7 @@ def test_edit_keeps_original_rate_and_changes_row(panel, folder):
     form.fields['distance'].setText('20')
     assert form.apply()
     row = panel.book.rows[0]
-    assert row['id'] == stored['id'] and row['distance'] == '20' and row['rate'] == '470' and row['kind'] == 'long'
+    assert row['id'] == stored['id'] and row['distance'] == '20' and row['rate'] == '280' and row['kind'] == 'long'
     assert len(panel.book.rows) == 1
 
 
@@ -340,7 +340,7 @@ def test_vehicle_manager_add_save_and_cancel(panel, folder, msg):
     dialog.vehicle.setText('Unique name')
     dialog.kind.setCurrentText('short')
     assert dialog.save() and saved
-    assert vehicles_store().rows == [{'vehicle': 'Unique name', 'kind': 'short', 'rate': '280'}]
+    assert vehicles_store().rows == [{'vehicle': 'Unique name', 'kind': 'short', 'rate': '470'}]
     dialog = VehicleManager(panel)
     dialog.vehicle.setText('unique NAME')
     assert not dialog.upsert() and '중복' in dialog.error.text()
@@ -361,7 +361,7 @@ def test_vehicle_manager_edit_and_remove(panel, msg):
     dialog.table.selectRow(0)
     assert dialog.editing == 0 and dialog.vehicle.text() == 'A'
     dialog.kind.setCurrentText('short')
-    assert dialog.upsert() and dialog.rows == [{'vehicle': 'A', 'kind': 'short', 'rate': '280'}]
+    assert dialog.upsert() and dialog.rows == [{'vehicle': 'A', 'kind': 'short', 'rate': '470'}]
     dialog.table.selectRow(0)
     dialog.remove()
     assert dialog.rows == [] and msg['question'][-1][0] == '차량 삭제'
@@ -375,7 +375,7 @@ def test_form_manage_reloads_vehicles(panel, folder):
     assert manager.save()
     assert form.fields['vehicle'].findText('new-car') >= 0
     form.fields['vehicle'].setCurrentText('new-car')
-    assert 'long · 470원/km' in form.estimate.text()
+    assert 'long · 280원/km' in form.estimate.text()
     form.reject()
 
 
@@ -394,3 +394,13 @@ def test_pick_image_and_preview(panel, folder, monkeypatch, msg):
     preview.accept()
     panel.book.check_image(stored).unlink()
     assert panel.preview() is None and msg['critical'][-1][0] == '지도 이미지'
+
+
+def test_vehicle_manager_label_matches_rates(panel, folder, msg):
+    from src.mileage import RATES
+    from src.qt.mileage_ui import VehicleManager
+    from PySide6.QtWidgets import QLabel
+    dialog = VehicleManager(panel)
+    texts = ' '.join(w.text() for w in dialog.findChildren(QLabel))
+    assert f"long {RATES['long']}원/km · short {RATES['short']}원/km" in texts
+    dialog.reject()

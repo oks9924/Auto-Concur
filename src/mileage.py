@@ -14,7 +14,7 @@ from uuid import uuid4
 from . import paths
 from .date_input import parse_date
 
-RATES = {'long': '470', 'short': '280'}  # User-provided rates (원/km), not a company policy assertion.
+RATES = {'long': '280', 'short': '470'}  # 원/km. 사용자 확인(2026-12-10): long 280 · short 470, Concur 실측과 일치.
 BOOK_NAME = 'mileage-workbook.json'
 IMAGE_TYPES = {'PNG': '.png', 'JPEG': '.jpg'}
 MAX_IMAGE = 20 * 1024 * 1024
@@ -84,9 +84,13 @@ def checked_row(raw):
     kind = text(result.get('kind'))
     if kind not in RATES:
         raise ValueError('차량 구분은 long 또는 short를 선택하세요.')
-    # The rate is derived from the vehicle kind (long 470, short 280). This also fixes
-    # rows saved while the two values were swapped (2026-09-18 ~ 2026-12-10).
-    result['rate'] = RATES[kind]
+    # The rate is derived from the vehicle kind (long 280, short 470). Rows not yet created in Concur
+    # pick up the corrected rate, including rows saved while the values were swapped
+    # (2026-12-10 a734894: long 470 · short 280). A row that already has a Concur expense id keeps its
+    # stored rate snapshot - we do not silently rewrite the record of what was sent to Concur.
+    stored = text(result.get('rate'))
+    created = bool(text(result.get('concur_expense_id')))
+    result['rate'] = stored if created and stored in RATES.values() else RATES[kind]
     result['distance'] = number(result.get('distance'), '거리(km)', minimum=Decimal('0.000001'))
     result['passengers'] = number(result.get('passengers'), '탑승자 수', integer=True)
     result['description'] = text(result.get('description'))

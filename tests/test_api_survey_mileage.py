@@ -821,3 +821,23 @@ def test_checkbox_pick_refuses_when_something_is_already_checked(show):
     page = show(_table(_box(NEW_BOX), _box('경비, 주차비, KRW 1, 날짜, 2026-12-01 선택', 'checked')))
     found = page.evaluate(m.ROW_PICK_JS, Q)
     assert found['checked_before'] == 1 and found['matching'] == 1 and 'selector' not in found
+
+
+def test_차량_요율_관계는_이름과_금액_없이_남긴다():
+    """2026-12-10: 계획 470원/km 인데 Concur 는 280원/km. 어느 차량이 어느 요율인지 관계만 남긴다."""
+    def car(key, rate):
+        return {'CarKey': key, 'DistanceToDate': 1, 'IsDeleted': 'N',
+                'CarRateTypes': {'CarRateType': {'CarRates': {'CarRate': {'Rate': rate, 'StartDate': None}}}}}
+    configs = {'Car_GetCarConfigs': {'CarConfigs': {'CarConfig': {'CarDetails': {'CarDetail': [
+        car(11, '280'), car(22, '999'), {'CarKey': 33, 'CarRateTypes': {'CarRateType': '?'}}]}}}}}
+    fields = [{'id': 'carKey', 'options': VEHICLES + [{'id': '33', 'value': '비밀차'}]}]
+    registered = [{'vehicle': '12가3456', 'kind': 'long', 'rate': '470'}]
+    got = m.vehicle_rate_relations(configs, fields, registered)
+    assert got['car_count'] == 3
+    first, second, third = got['cars']
+    assert first['registered_kind'] == ['long'] and first['rates_parsed'] == ['=long']
+    assert second['registered_kind'] is None and second['rates_parsed'] == ['other']
+    assert third['rates_parsed'] is None and third['option_found'] is True
+    assert first['rate_types_shape']['CarRateType']['CarRates']['CarRate']['Rate'] == '=long'
+    text = json.dumps(got, ensure_ascii=False)
+    assert '12가3456' not in text and '비밀차' not in text and '999' not in text

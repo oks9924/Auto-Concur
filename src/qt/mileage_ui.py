@@ -72,7 +72,8 @@ class VehicleManager(QDialog):
         box = QVBoxLayout(self)
         box.setContentsMargins(20, 18, 20, 16)
         box.addWidget(label('Concur 차량 ID에 본인이 지정한 이름을 정확히 등록하세요.\n'
-                            'long 280원/km · short 470원/km (사용자 제공 기준, 실제 Concur 환급률 별도 확인)',
+                            f"long {RATES['long']}원/km · short {RATES['short']}원/km "
+                            '(사용자 제공 기준, 실제 Concur 환급률 별도 확인)',
                             'sub', wrap=True))
         self.table = _table(['Concur 차량 ID', '구분', '환급률(원/km)'])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)

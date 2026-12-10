@@ -431,6 +431,52 @@ def _new_form_fields(bodies) -> list[dict]:
     return []
 
 
+def _new_form_cars(bodies):
+    """잡은 응답 가운데 backendMileageConfigs(차량 설정). 메모리에서만 쓴다."""
+    for body in bodies:
+        found = s._find_any(body, 'backendMileageConfigs')
+        if found:
+            return found
+    return None
+
+
+def vehicle_rate_relations(configs, fields, registered=None) -> dict:
+    """차량마다 Concur 요율 기록의 꼴과, 우리 long/short 요율과의 관계. 이름·금액 대신 관계만 남긴다.
+
+    2026-12-10 실측: API 로 만든 마일리지가 계획 470원/km 인데 Concur 는 280원/km 로 계산했다.
+    CarRateTypes 의 모양이 '(깊음)' 으로만 남아 있어서, 요율을 보내기 전에 맞춰 보는 해석
+    (concur_graphql.car_rates) 이 실제로 읽히는지 이 꼴로 확인한다.
+    """
+    from decimal import Decimal
+    from .mileage import RATES
+    if registered is None:
+        try:
+            from .mileage import vehicles_store
+            registered = vehicles_store().rows
+        except (ValueError, OSError):
+            registered = []
+    options = vehicle_options(fields)
+    cars = []
+    for index, car in enumerate(gq.car_details(configs), 1):
+        option = next((o for o in options if str(o.get('id')) == str(car.get('CarKey'))), None)
+        names = {str(option.get(k) or '').strip().casefold() for k in ('value', 'code')} - {''} if option else set()
+        kinds = sorted({r.get('kind') for r in registered
+                        if str(r.get('vehicle') or '').strip().casefold() in names})
+        rates = gq.car_rates(car)
+
+        def relation(rate):
+            hits = [kind for kind, value in RATES.items() if Decimal(value) == rate]
+            return '=' + '|'.join(hits) if hits else 'other'
+        cars.append({
+            'index': index,
+            'option_found': option is not None,
+            'registered_kind': kinds or None,
+            'rate_types_shape': s.shape(car.get('CarRateTypes'), dict(RATES)),
+            'rates_parsed': None if rates is None else [relation(r) for r in rates],
+        })
+    return {'car_count': len(cars), 'cars': cars}
+
+
 # --- 요청 잡기 -------------------------------------------------------------------
 def _bodies(survey) -> list:
     cap = getattr(survey, '_cap', None) or {}
@@ -618,6 +664,7 @@ def read_only(survey) -> dict:
             out['stopped'] = type(exc).__name__ + ': ' + s._clean_error((str(exc).splitlines() or [''])[0])
             out['screen'] = survey._js(FORM_DUMP_JS)
         survey._new_form = _new_form_fields(_bodies(survey))  # 차량 선택지(메모리에만)
+        survey._new_cars = _new_form_cars(_bodies(survey))     # 차량 설정(메모리에만)
         survey.phase = 'leave'
         if out.get('clicked') or survey.page.url.split('?')[0] != survey.report_url.split('?')[0]:  # 뭔가 눌렀으면
             out['leaving'] = _leave(survey)
@@ -629,6 +676,10 @@ def read_only(survey) -> dict:
     out['writes_seen'] = _writes_seen(out['calls'])
     out['page_auto_writes'] = _page_auto_writes(out['calls'])
     out['new_form_vehicle_options'] = len(vehicle_options(survey._new_form))
+    try:
+        out['vehicle_rates'] = vehicle_rate_relations(getattr(survey, '_new_cars', None), survey._new_form)
+    except Exception as exc:  # 진단일 뿐이다 - 조사 전체를 멈추지 않는다
+        out['vehicle_rates'] = {'error': type(exc).__name__ + ': ' + s._clean_error(str(exc))}
     after = expense_ids(survey)
     out['count_after'] = len(after)
     out['count_unchanged'] = after == before
