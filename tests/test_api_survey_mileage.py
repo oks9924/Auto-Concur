@@ -155,9 +155,10 @@ class Concur:
             return {'tables': 0}
         if self.list_rows is not None:
             return dict(self.list_rows)
-        found = any(r['expenseId'] == q['id'] for r in self.rows)
-        return dict({'tables': 1, 'rows': len(self.rows), 'checked_before': 0, 'by_id': 0, 'mileage_today': 1,
-                     'matching': 1, 'how': 'mileage_date_amount'}, **({'selector': '[data-auto-m-tick="1"]'} if found else {}))
+        found = any(r['expenseId'] == 'NEW1' for r in self.rows)
+        return dict({'tables': 1, 'checkboxes': len(self.rows), 'type_match': 2, 'amount_match': 3, 'date_match': 3,
+                     'matching': 1, 'checked_before': 0, 'how': 'checkbox_label'},
+                    **({'selector': '[data-auto-m-tick="1"]'} if found else {}))
 
     def fill(self, selector, value):
         assert self.state == 'form' and selector.startswith('HOOK:'), '새 마일리지 폼의 훅 칸에만 친다'
@@ -258,8 +259,9 @@ def test_start_creates_one_test_expense_records_the_save_and_deletes_it(monkeypa
     assert ('차량', '12가3456') in page.filled
     assert page.clicked[-5:] == ['SAVEBTN', 'SAVE', '[data-auto-m-tick="1"]', '[data-auto-m-del="1"]', 'CONFIRM']
     assert page.visited[-2] == URL and '/expenses/' not in page.visited[-2]   # 지우기는 리포트 목록에서
-    assert page.row_args[-1] == {'id': 'NEW1', 'date': '2026-12-01', 'amounts': ['4700']}
-    assert test['delete_row']['how'] == 'mileage_date_amount' and test['delete_row']['matching'] == 1
+    assert page.row_args[-1] == {'date': '2026-12-01', 'amounts': ['KRW 4,700'], 'types': ['Personal Car Mileage']}
+    assert test['delete_row']['how'] == 'checkbox_label' and test['delete_row']['matching'] == 1
+    assert 'selector' not in test['delete_row']
     assert [f['hook'] for f in test['filled']] == ['field-carKey__input', 'field-transactionDate', 'field-fromLocation',
                                                    'field-toLocation', 'field-businessDistance', 'field-passengerCount',
                                                    'field-comment']
@@ -593,14 +595,14 @@ def test_vehicle_option_must_match_uniquely_inside_the_linked_list(show):
 
 # --- 아홉 번째 실측: 지우기는 리포트 목록에서 그 줄 하나만 체크하고 ----------------------------
 def test_ambiguous_rows_in_the_list_stop_before_ticking_anything(monkeypatch, capsys):
-    rows = {'tables': 1, 'rows': 4, 'checked_before': 0, 'by_id': 0, 'mileage_today': 2, 'matching': 2,
-            'how': 'mileage_date_amount'}
+    rows = {'tables': 1, 'checkboxes': 4, 'type_match': 2, 'amount_match': 2, 'date_match': 2, 'matching': 2,
+            'checked_before': 0, 'how': 'checkbox_label'}
     page = Concur(monkeypatch, list_rows=rows)
     monkeypatch.setattr(console, 'confirm_action', lambda message, action: True)
     test = m.run(survey_of(page))['test']
     assert test['saved'] and not test['deleted'] and not test['pressed_delete']
     assert '[data-auto-m-tick="1"]' not in page.clicked and '[data-auto-m-del="1"]' not in page.clicked
-    assert test['failed_at'] == '지우기 준비' and '금액까지 맞는 줄 2줄' in test['stopped']
+    assert test['failed_at'] == '지우기 준비' and '모두 맞는 것 2개' in test['stopped']
     assert test['delete_row'] == rows and test['left_behind'] == 1 and test['manual_steps'] == list(m.CLEANUP_STEPS)
     assert '손으로 지워 주세요' in capsys.readouterr().out
 
@@ -617,63 +619,87 @@ def test_missing_delete_button_after_ticking_stops_without_deleting(monkeypatch,
 
 
 def test_amount_texts():
-    assert m._amount_texts(280) == ['280'] and m._amount_texts(280.0) == ['280']
-    assert m._amount_texts(12.5) == ['12.5', '12.50'] and m._amount_texts(None) == [] and m._amount_texts(True) == []
+    assert m._amount_texts({'value': 280, 'currencyCode': 'KRW'}) == ['KRW 280']
+    assert m._amount_texts({'value': 28000.0, 'currencyCode': 'KRW'}) == ['KRW 28,000']
+    assert m._amount_texts({'value': 1234.5, 'currencyCode': 'USD'}) == ['USD 1,234.50']
+    assert m._amount_texts({'value': 280}) == [] and m._amount_texts(None) == [] and m._amount_texts({'value': True,
+                                                                                                    'currencyCode': 'KRW'}) == []
 
 
-def _row(label, extra=''):
-    return (f'<div role="row" {extra}><div role="gridcell"><input type="checkbox" aria-label="{label}"></div>'
-            f'<div role="gridcell">{label}</div></div>')
+def test_type_names_take_the_entry_name_and_the_screen_name():
+    entry = {'expenseType': {'name': 'Personal Car Mileage'}}
+    assert m._type_names(entry, {'type_item': '자동차 마일리지'}) == ['Personal Car Mileage', '자동차 마일리지']
+    assert m._type_names({'expenseType': {'name': '자동차 마일리지'}}, {'type_item': '자동차 마일리지'}) == ['자동차 마일리지']
+    assert m._type_names({}, {}) == []
 
 
-def _table(*rows, all_on=False):
-    head = (f'<div role="row"><span data-nuiexp="exp-chk-all-entries"><input type="checkbox"'
-            f'{" checked" if all_on else ""} aria-label="모든 행 선택"></span></div>')
+# 실측 모양: 행 틀 없이 체크박스만(라벨로 무엇인지 안다). 모두 선택은 exp-chk-all-entries 안.
+def _box(label, extra=''):
+    return f'<div class="cell"><input type="checkbox" aria-label="{label}" {extra}></div>'
+
+
+def _table(*boxes, all_on=False, all_hook=True):
+    head = (f'<span {"data-nuiexp=exp-chk-all-entries" if all_hook else ""}><input type="checkbox"'
+            f'{" checked" if all_on else ""} aria-label="모든 행 선택"></span>')
     return ('<button data-nuiexp="delete-expense" disabled>삭제</button>'
-            '<div role="grid" data-nuiexp="report-entries-table">' + head + ''.join(rows) + '</div>')
+            '<div data-nuiexp="report-entries-table">' + head + ''.join(boxes) + '</div>')
 
 
-NEW_ROW = '경비, 자동차 마일리지, KRW 280, 날짜, 2026-12-10 선택'
-Q = {'id': 'NEWID123456789', 'date': '2026-12-10', 'amounts': ['280']}
+NEW_BOX = '경비, 자동차 마일리지, KRW 280, 날짜, 2026-12-10 선택'
+Q = {'date': '2026-12-10', 'amounts': ['KRW 280'], 'types': ['Personal Car Mileage', '자동차 마일리지']}
 
 
-def test_row_pick_ticks_only_the_new_mileage_row(show):
-    page = show(_table(_row('경비, 주차비, KRW 280, 날짜, 2026-12-10 선택'), _row(NEW_ROW),
-                       _row('경비, 자동차 마일리지, KRW 2,800, 날짜, 2026-12-10 선택'),
-                       _row('경비, 자동차 마일리지, KRW 28,000, 날짜, 2026-11-03 선택')))
+def test_checkbox_pick_ticks_only_the_new_mileage_checkbox(show):
+    page = show(_table(_box('경비, 주차비, KRW 280, 날짜, 2026-12-10 선택'), _box(NEW_BOX),
+                       _box('경비, 자동차 마일리지, KRW 2,800, 날짜, 2026-12-10 선택'),
+                       _box('경비, 자동차 마일리지, KRW 280.50, 날짜, 2026-12-10 선택'),
+                       _box('경비, 자동차 마일리지, KRW 28,000, 날짜, 2026-11-03 선택')))
     found = page.evaluate(m.ROW_PICK_JS, Q)
-    assert found['selector'] == '[data-auto-m-tick="1"]' and found['how'] == 'mileage_date_amount'
-    assert found['rows'] == 4 and found['mileage_today'] == 2 and found['matching'] == 1 and found['checked_before'] == 0
-    assert page.locator('[data-auto-m-row="1"]').inner_text() == NEW_ROW
+    assert found['selector'] == '[data-auto-m-tick="1"]' and found['how'] == 'checkbox_label'
+    assert found['tables'] == 1 and found['checkboxes'] == 5 and found['labelled'] == 5   # 모두 선택은 뺐다
+    assert found['type_match'] == 4 and found['amount_match'] == 2 and found['date_match'] == 4
+    assert found['matching'] == 1 and found['checked_before'] == 0 and found['page_matching'] == 1
+    assert page.locator('[data-auto-m-box="1"]').get_attribute('aria-label') == NEW_BOX
     assert page.evaluate(m.ROW_CHECKED_JS)['ok'] is False                  # 아직 아무것도 체크하지 않았다
     page.click(found['selector'])
     assert page.evaluate(m.ROW_CHECKED_JS) == {'ok': True, 'checked': 1, 'ours': True, 'all': False}
-    page.click('[role="grid"] [role="row"]:nth-child(2) input')             # 다른 줄도 체크되면 지우지 않는다
+    page.click('[aria-label="경비, 주차비, KRW 280, 날짜, 2026-12-10 선택"]')  # 다른 것도 체크되면 지우지 않는다
     assert page.evaluate(m.ROW_CHECKED_JS)['ok'] is False
 
 
-def test_row_pick_prefers_the_row_that_carries_the_expense_id(show):
-    page = show(_table(_row(NEW_ROW), _row(NEW_ROW, f'data-expense-id="{Q["id"]}"')))
+def test_checkbox_pick_matches_the_english_type_name_and_label_element(show):
+    page = show(_table('<label><input type="checkbox" id="c1"> Expense, Personal Car Mileage, KRW 1,280, '
+                       'Date, 2026-12-10 select</label>'))
+    q = dict(Q, amounts=['KRW 1,280'])
+    found = page.evaluate(m.ROW_PICK_JS, q)
+    assert found['matching'] == 1 and found['selector']
+
+
+def test_select_all_is_excluded_even_without_its_hook(show):
+    page = show(_table(_box(NEW_BOX), all_hook=False))
     found = page.evaluate(m.ROW_PICK_JS, Q)
-    assert found['how'] == 'expense_id' and found['by_id'] == 1 and found['matching'] == 2 and found['selector']
-    assert page.locator('[data-auto-m-row="1"]').get_attribute('data-expense-id') == Q['id']
+    assert found['checkboxes'] == 1 and found['selector']
+    page.click('[aria-label="모든 행 선택"]')
+    page.click(found['selector'])
+    assert page.evaluate(m.ROW_CHECKED_JS)['ok'] is False                  # 모두 선택이 켜지면 지우지 않는다
 
 
 @pytest.mark.parametrize('body', [
-    _table(_row(NEW_ROW), _row(NEW_ROW)),                                    # 같은 줄이 둘
-    _table(_row('경비, 자동차 마일리지, KRW 300, 날짜, 2026-12-10 선택')),      # 금액이 다르다
-    _table(_row(NEW_ROW), all_on=True),                                      # 모두 선택이 이미 켜져 있다
-    _table(_row(NEW_ROW)) + _table(_row(NEW_ROW)),                           # 목록 표가 둘
-    _table(_row('경비, 주차비, KRW 280, 날짜, 2026-12-10 선택', f'data-expense-id="{Q["id"]}"')),  # ID 줄이 마일리지가 아니다
+    _table(_box(NEW_BOX), _box(NEW_BOX)),                                    # 같은 라벨이 둘
+    _table(_box('경비, 자동차 마일리지, KRW 300, 날짜, 2026-12-10 선택')),      # 금액이 다르다
+    _table(_box('경비, 주차비, KRW 280, 날짜, 2026-12-10 선택')),              # 유형이 다르다
+    _table(_box('경비, 자동차 마일리지, KRW 280, 날짜, 2026-12-09 선택')),      # 날짜가 다르다
+    _table(_box(NEW_BOX), all_on=True),                                      # 모두 선택이 이미 켜져 있다
+    _table(_box(NEW_BOX)) + _table(_box(NEW_BOX)),                           # 목록 표가 둘
+    _box(NEW_BOX),                                                           # 목록 표 밖의 체크박스
 ])
-def test_row_pick_refuses_when_not_unique(show, body):
+def test_checkbox_pick_refuses_when_not_unique(show, body):
     page = show(body)
     found = page.evaluate(m.ROW_PICK_JS, Q)
     assert 'selector' not in found and page.locator('[data-auto-m-tick]').count() == 0
 
 
-def test_row_pick_already_checked_row_refuses(show):
-    page = show(_table(_row(NEW_ROW), _row('경비, 주차비, KRW 1, 날짜, 2026-12-01 선택')))
-    page.click('[role="grid"] [role="row"]:nth-child(3) input')
+def test_checkbox_pick_refuses_when_something_is_already_checked(show):
+    page = show(_table(_box(NEW_BOX), _box('경비, 주차비, KRW 1, 날짜, 2026-12-01 선택', 'checked')))
     found = page.evaluate(m.ROW_PICK_JS, Q)
-    assert found['checked_before'] == 1 and 'selector' not in found
+    assert found['checked_before'] == 1 and found['matching'] == 1 and 'selector' not in found

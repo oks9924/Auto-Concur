@@ -16,8 +16,8 @@ GetNewExpenseEntry · SaveNewExpenseEntry)를 쓴다. 2026-12-10 실측에서 �
      - 화면으로 시험 경비 **한 건**을 만든다: 설정의 기본 차량(폼의 선택지와 유일하게 맞을 때만), 오늘,
        TEST A → TEST B, 1 km, 1명, 코멘트 MARK. 저장할 때 화면이 보내는 요청(`fields` 의 입력 키까지)을 잡는다.
      - API 로 새 경비가 정확히 한 건이고 코멘트가 MARK 인지 확인한다.
-     - 리포트 목록에서 그 경비의 줄 **하나만** 체크하고(경비 ID 를 단 줄, 없으면 마일리지·오늘·그 금액이 모두 맞는
-       줄이 딱 하나일 때만) 목록의 삭제(`delete-expense`, 하나일 때만)로 지운다. 확인 단추는 **확인된 삭제 확인 창
+     - 리포트 목록에서 그 경비의 체크박스 **하나만** 체크하고(라벨에 유형 이름·'KRW 280' 꼴 금액·날짜가 모두 든
+       것이 딱 하나일 때만) 목록의 삭제(`delete-expense`, 하나일 때만)로 지운다. 확인 단추는 **확인된 삭제 확인 창
        안의 것만** 누른다.
        그때 화면이 보내는 삭제 요청도 잡는다. 경비 수가 처음과 같아졌는지 API 로 확인한다.
      - 하나라도 확실하지 않으면 멈추고 손으로 지우는 순서를 콘솔과 결과 파일에 남긴다.
@@ -162,62 +162,61 @@ DELETE_BUTTON_JS = "() => {" + _HELPERS + """
   return {selector: '[data-auto-m-del="1"]', count: 1};
 }"""
 
-# 리포트 목록의 경비 줄. 2026-12-10 아홉 번째 실측: 저장하면 화면은 리포트 목록으로 돌아오고, 지우기 단추
+# 리포트 목록의 경비 체크박스. 2026-12-10 아홉 번째 실측: 저장하면 화면은 리포트 목록으로 돌아오고, 지우기 단추
 # (delete-expense)는 경비 상세가 아니라 목록 도구줄(entries-toolbar)에 있다 - 줄을 체크해야 쓸 수 있다.
-# 줄 = 목록 표(report-entries-table, 보이는 것 하나) 안의 행 가운데 체크박스(모두 선택 exp-chk-all-entries 제외)가
-# 하나인 가장 안쪽 행. 줄 글자 = 체크박스 라벨('경비, 자동차 마일리지, KRW 280, 날짜, 2026-12-10 선택') + 행 글자.
-_ROWS = _HELPERS + r"""
+# 열 번째 실측: 행(role=row/tr)으로는 0줄이었다. 그래서 **체크박스**로 고른다: 목록 표(report-entries-table, 보이는 것
+# 하나) 안의 체크박스 가운데 모두 선택(exp-chk-all-entries · '모든 행 선택' 라벨)을 뺀 것. 체크박스의 접근 라벨이
+# '경비, 자동차 마일리지, KRW 280, 날짜, 2026-12-10 선택' 꼴이다(유형 이름은 화면 말로 나온다).
+_BOXES = _HELPERS + r"""
   const ALL = '[data-nuiexp="exp-chk-all-entries"]';
+  const ALL_LABEL = /^(모든 행 선택|전체 선택|select all( rows)?)$/i;
+  const BOX = 'input[type="checkbox"], [role="checkbox"]';
   const tables = () => [...document.querySelectorAll('[data-nuiexp="report-entries-table"]')].filter(visible);
-  const boxesOf = (r) => [...r.querySelectorAll('input[type="checkbox"], [role="checkbox"]')]
-    .filter(b => !b.matches(ALL) && !b.closest(ALL));
-  const rowsOf = (t) => {
-    const rows = [...t.querySelectorAll('[role="row"], tr')].filter(r => visible(r) && boxesOf(r).length === 1);
-    return rows.filter(r => !rows.some(x => x !== r && r.contains(x)));
-  };
+  const labelText = (b) => norm(labelOf(b) || b.getAttribute('aria-label') || '');
+  const isAll = (b) => b.matches(ALL) || !!b.closest(ALL) || ALL_LABEL.test(labelText(b));
+  const boxesIn = (root) => [...root.querySelectorAll(BOX)].filter(b => !isAll(b));
   const isOn = (b) => !!b && (b.checked === true || b.getAttribute('aria-checked') === 'true');
-  const allOn = () => [...document.querySelectorAll(ALL)].some(x => isOn(x)
-    || [...x.querySelectorAll('input[type="checkbox"], [role="checkbox"]')].some(isOn));
-  const rowText = (r) => { const b = boxesOf(r)[0];
-    return norm([labelOf(b), b.getAttribute('aria-label'), r.innerText].filter(Boolean).join(' ')); };
-  const MILE = /mileage|마일리지/i;
+  const allOn = () => [...document.querySelectorAll(BOX)].filter(isAll).some(isOn);
 """
-# 지울 줄 고르기: 그 경비 ID 를 속성에 단 줄이 있으면 그것(딱 하나, 마일리지 줄이어야 한다), 없으면 마일리지 · 그 날짜 ·
-# 그 금액이 모두 맞는 줄이 딱 하나일 때만. 체크된 줄이 이미 있으면 고르지 않는다. 고른 줄의 체크박스(숨었으면 그 겉)를 표시한다.
-ROW_PICK_JS = "(q) => {" + _ROWS + r"""
-  const ts = tables();
-  if (ts.length !== 1) return {tables: ts.length};
-  const rows = rowsOf(ts[0]);
-  const out = {tables: 1, rows: rows.length,
-               checked_before: rows.filter(r => isOn(boxesOf(r)[0])).length + (allOn() ? 1 : 0)};
-  const hasId = (r) => !!q.id && [r, ...r.querySelectorAll('*')]
-    .some(e => [...e.attributes].some(a => a.value.includes(q.id)));
-  const byId = rows.filter(hasId);
-  const plain = (x) => x.replace(/(\d),(?=\d{3})/g, '$1');
+# 지울 체크박스 고르기: 라벨에 그 유형 이름(새 경비의 expenseType 이름 또는 메뉴에서 고른 화면 이름) 가운데 하나,
+# 'KRW 280'(통화 + 천 단위 쉼표 금액, 뒤에 숫자가 이어지지 않을 것), 그 날짜(ISO)가 모두 든 것이 **딱 하나**일 때만.
+# 이미 체크된 것(모두 선택 포함)이 있으면 고르지 않는다. 고른 체크박스(숨었으면 그 겉)를 표시한다.
+# 진단(값 없이): 표 수, 체크박스 수, 유형·금액·날짜가 각각 맞는 수, 모두 맞는 수, 표 밖까지 센 수.
+ROW_PICK_JS = "(q) => {" + _BOXES + r"""
+  const low = (x) => norm(x).toLowerCase();
   const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const amounts = (q.amounts || []).map(a => new RegExp('(^|[^\\d.,])' + esc(a) + '(?![\\d])'));
-  const mileToday = rows.filter(r => MILE.test(rowText(r)) && !!q.date && rowText(r).includes(q.date));
-  const match = mileToday.filter(r => amounts.some(re => re.test(plain(rowText(r)))));
-  Object.assign(out, {by_id: byId.length, mileage_today: mileToday.length, matching: match.length,
-                      how: byId.length ? 'expense_id' : 'mileage_date_amount'});
-  const mine = byId.length ? byId : match;
+  const amounts = (q.amounts || []).map(a => new RegExp('(^|[^\\w.,])' + esc(a) + '(?![\\d]|[.,]\\d)'));
+  const types = (q.types || []).map(low).filter(Boolean);
+  const isType = (b) => types.some(x => low(labelText(b)).includes(x));
+  const isAmount = (b) => amounts.some(re => re.test(labelText(b)));
+  const isDate = (b) => !!q.date && labelText(b).includes(q.date);
+  const hits = (bs) => bs.filter(b => isType(b) && isAmount(b) && isDate(b));
+  const page = boxesIn(document);
+  const ts = tables();
+  const out = {tables: ts.length, page_checkboxes: page.length, page_matching: hits(page).length};
+  if (ts.length !== 1) return out;
+  const boxes = boxesIn(ts[0]);
+  const mine = hits(boxes);
+  Object.assign(out, {checkboxes: boxes.length, labelled: boxes.filter(b => !!labelText(b)).length,
+    type_match: boxes.filter(isType).length, amount_match: boxes.filter(isAmount).length,
+    date_match: boxes.filter(isDate).length, matching: mine.length,
+    checked_before: boxes.filter(isOn).length + (allOn() ? 1 : 0), how: 'checkbox_label'});
   if (mine.length !== 1 || out.checked_before) return out;
-  if (!MILE.test(rowText(mine[0]))) return Object.assign(out, {how: 'expense_id_row_not_mileage'});
-  const b = boxesOf(mine[0])[0];
+  const b = mine[0];
   const target = visible(b) ? b : (b.closest('label') || b.parentElement);
-  if (!target || !mine[0].contains(target) || !visible(target)) return out;
-  document.querySelectorAll('[data-auto-m-row]').forEach(e => e.removeAttribute('data-auto-m-row'));
+  if (!target || !ts[0].contains(target) || !visible(target)) return Object.assign(out, {target: 'not_visible'});
+  document.querySelectorAll('[data-auto-m-box]').forEach(e => e.removeAttribute('data-auto-m-box'));
   document.querySelectorAll('[data-auto-m-tick]').forEach(e => e.removeAttribute('data-auto-m-tick'));
-  mine[0].setAttribute('data-auto-m-row', '1');
+  b.setAttribute('data-auto-m-box', '1');
   target.setAttribute('data-auto-m-tick', '1');
   return Object.assign(out, {selector: '[data-auto-m-tick="1"]'});
 }"""
-# 체크된 줄이 표시한 그 줄 하나뿐이고 모두 선택은 꺼져 있는가.
-ROW_CHECKED_JS = "() => {" + _ROWS + r"""
+# 체크된 것이 표시한 그 체크박스 하나뿐이고 모두 선택은 꺼져 있는가(표 밖의 체크박스까지 센다).
+ROW_CHECKED_JS = "() => {" + _BOXES + r"""
   const ts = tables();
   if (ts.length !== 1) return {ok: false, tables: ts.length};
-  const on = rowsOf(ts[0]).filter(r => isOn(boxesOf(r)[0]));
-  const ours = on.length === 1 && on[0].getAttribute('data-auto-m-row') === '1';
+  const on = boxesIn(document).filter(isOn);
+  const ours = on.length === 1 && on[0].getAttribute('data-auto-m-box') === '1' && ts[0].contains(on[0]);
   return {ok: ours && !allOn(), checked: on.length, ours, all: allOn()};
 }"""
 
@@ -532,13 +531,21 @@ def _delete_keys(calls: dict, phases) -> list[dict]:
     return out
 
 
-def _amount_texts(value) -> list[str]:
-    """목록 줄에 보일 금액 글자(천 단위 쉼표는 견줄 때 뺀다). 280 -> ['280'], 12.5 -> ['12.5', '12.50']."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+def _amount_texts(amount) -> list[str]:
+    """목록 체크박스 라벨에 보일 금액 글자: 통화 + 천 단위 쉼표. {'value': 280, 'currencyCode': 'KRW'} -> ['KRW 280'],
+    28000 -> ['KRW 28,000'], 12.5 USD -> ['USD 12.50']. 금액을 못 읽으면 [] (아무것도 맞지 않는다)."""
+    amount = amount if isinstance(amount, dict) else {}
+    value, code = amount.get('value'), amount.get('currencyCode')
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isinstance(code, str) or not code:
         return []
-    if float(value).is_integer():
-        return [str(int(value))]
-    return sorted({repr(float(value)), f'{value:.2f}'})
+    text = f'{int(value):,}' if float(value).is_integer() else f'{value:,.2f}'
+    return [f'{code} {text}']
+
+
+def _type_names(entry: dict, out: dict) -> list[str]:
+    """라벨에서 찾을 유형 이름: 새 경비의 expenseType 이름과 메뉴에서 고른 화면 이름(예: '자동차 마일리지')."""
+    names = [((entry.get('expenseType') or {}).get('name')), out.get('type_item')]
+    return list(dict.fromkeys(n.strip() for n in names if isinstance(n, str) and n.strip()))
 
 
 # --- 화면 조작 -------------------------------------------------------------------
@@ -817,18 +824,17 @@ def create_and_delete(survey, p: dict, today: date) -> dict:
         _say('시험 경비를 만들었습니다. 이제 지웁니다.')
         step, survey.phase = '지우기 준비', 'open_created'
         page.goto(survey.report_url, wait_until='domcontentloaded')  # 지우기는 리포트 목록에서 한다(아홉 번째 실측)
-        q = {'id': new_id, 'date': str(entry.get('transactionDate') or today.isoformat())[:10],
-             'amounts': _amount_texts((entry.get('transactionAmount') or {}).get('value'))}
+        q = {'date': str(entry.get('transactionDate') or today.isoformat())[:10],
+             'amounts': _amount_texts(entry.get('transactionAmount')), 'types': _type_names(entry, out)}
         survey._until(20, lambda: (survey._js(ROW_PICK_JS, q) or {}).get('selector'))
         _quiet(survey, 10, calm=2)
         row = survey._js(ROW_PICK_JS, q) or {}
-        out['delete_row'] = {k: row.get(k) for k in ('tables', 'rows', 'checked_before', 'by_id', 'mileage_today',
-                                                      'matching', 'how')}
+        out['delete_row'] = {k: v for k, v in row.items() if k != 'selector'}  # 수와 참/거짓뿐
         if not row.get('selector'):
-            raise Stop('리포트 목록에서 시험 경비의 줄을 하나로 정하지 못했습니다'
-                       f"(표 {row.get('tables')}개, 줄 {row.get('rows')}개, ID 로 {row.get('by_id')}줄, "
-                       f"오늘 마일리지 {row.get('mileage_today')}줄, 금액까지 맞는 줄 {row.get('matching')}줄, "
-                       f"이미 체크된 것 {row.get('checked_before')}개) - 아무것도 체크하지 않았습니다")
+            raise Stop('리포트 목록에서 시험 경비의 체크박스를 하나로 정하지 못했습니다'
+                       f"(표 {row.get('tables')}개, 체크박스 {row.get('checkboxes')}개, 유형 {row.get('type_match')} · "
+                       f"금액 {row.get('amount_match')} · 날짜 {row.get('date_match')}개가 맞고 모두 맞는 것 "
+                       f"{row.get('matching')}개, 이미 체크된 것 {row.get('checked_before')}개) - 아무것도 체크하지 않았습니다")
         step = '줄 체크'
         page.click(row['selector'])
         if not survey._until(10, lambda: (survey._js(ROW_CHECKED_JS) or {}).get('ok')):

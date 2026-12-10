@@ -85,6 +85,7 @@ function pick() {
   document.getElementById('rows').innerHTML =
     '<div role="row" data-testid="data-row"><span data-nuiexp="name">Hong Gildong</span></div>';
   if (window.DIRTY) document.querySelector('[name="vendorName"]').value = 'changed';
+  (window.CHANGE || []).forEach(sel => { document.querySelector(sel).value = '1'; });  // 고르면 폼의 그 칸이 바뀐다
 }
 function openAllocate() {
   const d = document.createElement('div');
@@ -543,3 +544,77 @@ def test_list_inside_the_expense_form_is_still_refused(screen, body, into):
     assert out['saved'] is False and out['options_seen']['unlinked_verdict'] == 'under_form'
     assert out['options_seen']['unlinked_lists'][0]['under_form'] is True
     assert 'save-inside' not in notes and 'save-outside' not in notes and not any(n.startswith('pick') for n in notes)
+
+
+# --- 열 번째 실측: 사람을 고르면 경비 폼의 (이름 없는) 칸이 바뀌었다 - 참석자 칸만 봐준다 -----------------
+ATT_WRAP = '<div data-nuiexp="field-attendees"><div><input type="text" class="att-count" value="0"></div></div>'
+ATT_OWN = '<input type="text" class="att-own" aria-label="참석자 수" value="0">'
+PLAIN = '<div data-nuiexp="field-custom14"><input type="text" class="plain" value="0"></div>'
+
+
+@pytest.mark.parametrize('slot, change, rule', [
+    (ATT_WRAP, ['.att-count'], 'attendee_field'),
+    (ATT_OWN, ['.att-own'], 'attendee_named'),
+    (ATT_WRAP + ATT_OWN, ['.att-count', '.att-own'], None),
+])
+def test_attendee_field_change_is_tolerated_and_recorded(screen, slot, change, rule):
+    show, notes = screen
+    out = add(show(FORM % slot + KO_DIALOG % SAVE_INSIDE, CHANGE=change))
+    assert out['saved'] is True and 'save-inside' in notes and 'save-outside' not in notes
+    seen = out['form_change']
+    assert seen['tolerated'] is True and len(seen['fields']) == len(change)
+    assert seen['rules'] == ([rule] if rule else ['attendee_field', 'attendee_named'])
+    one = seen['fields'][0]
+    assert one['field'] == '(이름 없는 칸)' and one['tag'] == 'input' and one['has_name'] is False
+    assert one['in_attendees_dialog'] is False and one['found'] is True
+
+
+def test_attendee_field_change_diagnostic_shape(screen):
+    show, notes = screen
+    out = add(show(FORM % ATT_WRAP + KO_DIALOG % SAVE_INSIDE, CHANGE=['.att-count']))
+    assert out['form_change']['fields'] == [{
+        'field': '(이름 없는 칸)', 'found': True, 'tag': 'input', 'type': 'text', 'role': None, 'has_name': False,
+        'has_id': False, 'hook': None, 'ancestor_hooks': ['field-attendees'], 'field_hook': 'field-attendees',
+        'in_attendees_dialog': False, 'attendee_named': False, 'attendee_field': True,
+        'tolerated_by': 'attendee_field'}]
+
+
+@pytest.mark.parametrize('slot, change', [
+    (PLAIN, ['.plain']),                                # 참석자 단서가 없는 칸(칸 틀은 다른 것)
+    ('<input type="text" class="bare">', ['.bare']),    # 이름도 훅도 없는 칸
+    (ATT_WRAP + PLAIN, ['.att-count', '.plain']),       # 참석자 칸과 함께 다른 칸도 바뀌었다
+])
+def test_other_field_change_still_refuses_to_save(screen, slot, change):
+    show, notes = screen
+    out = add(show(FORM % slot + KO_DIALOG % SAVE_INSIDE, CHANGE=change))
+    assert out['saved'] is False and '상관없는 칸' in out['reason']
+    assert 'save-inside' not in notes and 'save-outside' not in notes
+    assert out['form_change']['tolerated'] is False
+    assert any(f['tolerated_by'] is None for f in out['form_change']['fields'])
+    assert out['leaving']['form_changed'] is True and out['leaving']['changed_detail']
+
+
+def test_inserted_fields_do_not_shift_unnamed_keys(screen):
+    """자리 번호로 부르던 때는 앞에 칸이 하나 끼어들면 이름 없는 칸들이 서로 견줘져 '바뀌었다'가 됐다."""
+    show, notes = screen
+    survey = show(FORM % ('<input type="text" class="a" value="x"><input type="text" class="b" value="y">')
+                  + KO_DIALOG % SAVE_INSIDE)
+    survey.page.goto(URL)
+    survey.form_before = survey._js(s.FORM_VALUES_JS)
+    survey.page.evaluate("() => document.querySelector('.side-panel__side').insertAdjacentHTML('afterbegin',"
+                         " '<input type=\"text\" value=\"new\">')")
+    assert survey.form_change_check() == {'changed': [], 'ok': True, 'rules': []}
+
+
+def test_change_inside_the_attendee_dialog_is_tolerated():
+    """창 안 칸은 폼 값 읽기에서 빠지지만, 그래도 잡혔다면 그 규칙으로 봐준다(가짜 화면)."""
+    survey = s.Survey(None, URL, None, {})
+    survey.form_before = {'#1': '0', 'vendorName': 'ACME'}
+    answers = {s.FORM_VALUES_JS: {'#1': '1', 'vendorName': 'ACME'},
+               s.FIELD_INFO_JS: [{'found': True, 'in_attendees_dialog': True, 'attendee_named': False,
+                                  'attendee_field': False}]}
+    survey._js = lambda script, arg=None: answers.get(script)
+    check = survey.form_change_check()
+    assert check['ok'] is True and check['rules'] == ['inside_attendees_dialog']
+    answers[s.FIELD_INFO_JS] = None                     # 칸이 무엇인지 못 읽으면 봐주지 않는다
+    assert survey.form_change_check()['ok'] is False

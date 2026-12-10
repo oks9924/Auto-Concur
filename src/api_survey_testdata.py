@@ -460,6 +460,17 @@ def add_attendee(survey, plan: dict) -> dict:
     return out
 
 
+def _form_ok(survey, out: dict) -> bool:
+    """저장해도 되는 폼인가. 참석자를 넣고 빼면 폼의 참석자 칸도 바뀐다(2026-12-10 열 번째 실측) - 바뀐 칸이
+    **모두** 참석자 칸이거나 참석자 창 안의 것일 때만 봐준다(`form_change_check`). 어느 규칙으로 봐줬는지 남긴다."""
+    check = survey.form_change_check()
+    if check is None:
+        return False
+    if check['changed']:
+        out['form_change'] = {'tolerated': check['ok'], 'rules': check['rules'], 'fields': check['changed'][:20]}
+    return check['ok']
+
+
 def _add_on_screen(survey, expense: dict, term: str, out: dict) -> None:
     page = survey.page
     step, pressed = '참석자 창 열기', False
@@ -517,9 +528,9 @@ def _add_on_screen(survey, expense: dict, term: str, out: dict) -> None:
             return leave(f"표에 {found.get('rows')}명이 올라와 있습니다(그 사람 한 명이어야 합니다)")
         out['rows_before_save'] = 1
         step = '저장 전 확인'
-        changed = survey.form_changed()
-        if changed is None or changed:
-            return leave('경비 상세 폼의 값이 바뀌었습니다(또는 확인하지 못했습니다) - 저장하지 않았습니다')
+        if not _form_ok(survey, out):
+            return leave('경비 상세 폼에서 참석자와 상관없는 칸의 값이 바뀌었습니다(또는 확인하지 못했습니다)'
+                         ' - 저장하지 않았습니다')
         if not survey._js(BUTTON_READY_JS, SAVE_IN_PANEL):
             return leave('참석자 창(attendees-dialog) 안에서 저장 버튼(sat-btn-save)을 찾지 못했습니다')
         step, pressed, survey.phase = '저장', True, 'save'  # 저장 직전부터 창이 닫힐 때까지가 'save'
@@ -601,9 +612,9 @@ def _remove_on_screen(survey, expense: dict, term: str, out: dict) -> None:
         if not survey._until(15, lambda: rows().get('rows') == 0):
             return leave('제거를 눌렀지만 표에서 그 줄이 사라지지 않았습니다 - 저장하지 않았습니다')
         step = '저장 전 확인'
-        changed = survey.form_changed()
-        if changed is None or changed:
-            return leave('경비 상세 폼의 값이 바뀌었습니다(또는 확인하지 못했습니다) - 저장하지 않았습니다')
+        if not _form_ok(survey, out):
+            return leave('경비 상세 폼에서 참석자와 상관없는 칸의 값이 바뀌었습니다(또는 확인하지 못했습니다)'
+                         ' - 저장하지 않았습니다')
         if not survey._js(BUTTON_READY_JS, SAVE_IN_PANEL):
             return leave('참석자 창(attendees-dialog) 안에서 저장 버튼(sat-btn-save)을 찾지 못했습니다')
         step, pressed = '저장', True

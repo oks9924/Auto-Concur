@@ -396,16 +396,46 @@ SCREEN_DUMP_JS = "() => {" + PANEL_FN + """
 }"""
 
 # 경비 상세 폼의 값(메모리에서만 견준다). 확인된 창과 다른 창 안의 것은 뺀다.
+# 이름·id 없는 칸은 처음 볼 때 단 표시(data-auto-fv)로 부른다. 자리 번호로 부르면 칸이 새로 끼어들 때
+# 다른 칸끼리 견주게 된다(2026-12-10 열 번째 실측의 '(이름 없는 칸)'이 그것인지 가리려고도).
 FORM_VALUES_JS = "() => {" + PANEL_FN + """
   const out = {};
-  [...document.querySelectorAll('input, textarea, select, [role="combobox"]')].forEach((el, i) => {
+  window.__autoFv = window.__autoFv || 0;
+  [...document.querySelectorAll('input, textarea, select, [role="combobox"]')].forEach((el) => {
     const d = el.closest('[role="dialog"], [role="alertdialog"], [data-nuiexp="attendees-dialog"]');
     if (d && !isForm(d)) return;
-    const key = el.getAttribute('name') || el.id || ('#' + i);
+    if (!el.hasAttribute('data-auto-fv')) el.setAttribute('data-auto-fv', String(++window.__autoFv));
+    const key = el.getAttribute('name') || el.id || ('#' + el.getAttribute('data-auto-fv'));
     const box = el.tagName === 'INPUT' && ['checkbox', 'radio'].includes(el.type);
     out[key] = box ? String(el.checked) : ('value' in el ? String(el.value) : cut(el.innerText, 200));
   });
   return out;
+}"""
+
+# 바뀐 칸이 무엇인지(값 없이): 태그·형·role·이름/id 가 있는지·훅·조상 훅(3개까지)·참석자 창 안인지·
+# 자기 훅/id/name/aria-label 에 참석자(attendee) 가 있는지·가장 가까운 칸 틀(field-*) 훅에 있는지.
+FIELD_INFO_JS = "(keys) => {" + PANEL_FN + r"""
+  const ATTN = /attendee|참석자/i;
+  const all = [...document.querySelectorAll('input, textarea, select, [role="combobox"]')];
+  const find = (k) => k.startsWith('#') ? document.querySelector('[data-auto-fv="' + k.slice(1) + '"]')
+    : (all.find(el => el.getAttribute('name') === k) || all.find(el => el.id === k));
+  return keys.map(k => {
+    const el = find(k);
+    if (!el) return {found: false};
+    const up = [];
+    for (let n = el.parentElement; n && n !== document.body && up.length < 3; n = n.parentElement) {
+      const v = n.getAttribute('data-nuiexp');
+      if (v) up.push(v);
+    }
+    const field = el.parentElement && el.parentElement.closest('[data-nuiexp^="field-"]');
+    const own = [el.getAttribute('data-nuiexp'), el.id, el.getAttribute('name'), el.getAttribute('aria-label')];
+    return {found: true, tag: el.tagName.toLowerCase(), type: el.getAttribute('type'), role: el.getAttribute('role'),
+      has_name: !!el.getAttribute('name'), has_id: !!el.id, hook: el.getAttribute('data-nuiexp'),
+      ancestor_hooks: up, field_hook: field ? field.getAttribute('data-nuiexp') : null,
+      in_attendees_dialog: !!el.closest('[data-nuiexp="attendees-dialog"]'),
+      attendee_named: own.some(x => !!x && ATTN.test(x)),
+      attendee_field: !!field && ATTN.test(field.getAttribute('data-nuiexp'))};
+  });
 }"""
 
 # 저장하지 않은 변경을 묻는 창이 떴는가.
@@ -1348,20 +1378,46 @@ class Survey:
 
     def form_changed(self) -> list[str] | None:
         """경비 상세 폼에서 값이 바뀐 칸. 못 읽으면 None. 값은 남기지 않고 칸 이름만 준다."""
+        check = self.form_change_check()
+        return None if check is None else [f['field'] for f in check['changed']]
+
+    def form_change_check(self) -> dict | None:
+        """바뀐 칸마다 무엇인지(값 없이)와, 참석자를 넣고 빼면 바뀌는 칸이라 봐줄 수 있는지. 못 읽으면 None.
+
+        봐주는 것은 **바뀐 칸이 모두** 다음 가운데 하나일 때뿐이다(`ok`):
+          - inside_attendees_dialog: 참석자 창(attendees-dialog) 안의 칸
+          - attendee_named: 칸 자신의 훅·id·name·aria-label 에 attendee/참석자 가 있다
+          - attendee_field: 가장 가까운 칸 틀(field-*) 훅에 attendee/참석자 가 있다(예: field-attendees)
+        그 밖의 칸이 하나라도 바뀌었으면(이름 없는 칸으로 단서가 없는 것 포함) ok 가 아니다.
+        """
         before, after = getattr(self, 'form_before', None), self._js(FORM_VALUES_JS)
         if not isinstance(before, dict) or not isinstance(after, dict):
             return None
-        return [k if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,39}', k) else '(이름 없는 칸)'
-                for k in before if k in after and before[k] != after[k]]
+        keys = [k for k in before if k in after and before[k] != after[k]]
+        info = self._js(FIELD_INFO_JS, keys) if keys else []
+        if not isinstance(info, list) or len(info) != len(keys):
+            info = [{'found': False}] * len(keys)
+        changed = []
+        for key, meta in zip(keys, info):
+            meta = meta if isinstance(meta, dict) else {'found': False}
+            rule = ('inside_attendees_dialog' if meta.get('in_attendees_dialog') is True
+                    else 'attendee_named' if meta.get('attendee_named') is True
+                    else 'attendee_field' if meta.get('attendee_field') is True else None)
+            name = key if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,39}', key) else '(이름 없는 칸)'
+            changed.append(dict({'field': name}, **meta, tolerated_by=rule))
+        return {'changed': changed, 'ok': all(f['tolerated_by'] for f in changed),
+                'rules': sorted({f['tolerated_by'] for f in changed if f['tolerated_by']})}
 
     def leave_expense(self) -> dict:
         """저장하지 않고 목록으로 돌아간다. 뭔가 쳤으면 Escape 로 닫고, 폼이 바뀌었는지 남긴다."""
         out = {}
         try:
-            changed = self.form_changed()
+            check = self.form_change_check()
+            changed = None if check is None else [f['field'] for f in check['changed']]
             out['form_changed'] = None if changed is None else bool(changed)
             if changed:
                 out['changed_fields'] = sorted(set(changed))[:20]
+                out['changed_detail'] = check['changed'][:20]  # 값 없이 칸의 꼴만
             if getattr(self, 'typed', False):
                 for _ in range(2):  # 팝오버를 닫고, 한 번 더 눌러 창을 닫는다. 아무것도 고르지 않는다
                     self.page.keyboard.press('Escape')
