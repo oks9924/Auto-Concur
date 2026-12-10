@@ -471,6 +471,8 @@ class NotSent(GraphQLError):
 class MaybeSent(GraphQLError):
     """보냈는데 결과를 확신할 수 없다. 재시도도 폴백도 하지 않는다 - 이중 저장이 된다."""
 
+    body = None  # 서버가 돌려준 JSON 본문(읽었을 때만). 검증 거절인지 가리는 데 쓴다
+
 
 @dataclass
 class Saved:
@@ -497,9 +499,15 @@ def _exceptions(node) -> Saved:
                  tuple(messages), tuple(dict.fromkeys(missing)))
 
 
-def _write(ctx, name: str, query: str, variables: dict, *, dry: bool) -> dict:
-    """쓰기 호출. 보냈는지 못 보냈는지를 예외 종류로 가린다."""
-    payload = dict(variables, skip=dry)
+def _write(ctx, name: str, query: str, variables: dict, *, verbatim: bool = False, dry: bool) -> dict:
+    """쓰기 호출. 보냈는지 못 보냈는지를 예외 종류로 가린다.
+
+    `verbatim` 은 화면 문서를 그대로 보내는 쓰기다(마일리지 생성). 그 문서에는 `$skip` 이 없으므로
+    변수를 덧붙이지 않고, 사전검증도 할 수 없다.
+    """
+    if verbatim and dry:
+        raise NotSent(f'{name} 은(는) 화면 문서 그대로라 사전검증을 할 수 없습니다')
+    payload = dict(variables) if verbatim else dict(variables, skip=dry)
     try:
         res = ctx.request.post(
             ENDPOINT, data={'operationName': name, 'query': query, 'variables': payload},
@@ -511,7 +519,13 @@ def _write(ctx, name: str, query: str, variables: dict, *, dry: bool) -> dict:
         raise kind(f'{name} 호출 실패: {type(exc).__name__}: {exc}') from exc
     if not res.ok:
         kind = NotSent if dry else MaybeSent
-        raise kind(f'{name} 이(가) HTTP {res.status} 를 받았습니다' + _why(res))
+        refused = kind(f'{name} 이(가) HTTP {res.status} 를 받았습니다' + _why(res))
+        refused.status = res.status
+        try:
+            refused.body = res.json()
+        except Exception:
+            refused.body = None
+        raise refused
     try:
         body = res.json()
     except Exception as exc:
@@ -521,7 +535,10 @@ def _write(ctx, name: str, query: str, variables: dict, *, dry: bool) -> dict:
     if errors:
         first = errors[0].get('message') if isinstance(errors[0], dict) else str(errors[0])
         kind = NotSent if dry else MaybeSent
-        raise kind(f'{name} 이(가) 오류를 돌려줬습니다: {first}')
+        refused = kind(f'{name} 이(가) 오류를 돌려줬습니다: {first}')
+        refused.status = res.status
+        refused.body = body
+        raise refused
     data = (body or {}).get('data')
     if not isinstance(data, dict):
         kind = NotSent if dry else MaybeSent
@@ -1135,20 +1152,28 @@ def save_attendees(page, expense_id: str, chosen: list[dict], amounts: list[int]
 
 
 # ---------------------------------------------------------------------------
-# 자동차 마일리지 생성 (2026-11-05).
+# 자동차 마일리지 생성 (2026-12-10, survey9 실측 문서로 바꿈).
 #
 # **이건 '고치기' 가 아니라 '만들기' 다.** 틀리면 없던 재무 기록이 생기고 사람이
-# 찾아 지워야 한다. 그래서 더 조인다 - 폼이 '저장에 필요하다'고 한 칸 중 하나라도
-# 값을 만들지 못하면 **아무것도 보내지 않고** 화면 경로로 간다.
+# 찾아 지워야 한다. 그래서 더 조인다 - 보낼 값 하나라도 폼에서 **유일하게** 정하지 못하면
+# 아무것도 보내지 않고(NotSent) 화면 경로로 간다.
 #
-# 조회를 따로 만들지 않는다. 화면이 하는 방식 그대로다:
+# 화면이 하는 방식 그대로다(survey9 `mileage.test`):
 #   1. GetExpenseTypesForReport  -> 마일리지 경비유형 이름 -> id
-#   2. GetNewExpenseEntry(그 id) -> 폼 42칸. 기본값도 차량 옵션도 여기 다 있다
-#   3. 폼의 기본값에 우리 값(차량·날짜·출발/도착지·거리)만 덮는다
-#   4. SaveNewExpenseEntry
+#   2. GetNewExpenseEntry(그 id) -> 폼 칸(현재값·기본값·차량 선택지) + backendMileageConfigs(차량별 누적거리)
+#                                   + reportDetails.policy(policyId·expenseListDetailFormId)
+#   3. 폼의 값에 우리 값(차량·날짜·출발/도착지·거리·탑승자·설명·금액)만 덮는다
+#   4. SaveNewExpenseEntry - 화면 문서 그대로, 변수 이름도 화면 그대로
+#   5. 새 경비를 GetExistingExpenseEntry(숙박 확인과 같은 고정 문서)로 다시 읽어 계획과 맞는지 본다
 #
-# 차량은 그 폼의 `vehicleId` 칸 `options[{id, value}]` 에서 표시 이름으로 고른다.
-# 목록을 따로 받아올 필요가 없다.
+# 문서 둘은 `concur_new_entry_document` / `concur_mileage_save_document` 에 해시로 고정해 둔다.
+# 화면이 저장 뒤에 보내는 AddMultipleRecentLists·FindMatchingAvailableExpenses 는 보내지 않는다.
+#
+# 저장 문서에는 `@skip(if: $skip)` 가 없다. 그래서 이 쓰기만은 사전검증을 못 한다 - 보낸 뒤의 실패는
+# 전부 MaybeSent 이고, 화면으로 다시 만들지 않는다.
+
+from .concur_new_entry_document import DOCUMENT as NEW_ENTRY_DOCUMENT  # noqa: E402
+from .concur_mileage_save_document import DOCUMENT as MILEAGE_SAVE_DOCUMENT  # noqa: E402
 
 REPORT_POLICY = '''query GetReportIdAndKey($userId: String, $contextRole: ContextRoleType, $reportId: String) {
   employee(userId: $userId, contextRole: $contextRole) {
@@ -1169,85 +1194,60 @@ EXPENSE_TYPES = '''query GetExpenseTypesForReport($userId: ID!, $contextRole: Co
   ) { id code name text }
 }'''
 
-NEW_EXPENSE_FORM = '''query GetNewExpenseEntry($reportId: String!, $userId: String!, $expenseTypeId: ID!, $contextRole: ContextRoleType!) {
-  employee(userId: $userId, contextRole: $contextRole) {
-    expenseReport(reportId: $reportId) {
-      newExpenseForm(expenseTypeId: $expenseTypeId) {
-        mainForm {
-          fields {
-            id
-            label
-            control
-            dataType
-            isRequired
-            requiredForSave
-            options { id code value }
-            value {
-              listValue { id code value }
-              dateValue
-              stringValue
-              integerValue
-              booleanValue
-              operation
-              value
-              amountValue { value currencyCode }
-            }
-            defaultValue { value code listItemId }
-          }
-        }
-      }
-    }
-  }
-}'''
+# 화면 언어에 따라 유형 이름이 다르다(2026-12-10: API 의 이름은 'Personal Car Mileage', 한글 화면은
+# '자동차 마일리지'). 정확히 맞는 것을 먼저 찾고, 서로 다른 유형이 걸리면 고르지 않는다.
+MILEAGE_TYPE_NAMES = ('Personal Car Mileage', '자동차 마일리지', '개인 차량 마일리지')
 
-CREATE_EXPENSE = '''mutation SaveNewExpenseEntry($reportId: ID!, $contextRole: ContextRoleType!, $userId: ID!, $fields: CreateExpenseFieldsInput!, $skip: Boolean! = false) {
-  createExpense(
-    dataContext: {reportId: $reportId, fields: $fields}
-    userContext: {userId: $userId, contextType: $contextRole}
-  ) @skip(if: $skip) {
-    id
-    entry { id transactionDate transactionAmount { value currencyCode } }
-    entryExceptions {
-      countOfExceptions
-      hasBlockingExceptions
-      entryExceptions { exceptionCode isBlocking message parameters { missingFields { fields fieldIds } } }
-    }
-  }
-}'''
-
-
-# --- 화면의 문서를 잡으면 바꿀 자리 (2026-12-10) ---------------------------------
-# 아래 값들은 2026-11-05 에 본 것과 짐작한 것이다. 이 계정에서 GetNewExpenseEntry 는 HTTP 400 이라
-# 마일리지는 늘 화면 경로로 넘어간다. 입력 키도 기존 경비 폼의 칸 ID(carKey·fromLocation·toLocation)와
-# 다르다. survey.bat 의 mileage 절이 화면의 새 폼 문서·저장 문서·`fields` 입력 키를 잡아 오면
-# **이것들만** 바꾼다(docs/concur-api-20261105.md 의 '마일리지 조사' 참고). 짐작으로 바꾸지 않는다.
-MILEAGE_FORM = ('GetNewExpenseEntry', NEW_EXPENSE_FORM)    # (작전 이름, 문서): 새 경비 폼
-MILEAGE_SAVE = ('SaveNewExpenseEntry', CREATE_EXPENSE)     # (작전 이름, 문서): 저장. 문서에 @skip(if: $skip) 필수
-MILEAGE_SAVE_RESULT = 'createExpense'                      # 저장 응답에서 {id, entry, entryExceptions} 를 든 필드
-MILEAGE_VEHICLE_FIELD = 'vehicleId'                        # 폼에서 차량 선택지를 읽는 칸
-MILEAGE_KEYS = {                                           # 우리 값 -> `fields` 입력 키
-    'vehicle': 'vehicleId', 'date': 'transactionDate', 'origin': 'startLocation',
-    'destination': 'endLocation', 'distance': 'totalDistance',
-    'passengers': 'passengerCount', 'description': 'comment',
+# 새 폼의 칸 ID -> 저장 `fields` 의 입력 키. 이름이 다르다(survey9: 폼 `carKey`, 저장 `vehicleId`).
+VEHICLE_FIELD = 'carKey'
+LIST_DEFAULTS = {                  # 목록 칸: 폼 현재값(없으면 기본값)의 선택지 id 를 보낸다
+    'ctryCode': 'countryCode',
+    'foreignOrDomestic': 'taxRateLocation',
+    'paymentType': 'paymentTypeId',
+    'receiptType': 'receiptTypeId',
 }
+BOOLEAN_DEFAULTS = {               # 체크 칸: 폼 값이 참/거짓이면 그대로, 비어 있으면 거짓(체크 안 됨)
+    'isPartOfTravelAllowance': 'isExpensePartOfTravelAllowance',
+    'HIGHER_RATE': 'isMarkedAsHigherRate',
+    'TRAILER': 'hasTrailerAttached',
+    'CARAVAN': 'hasCaravanAttached',
+    'PUBLIC_CHARGING': 'hasPublicCharging',
+    'CANTEEN_OR_HEAVY_LOAD': 'hasMobileCanteenOrHeavyLoadAttached',
+    'MACHINERY': 'hasMachinery',
+    'DOG': 'hasDogIncluded',
+    'FOREST_OR_CONSTRUCTION_SITE_ROAD': 'hasForestOrConstructionSiteRoadInRoute',
+    'FOREST_ROAD': 'hasForestRoadInRoute',
+}
+
+# survey9 의 화면 저장 요청 `fields` 키 전부. 보낼 키가 이것과 하나라도 다르면 보내지 않는다.
+MILEAGE_FIELD_KEYS = frozenset({
+    'expenseTypeId', 'transactionDate', 'countryCode', 'startLocation', 'endLocation',
+    'taxRateLocation', 'paymentTypeId', 'exchangeRate', 'isExpensePartOfTravelAllowance',
+    'receiptTypeId', 'comment', 'custom13', 'custom14', 'isMarkedAsHigherRate', 'routeId',
+    'vehicleId', 'odometerStart', 'odometerEnd', 'personalDistance', 'totalDistance',
+    'passengerCount', 'hasTrailerAttached', 'hasCaravanAttached', 'hasPublicCharging',
+    'hasMobileCanteenOrHeavyLoadAttached', 'hasMachinery', 'hasDogIncluded',
+    'hasForestOrConstructionSiteRoadInRoute', 'hasForestRoadInRoute', 'transactionAmount',
+    'receiptImageId',
+})
+
+HOLD_MESSAGE = 'API로 만든 마일리지 경비 값이 계획과 다릅니다 - 직접 확인해 주세요'
+
+
+class MileageMismatch(MaybeSent):
+    """만들었지만 다시 읽은 값이 계획과 다르거나 확인하지 못했다. 화면으로 또 만들지 않는다."""
+
+    def __init__(self, message: str, expense_id: str):
+        super().__init__(message)
+        self.expense_id = expense_id
 
 
 def mileage_form_variables(report_id: str, user_id: str, role: str, type_id: str) -> dict:
-    """새 경비 폼 문서의 변수. 화면 문서로 바꾸면 화면이 보낸 변수 이름을 따른다."""
-    return {'reportId': report_id, 'userId': user_id, 'contextRole': role, 'expenseTypeId': type_id}
-
-
-def _main_form_fields(data):
-    """응답 어디에 있든 mainForm.fields. 문서가 바뀌어도 경로를 다시 짜지 않게."""
-    if isinstance(data, dict):
-        form = data.get('mainForm')
-        if isinstance(form, dict) and isinstance(form.get('fields'), list):
-            return form['fields']
-        for inner in data.values():
-            found = _main_form_fields(inner)
-            if found is not None:
-                return found
-    return None
+    """화면이 GetNewExpenseEntry 에 보낸 변수 이름 그대로(survey9)."""
+    return {'reportId': report_id, 'userId': user_id, 'reportIdAsID': report_id,
+            'userIdAsID': user_id, 'expenseTypeId': type_id, 'contextRole': role,
+            'shouldFetchExpenseForm': True, 'showAttendeeField': False,
+            'expenseTypeChangeContext': None}
 
 
 def policy_id(page, report_id: str, user_id: str, role: str) -> str:
@@ -1260,129 +1260,432 @@ def policy_id(page, report_id: str, user_id: str, role: str) -> str:
     return found['id']
 
 
-def expense_type_id(page, name: str, report_id: str, user_id: str, role: str) -> str:
-    """경비유형 표시 이름 -> id. **유일하게 맞을 때만** 준다."""
+def _type_names(t) -> list[str]:
+    return [str(t.get(k) or '').strip() for k in ('name', 'text', 'code')]
+
+
+def expense_type_id(page, name, report_id: str, user_id: str, role: str) -> str:
+    """경비유형 표시 이름(하나 또는 여럿) -> id. **유일하게 맞을 때만** 준다.
+
+    이름을 여럿 주면 정확히 맞는 것을 모두 모은다. 서로 다른 유형이 걸리면 고르지 않는다.
+    정확히 맞는 것이 없으면 이름마다 포함으로 넓히되, 역시 유일할 때만 받는다.
+    """
+    names = [name] if isinstance(name, str) else list(name)
     pid = policy_id(page, report_id, user_id, role)
     data = call(page.context, 'GetExpenseTypesForReport', EXPENSE_TYPES,
                 {'userId': user_id, 'contextRole': role, 'policyId': pid,
                  'reportId': report_id, 'reportOwnerUserId': user_id})
-    types = data.get('expenseTypesForReport') or []
-    want = (name or '').strip().casefold()
+    types = [t for t in (data.get('expenseTypesForReport') or []) if isinstance(t, dict) and t.get('id')]
+    wants = [(n or '').strip().casefold() for n in names if (n or '').strip()]
 
-    def shown(t):
-        return [str(t.get(k) or '').strip() for k in ('name', 'text', 'code')]
-
-    hit = [t for t in types if want in {x.casefold() for x in shown(t)}]
+    exact = {t['id']: t for t in types
+             if any(w in {x.casefold() for x in _type_names(t)} for w in wants)}
+    hit = list(exact.values())
     if not hit:
         # 화면에 보이는 이름과 저장소가 들고 있는 이름이 조금 다를 수 있다
         # (2026-11-06 실측: '자동차 마일리지' 가 40개 중 정확히 맞는 것이 없었다).
-        # 포함으로 넓히되 **유일할 때만** 받는다.
-        hit = [t for t in types if any(want and want in x.casefold() for x in shown(t))]
+        for w in wants:
+            loose = [t for t in types if any(w in x.casefold() for x in _type_names(t))]
+            if loose:
+                hit = loose
+                break
     if len(hit) != 1:
-        near = [x for t in (hit or types) for x in shown(t) if x][:8]
-        raise NotSent(f'경비유형 {name!r} 를 {len(types)}개 중 유일하게 고르지 못했습니다'
+        near = [x for t in (hit or types) for x in _type_names(t) if x][:8]
+        raise NotSent(f'경비유형 {" / ".join(names)!r} 를 {len(types)}개 중 유일하게 고르지 못했습니다'
                       + (f' (후보: {", ".join(near)})' if near else ''))
     return hit[0]['id']
 
 
-def new_form_fields(page, expense_type_id_: str, report_id: str,
-                    user_id: str, role: str) -> list[dict]:
-    name, document = MILEAGE_FORM
-    data = call(page.context, name, document,
-                mileage_form_variables(report_id, user_id, role, expense_type_id_))
-    fields = _main_form_fields(data)
+def new_expense_form(page, type_id: str, report_id: str, user_id: str, role: str) -> dict:
+    """화면의 GetNewExpenseEntry 응답에서 쓰는 부분. 실패는 전부 NotSent 다 - 아직 안 보냈다."""
+    try:
+        data = call(page.context, 'GetNewExpenseEntry', NEW_ENTRY_DOCUMENT,
+                    mileage_form_variables(report_id, user_id, role, type_id))
+    except NotSent:
+        raise
+    except GraphQLError as exc:
+        raise NotSent(f'새 경비 폼을 읽지 못했습니다: {exc}') from exc
+    form = data.get('newExpenseForm')
+    fields = ((form or {}).get('mainForm') or {}).get('fields') if isinstance(form, dict) else None
     if not isinstance(fields, list) or not fields:
         raise NotSent('새 경비 폼의 입력 칸을 받지 못했습니다')
-    return fields
+    details = (((data.get('employee') or {}).get('expenseReport') or {}).get('reportDetails') or {})
+    policy = details.get('policy') if isinstance(details.get('policy'), dict) else {}
+    return {'fields': [f for f in fields if isinstance(f, dict)],
+            'cars': form.get('backendMileageConfigs'),
+            'policy': policy}
 
 
-def option_of(fields: list[dict], field_id: str, label: str):
-    """폼 칸의 options 에서 표시 이름으로 고른다. 유일할 때만."""
-    one = next((f for f in fields if f.get('id') == field_id), None)
+def _form_field(fields: list[dict], field_id: str):
+    hit = [f for f in fields if f.get('id') == field_id]
+    if len(hit) > 1:
+        raise NotSent(f'폼에 {field_id} 칸이 둘 이상입니다')
+    return hit[0] if hit else None
+
+
+def _value(one) -> dict:
+    value = (one or {}).get('value')
+    return value if isinstance(value, dict) else {}
+
+
+def _list_id(one):
+    """목록 칸의 선택지 id. 현재값 -> 기본값(listItemId) 순서. 없으면 None."""
+    listed = _value(one).get('listValue')
+    if isinstance(listed, dict) and listed.get('id') not in (None, ''):
+        return str(listed['id'])
+    default = (one or {}).get('defaultValue')
+    if isinstance(default, dict) and default.get('listItemId') not in (None, ''):
+        return str(default['listItemId'])
+    return None
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _bool_of(one, field_id: str) -> bool:
     if one is None:
-        raise NotSent(f'폼에 {field_id} 칸이 없습니다')
-    want = (label or '').strip().casefold()
-    hit = [o for o in (one.get('options') or [])
-           if str(o.get('value') or '').strip().casefold() == want]
-    if len(hit) != 1:
-        count = len(one.get('options') or [])
-        raise NotSent(f'{field_id} 에서 {label!r} 를 {count}개 중 유일하게 고르지 못했습니다')
-    return hit[0]['id']
+        return False                    # 폼에 없는 체크 칸은 체크되지 않은 것이다(화면도 false 를 보냈다)
+    got = _value(one).get('booleanValue')
+    if got is None:
+        default = (one.get('defaultValue') or {}).get('value') if isinstance(one.get('defaultValue'), dict) else None
+        if default in (None, ''):
+            return False
+        text = str(default).strip().upper()
+        if text in ('Y', 'TRUE', '1'):
+            return True
+        if text in ('N', 'FALSE', '0'):
+            return False
+        raise NotSent(f'{field_id} 칸의 기본값을 참/거짓으로 읽지 못했습니다: {default!r}')
+    if not isinstance(got, bool):
+        raise NotSent(f'{field_id} 칸의 값이 참/거짓이 아닙니다')
+    return got
 
 
-def _field_value(one: dict):
-    """폼 칸이 들고 있는 값을 입력 모양으로 바꾼다. 없으면 None."""
-    value = one.get('value') or {}
-    listed = value.get('listValue') or {}
-    if listed.get('id'):
-        return listed['id']
-    for key in ('dateValue', 'stringValue', 'integerValue'):
-        if value.get(key) not in (None, ''):
-            return value[key]
-    if value.get('booleanValue') is not None:
-        return value['booleanValue']
-    amount = value.get('amountValue') or {}
-    if amount.get('value') is not None:
-        return {'value': amount['value'], 'currencyCode': amount.get('currencyCode')}
-    if value.get('operation') is not None and value.get('value') is not None:
-        return {'operation': value['operation'], 'value': value['value']}
-    fallback = (one.get('defaultValue') or {}).get('value')
-    return fallback if fallback not in (None, '') else None
+def _as_records(value):
+    """구형 XML->JSON 은 하나면 dict, 여럿이면 list 로 준다. 둘 다 list 로."""
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, dict)]
+    return [value] if isinstance(value, dict) else []
 
 
-def create_mileage(page, type_name: str, vehicle: str, when, origin: str,
-                   destination: str, distance, passengers=None,
-                   description: str = '') -> Saved:
-    """마일리지 경비를 만든다. 금액은 보내지 않는다 - Concur 가 요율로 계산한다.
+def car_details(configs) -> list[dict]:
+    """backendMileageConfigs.Car_GetCarConfigs.CarConfigs.CarConfig[].CarDetails.CarDetail[]."""
+    if isinstance(configs, str):
+        try:
+            import json
+            configs = json.loads(configs)
+        except ValueError:
+            return []
+    found = []
+    root = ((configs or {}).get('Car_GetCarConfigs') or {}) if isinstance(configs, dict) else {}
+    for config in _as_records((root.get('CarConfigs') or {}).get('CarConfig') if isinstance(root.get('CarConfigs'), dict) else None):
+        details = config.get('CarDetails')
+        found.extend(_as_records(details.get('CarDetail') if isinstance(details, dict) else None))
+    return [c for c in found if str(c.get('IsDeleted') or 'N').strip().upper() != 'Y']
 
-    우리가 계산해 보내면 **회사 정책 요율을 덮어쓸 수 있다.** 대신 응답의
-    `entry.transactionAmount` 로 계산됐는지 확인하고, 0이면 그대로 알린다.
+
+def _whole(value, what: str) -> int:
+    from decimal import Decimal, InvalidOperation
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        raise NotSent(f'{what} 를 숫자로 읽지 못했습니다: {value!r}') from None
+    if not number.is_finite() or number < 0 or number != number.to_integral_value():
+        raise NotSent(f'{what} 가 0 이상의 정수가 아닙니다: {value!r} (API 는 정수만 받습니다)')
+    return int(number)
+
+
+def mileage_fields(form: dict, *, type_id: str, vehicle: str, when, origin: str, destination: str,
+                   distance, passengers, description: str, rate) -> tuple[dict, dict]:
+    """저장에 보낼 `fields` 와 다시 읽어 맞춰 볼 계획. 하나라도 못 정하면 NotSent.
+
+    값의 출처(2026-12-10 survey9 의 화면 저장 요청과 같은 키·모양):
+      - 우리 값: transactionDate(행의 날짜), startLocation/endLocation, totalDistance, passengerCount,
+        comment, vehicleId(차량 이름이 `carKey` 선택지 하나와 맞을 때 그 id),
+        transactionAmount(거리 x 행의 차량 요율, KRW 정수)
+      - 폼 값: countryCode<-ctryCode, taxRateLocation<-foreignOrDomestic, paymentTypeId<-paymentType,
+        receiptTypeId<-receiptType (선택지 id), exchangeRate<-exchangeRate{operation, value=1},
+        custom13{value}<-custom13 선택지 id, custom14 는 폼이 비어 있을 때만 {null, null},
+        통화<-transactionCurrencyName (KRW 여야 한다), 체크 칸들<-같은 뜻의 폼 체크 칸
+      - 차량 설정: odometerStart<-고른 차량(CarKey == 선택지 id)의 DistanceToDate
+      - 고정: personalDistance 0, odometerEnd/routeId/receiptImageId null (화면과 같다)
     """
-    report_id, user_id, role = ids(page)
-    type_id = expense_type_id(page, type_name, report_id, user_id, role)
-    fields = new_form_fields(page, type_id, report_id, user_id, role)
-
-    key = MILEAGE_KEYS
-    ours = {
-        'expenseTypeId': type_id,
-        key['vehicle']: option_of(fields, MILEAGE_VEHICLE_FIELD, vehicle),
-        key['date']: when.isoformat() if hasattr(when, 'isoformat') else str(when),
-        key['origin']: origin,
-        key['destination']: destination,
-        key['distance']: int(distance),
-    }
-    if passengers not in (None, ''):
-        ours[key['passengers']] = int(passengers)
-    if description:
-        ours[key['description']] = description
-    # 폼이 '저장에 필요하다'고 한 칸은 폼의 값을 그대로 쓴다. 하나라도 값을
-    # 만들지 못하면 반쯤 만든 경비를 남기지 않도록 여기서 멈춘다.
+    fields = form['fields']
     missing = []
-    for one in fields:
-        key = one.get('id')
-        if not key or key in ours or not one.get('requiredForSave'):
-            continue
-        got = _field_value(one)
-        if got is None:
-            missing.append(f"{key}({one.get('label') or ''})")
-        else:
-            ours[key] = got
-    if missing:
-        raise NotSent('새 경비 폼의 필수 칸을 채우지 못했습니다: ' + ', '.join(missing[:6]))
 
-    args = {'reportId': report_id, 'userId': user_id, 'contextRole': role, 'fields': ours}
-    _write(page.context, *MILEAGE_SAVE, args, dry=True)
-    data = _write(page.context, *MILEAGE_SAVE, args, dry=False)
-    made = data.get(MILEAGE_SAVE_RESULT)
-    if not isinstance(made, dict) or not made.get('id'):
-        raise MaybeSent(f'생성 응답에 {MILEAGE_SAVE_RESULT}.id 가 없습니다')
+    def need(field_id):
+        one = _form_field(fields, field_id)
+        if one is None:
+            missing.append(field_id)
+        return one
+
+    # --- 차량 -----------------------------------------------------------
+    car_field = need(VEHICLE_FIELD)
+    if car_field is None:
+        raise NotSent(f'폼에 {VEHICLE_FIELD} 칸이 없습니다')
+    vehicle_option = list_choice(fields, VEHICLE_FIELD, vehicle)  # 보낼 때는 폼이 준 그대로
+    vehicle_id = str(vehicle_option)
+    cars = [c for c in car_details(form.get('cars')) if str(c.get('CarKey')) == vehicle_id]
+    if len(cars) != 1:
+        raise NotSent(f'차량 설정(backendMileageConfigs)에서 고른 차량을 하나로 찾지 못했습니다 ({len(cars)}개)')
+    odometer = cars[0].get('DistanceToDate')
+    if not _is_int(odometer):
+        raise NotSent('고른 차량의 누적 거리(DistanceToDate)가 정수가 아닙니다')
+    shown = _form_field(fields, 'distanceToDate')
+    shown_value = _value(shown).get('integerValue')
+    if _list_id(car_field) == vehicle_id and _is_int(shown_value) and shown_value != odometer:
+        raise NotSent('폼의 누적 거리와 차량 설정의 누적 거리가 다릅니다')
+
+    # --- 우리 값 ---------------------------------------------------------
+    if passengers in (None, ''):
+        raise NotSent('탑승자 수가 없습니다')
+    if rate in (None, ''):
+        raise NotSent('차량 요율이 없습니다')
+    km = _whole(distance, '거리')
+    if km <= 0:
+        raise NotSent('거리가 0 입니다')
+    people = _whole(passengers, '탑승자 수')
+    from decimal import Decimal, InvalidOperation
+    try:
+        amount = Decimal(str(km)) * Decimal(str(rate).strip())
+    except (InvalidOperation, ValueError):
+        raise NotSent(f'차량 요율을 숫자로 읽지 못했습니다: {rate!r}') from None
+    if not amount.is_finite() or amount <= 0 or amount != amount.to_integral_value():
+        raise NotSent(f'금액(거리 x 요율)이 양의 정수 원이 아닙니다: {amount}')
+    if not (origin or '').strip() or not (destination or '').strip():
+        raise NotSent('출발지·도착지가 없습니다')
+    day = when.isoformat() if hasattr(when, 'isoformat') else str(when or '')
+    if _iso_day(day) is None or len(day) != 10:
+        raise NotSent(f'거래 날짜가 ISO 날짜가 아닙니다: {day!r}')
+
+    # --- 폼 값 -----------------------------------------------------------
+    ours = {}
+    for field_id, key in LIST_DEFAULTS.items():
+        got = _list_id(need(field_id))
+        if got is None and field_id not in missing:
+            missing.append(field_id)
+        ours[key] = got
+    country = _value(_form_field(fields, 'ctryCode')).get('listValue') or {}
+    if country.get('code') not in (None, '') and str(country.get('code')) != ours.get('countryCode'):
+        raise NotSent('국가 칸의 id 와 code 가 달라 어느 것을 보낼지 모릅니다')
+
+    rate_field = need('exchangeRate')
+    rate_value = _value(rate_field)
+    operation, factor = rate_value.get('operation'), rate_value.get('value')
+    if rate_field is not None and (not operation or factor is None):
+        missing.append('exchangeRate')
+    elif rate_field is not None and (isinstance(factor, bool) or not isinstance(factor, (int, float)) or factor != 1):
+        raise NotSent(f'환율이 1 이 아닙니다: {factor!r} (원화 경비만 만듭니다)')
+
+    currency = _list_id(need('transactionCurrencyName'))
+    if currency is None and 'transactionCurrencyName' not in missing:
+        missing.append('transactionCurrencyName')
+    elif currency is not None and currency != 'KRW':
+        raise NotSent(f'경비 통화가 KRW 가 아닙니다: {currency}')
+
+    project = _list_id(need('custom13'))
+    if project is None and 'custom13' not in missing:
+        missing.append('custom13')
+    other = _form_field(fields, 'custom14')
+    if _list_id(other) is not None or any(
+            v not in (None, '') for k, v in _value(other).items() if k not in ('__typename', 'isValid')):
+        raise NotSent('custom14 칸에 값이 있습니다 - 화면이 보내는 모양을 아직 모릅니다')
+
+    if missing:
+        raise NotSent('새 경비 폼에서 값을 정하지 못했습니다: ' + ', '.join(missing[:8]))
+
+    flags = {key: _bool_of(_form_field(fields, field_id), field_id)
+             for field_id, key in BOOLEAN_DEFAULTS.items()}
+
+    sent = {
+        'expenseTypeId': type_id,
+        'transactionDate': day,
+        'countryCode': ours['countryCode'],
+        'startLocation': origin,
+        'endLocation': destination,
+        'taxRateLocation': ours['taxRateLocation'],
+        'paymentTypeId': ours['paymentTypeId'],
+        'exchangeRate': {'operation': operation, 'value': factor},
+        'isExpensePartOfTravelAllowance': flags['isExpensePartOfTravelAllowance'],
+        'receiptTypeId': ours['receiptTypeId'],
+        'comment': description or '',
+        'custom13': {'value': project},
+        'custom14': {'listItemId': None, 'value': None},
+        'isMarkedAsHigherRate': flags['isMarkedAsHigherRate'],
+        'routeId': None,
+        'vehicleId': vehicle_option,
+        'odometerStart': odometer,
+        'odometerEnd': None,
+        'personalDistance': 0,
+        'totalDistance': km,
+        'passengerCount': people,
+        **{k: v for k, v in flags.items()
+           if k not in ('isExpensePartOfTravelAllowance', 'isMarkedAsHigherRate')},
+        'transactionAmount': {'value': int(amount), 'currencyCode': currency},
+        'receiptImageId': None,
+    }
+    if set(sent) != MILEAGE_FIELD_KEYS:
+        raise NotSent('보낼 입력 키가 화면 저장 요청과 다릅니다: '
+                      + ', '.join(sorted(set(sent) ^ MILEAGE_FIELD_KEYS)))
+    plan = {'date': day, 'origin': origin, 'destination': destination, 'vehicle': vehicle_id,
+            'distance': km, 'passengers': people, 'amount': int(amount)}
+    return sent, plan
+
+
+def _readback(page, expense_id: str, report_id: str, user_id: str, role: str) -> dict:
+    """만든 경비를 화면 문서로 다시 읽는다. 읽은 값만 담는다 - 못 읽은 것은 None."""
+    from .concur_entry_document import DOCUMENT
+    variables = dict(lodging_variables(expense_id, report_id, user_id, role), shouldFetchExpenseForm=True)
+    data = call(page.context, 'GetExistingExpenseEntry', DOCUMENT, variables)
+    form = data.get('existingExpenseForm') or {}
+    if str(form.get('expenseId') or expense_id) != expense_id:
+        raise GraphQLError('다시 읽은 경비 ID가 다릅니다')
+    fields = [f for f in ((form.get('mainForm') or {}).get('fields') or []) if isinstance(f, dict)]
+    by_id = {f.get('id'): f for f in fields}
+
+    def get(field_id, key):
+        return _value(by_id.get(field_id)).get(key)
+    entry = ((data.get('employee') or {}).get('expenseReport') or {}).get('entry') or {}
+    money = _value(by_id.get('transactionAmount')).get('amountValue') or entry.get('transactionAmount') or {}
+    amount, _ = _as_amount(money)
+    day = _iso_day(get('transactionDate', 'dateValue') or entry.get('transactionDate'))
+    return {'date': day.isoformat() if day else None,
+            'origin': get('fromLocation', 'stringValue'),
+            'destination': get('toLocation', 'stringValue'),
+            'vehicle': _list_id(by_id.get(VEHICLE_FIELD)),
+            'distance': get('totalDistance', 'integerValue'),
+            'passengers': get('passengerCount', 'integerValue'),
+            'amount': amount}
+
+
+# 서버가 문서·변수를 실행 전에 거절했다는 표시(Apollo 계열). 이때는 mutation 이 실행되지 않는다.
+VALIDATION_CODES = frozenset({'GRAPHQL_VALIDATION_FAILED', 'GRAPHQL_PARSE_FAILED', 'BAD_USER_INPUT'})
+VALIDATION_MESSAGES = ('got invalid value', 'Syntax Error', 'Cannot query field', 'Unknown argument',
+                       'Unknown type', 'was not provided', 'is never used', 'is not defined by operation')
+
+
+def _validation_error(error) -> bool:
+    if not isinstance(error, dict):
+        return False
+    code = str(((error.get('extensions') or {}) if isinstance(error.get('extensions'), dict) else {})
+               .get('code') or '')
+    if code in VALIDATION_CODES:
+        return True
+    message = str(error.get('message') or '')
+    return any(m in message for m in VALIDATION_MESSAGES)
+
+
+def is_validation_refusal(exc: MaybeSent) -> bool:
+    """저장 호출의 실패가 '실행 전 검증 거절' 인가. **확실할 때만** True.
+
+    - HTTP 400 이고 본문에 createExpense id 가 없다 (본문을 못 읽어도 400 이면 실행 전 거절이다)
+    - 또는 errors 가 있고, data(또는 data.createExpense)가 비었고, 오류가 **전부** 검증·파싱 오류다
+    타임아웃·네트워크·5xx·id 가 온 응답·애매한 오류는 False(MaybeSent 그대로)다.
+    """
+    body = exc.body if isinstance(exc.body, dict) else {}
+    data = body.get('data')
+    made = data.get('createExpense') if isinstance(data, dict) else None
+    if isinstance(made, dict) and made.get('id'):
+        return False
+    status = exc.status
+    if status == 400:
+        return True
+    if status is None or not (200 <= status < 300):
+        return False
+    errors = body.get('errors')
+    return isinstance(errors, list) and bool(errors) and all(_validation_error(e) for e in errors)
+
+
+def _entry_ids(page, report_id: str, user_id: str, role: str) -> frozenset:
+    return frozenset(e.expense_id for e in entries(page.context, report_id, user_id, role))
+
+
+def _judge_refusal(page, exc: MaybeSent, before: frozenset, report_id: str,
+                   user_id: str, role: str) -> GraphQLError:
+    """저장 실패를 NotSent(화면으로 가도 됨) 또는 MaybeSent(멈춤)로 가른다.
+
+    검증 거절로 보여도 경비 목록을 다시 읽어 저장 전과 **똑같을 때만** NotSent 다.
+    """
+    if not is_validation_refusal(exc):
+        return exc
+    try:
+        forget(report_id)
+        after = _entry_ids(page, report_id, user_id, role)
+    except GraphQLError as again:
+        return MaybeSent(f'{exc} (검증 거절로 보이지만 경비 목록을 다시 읽지 못했습니다: {again})')
+    if after != before:
+        return MaybeSent(f'{exc} (검증 거절로 보이지만 경비 목록이 {len(before)}건 -> {len(after)}건으로 바뀌었습니다)')
+    return NotSent(f'저장 문서·변수를 Concur 가 실행 전에 거절했습니다 - 경비 목록 변화 없음 ({exc})')
+
+
+LABELS = {'date': '날짜', 'origin': '출발지', 'destination': '도착지', 'vehicle': '차량',
+          'distance': '거리', 'passengers': '탑승자 수', 'amount': '금액'}
+
+
+def create_mileage(page, type_name, vehicle: str, when, origin: str,
+                   destination: str, distance, passengers=None,
+                   description: str = '', rate=None) -> Saved:
+    """마일리지 경비를 화면과 같은 호출로 만든다.
+
+    - 보내기 전의 실패는 전부 NotSent 다(아무것도 안 만들었다 -> 화면 경로가 이어받는다).
+    - 보낸 뒤의 실패는 MaybeSent, 만들었는데 다시 읽은 값이 계획과 다르면 MileageMismatch 다.
+      둘 다 화면으로 또 만들면 경비가 둘이 된다.
+    금액은 거리 x 행의 차량 요율(`mileage.RATES`)이다. 다시 읽은 금액이 다르면 멈춘다 - Concur 가 다른
+    요율을 적용했다는 뜻이다.
+    """
+    try:
+        report_id, user_id, role = ids(page)
+        type_id = expense_type_id(page, type_name, report_id, user_id, role)
+        form = new_expense_form(page, type_id, report_id, user_id, role)
+        fields, plan = mileage_fields(
+            form, type_id=type_id, vehicle=vehicle, when=when, origin=origin,
+            destination=destination, distance=distance, passengers=passengers,
+            description=description, rate=rate)
+        pid = form['policy'].get('id')
+        if not pid:
+            raise NotSent('새 경비 폼에 정책 ID가 없습니다')
+        args = {'attendees': None, 'contextRole': role,
+                'expenseListDetailFormId': form['policy'].get('expenseListDetailFormId'),
+                'expenseTypeId': type_id, 'fields': fields, 'policyId': pid,
+                'reportId': report_id, 'shouldIncludeRpeKey': False, 'showAttendeeField': False,
+                'taxFields': None, 'userId': user_id}
+    except NotSent:
+        raise
+    except Exception as exc:
+        # 아직 아무것도 보내지 않았다. 무엇이 터졌든 화면 경로로 넘어가도 안전하다.
+        raise NotSent(f'마일리지 값을 준비하지 못했습니다: {type(exc).__name__}: {exc}') from exc
+
+    try:
+        before = _entry_ids(page, report_id, user_id, role)
+    except GraphQLError as exc:
+        # 보낸 뒤 '검증 거절' 을 확인할 기준이 없으면 그 판정을 못 한다. 아직 안 보냈으니 화면으로 간다.
+        raise NotSent(f'저장 전에 경비 목록을 읽지 못했습니다: {exc}') from exc
+    try:
+        data = _write(page.context, 'SaveNewExpenseEntry', MILEAGE_SAVE_DOCUMENT, args, verbatim=True, dry=False)
+    except MaybeSent as exc:
+        raise _judge_refusal(page, exc, before, report_id, user_id, role) from exc
+    try:
+        made = data.get('createExpense')
+        expense_id = str(made.get('id') or '') if isinstance(made, dict) else ''
+    except Exception as exc:
+        raise MaybeSent(f'생성 응답을 읽지 못했습니다: {exc}') from exc
+    if not expense_id:
+        raise MaybeSent('생성 응답에 createExpense.id 가 없습니다')
     forget(report_id)
-    result = _exceptions(made.get('entryExceptions'))
-    result.expense_id = made['id']
-    amount = ((made.get('entry') or {}).get('transactionAmount') or {}).get('value')
-    if not amount:
-        result.messages = result.messages + (
-            '금액이 계산되지 않았습니다 (거리·요율 설정을 확인해 주세요)',)
+    wrote(expense_id)
+
+    try:
+        result = _exceptions(made.get('entryExceptions'))
+        result.expense_id = expense_id
+        found = _readback(page, expense_id, report_id, user_id, role)
+    except Exception as exc:
+        raise MileageMismatch(f'{HOLD_MESSAGE} (경비 {expense_id}: 다시 읽지 못했습니다 - {exc})',
+                              expense_id) from exc
+    wrong = [f'{LABELS[k]} 계획 {plan[k]!r} / Concur {found.get(k)!r}'
+             for k in plan if found.get(k) != plan[k]]
+    if wrong:
+        raise MileageMismatch(f'{HOLD_MESSAGE} (경비 {expense_id}: ' + '; '.join(wrong) + ')', expense_id)
     return result
 
 
