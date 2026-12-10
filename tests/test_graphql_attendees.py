@@ -22,9 +22,9 @@ def person(key, first, last, mail, version=3, code='EMPL'):
             'emailAddress': mail}
 
 
-OH = person('K1', 'Kyungsik', 'Oh', 'kyungsik.oh@siemens.com')
-HONG = person('K2', 'Gildong', 'Hong', 'hong.gildong@siemens.com')
-OTHER_OH = person('K3', 'Kyungsoo', 'Oh', 'kyungsoo.oh@siemens.com')
+OH = person('K1', 'Kyungsik', 'Oh', 'kyungsik.oh@example.com')
+HONG = person('K2', 'Gildong', 'Hong', 'hong.gildong@example.com')
+OTHER_OH = person('K3', 'Kyungsoo', 'Oh', 'kyungsoo.oh@example.com')
 
 
 # --- 고르기 ----------------------------------------------------------------
@@ -32,7 +32,7 @@ OTHER_OH = person('K3', 'Kyungsoo', 'Oh', 'kyungsoo.oh@siemens.com')
 def test_메일_주소로_정확히_고른다():
     """'kyungsik.oh' 가 'Oh Kyungsik' 과 토막 대조로는 안 맞던 자리다."""
     assert gq.pick_attendee('kyungsik.oh', [OH, HONG, OTHER_OH]) is OH
-    assert gq.pick_attendee('kyungsik.oh@siemens.com', [OH, HONG]) is OH
+    assert gq.pick_attendee('kyungsik.oh@example.com', [OH, HONG]) is OH
 
 
 def test_도메인이_달라도_계정_이름으로_맞춘다():
@@ -159,7 +159,7 @@ def driver(monkeypatch, found_for, amount=17000):
 def test_둘_다_고르면_둘을_보낸다(monkeypatch):
     d, row, sent, Plan = driver(monkeypatch, {'kyungsik.oh': [OH], 'hong.gildong': [HONG]})
     plan = Plan(row=row, type_code=None, type_label='식음료',
-                attendee='kyungsik.oh@siemens.com, hong.gildong@siemens.com')
+                attendee='kyungsik.oh@example.com, hong.gildong@example.com')
     assert d._attendees_by_api(plan) == '참석자 2명'
     chosen, amounts = sent[0]
     assert [a['atnKey'] for a in chosen] == ['K1', 'K2']
@@ -189,7 +189,7 @@ def test_같은_사람을_두_번_적어도_한_번만(monkeypatch):
     d, row, sent, Plan = driver(monkeypatch,
                                 {'kyungsik.oh': [OH], 'Oh Kyungsik': [OH]})
     plan = Plan(row=row, type_code=None, type_label='식음료',
-                attendee='kyungsik.oh@siemens.com, Oh Kyungsik')
+                attendee='kyungsik.oh@example.com, Oh Kyungsik')
     assert d._attendees_by_api(plan) == '참석자 1명'
     assert len(sent[0][0]) == 1
 

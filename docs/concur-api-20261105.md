@@ -107,7 +107,7 @@ firstName, lastName, mi, preferredName, emailAddress,
 company, title, suffix, isFavorite, versionNumber
 ```
 
-- **`emailAddress` 가 필드로 온다.** 지금은 `kyungsik.oh@siemens.com` 에서 도메인을
+- **`emailAddress` 가 필드로 온다.** 지금은 `kyungsik.oh@example.com` 에서 도메인을
   떼고 화면 이름과 토막 대조(`name_matches`)를 하는데, 여기서는 메일 주소로 정확히
   대조할 수 있다. 토막 대조가 필요 없어진다.
 - `isFavorite` — `attendee_favorites.json` 이 흉내내던 것이 원래 있다.

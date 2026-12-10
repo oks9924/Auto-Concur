@@ -1022,11 +1022,11 @@ def _fill_room_rates(page, amounts: list[int]) -> str:
 
 
 def strip_domain(name: str) -> str:
-    """'kyungsik.oh@siemens.com' -> 'kyungsik.oh'.
+    """'kyungsik.oh@example.com' -> 'kyungsik.oh'.
 
     사람은 주소록에서 복사한 메일 주소를 그대로 붙여넣는다. 그런데 Concur
     검색은 계정 이름으로 하고, 이름 대조도 검색어를 토막 내서 본다 -
-    'siemens' 와 'com' 이 섞이면 'Oh Kyungsik' 과 안 맞는다.
+    'example' 와 'com' 이 섞이면 'Oh Kyungsik' 과 안 맞는다.
 
     @ 앞이 비어 있으면 그대로 둔다. 조용히 빈 값으로 만들면 참석자가 통째로
     사라지는데, 그건 전에 한 번 실제로 낸 사고다.
