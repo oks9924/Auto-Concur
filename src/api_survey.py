@@ -260,8 +260,49 @@ INNER_INPUT_JS = "() => {" + PANEL_FN + """
 # 치기 직전의 마지막 확인: 초점이 확인된 창 안의, 칠 수 있는, 엉뚱한 라벨이 아닌 입력창에 있는가.
 FOCUS_OK_JS = "() => {" + PANEL_FN + """
   const p = panel(), a = document.activeElement;
-  return !!p && typable(a) && p.contains(a) && !BAD.test(hint(a)) && !isForm(p);
+  const pop = document.querySelector('[data-auto-attendee-popover="1"]');
+  const inside = !!p && (p.contains(a) || (!!pop && visible(pop) && !isForm(pop) && pop.contains(a)));
+  return inside && typable(a) && !BAD.test(hint(a)) && !a.matches(FORM) && !isForm(p);
 }"""
+
+# 2026-12-10 다섯 번째 실측: 참석자 창의 검색은 DIV 콤보박스('이름 또는 기업 이메일로 검색')이고, 누르면
+# 입력창이 창 안이 아니라 **새로 뜬 다른 창(제목·훅 없는 팝오버)** 안에 생긴다. 그 팝오버가 우리가 누른
+# 콤보박스의 것이라고 확인될 때만 그 입력창을 받는다.
+#   반드시: 누른 뒤에 생긴 것이고, 경비 상세 폼의 칸을 품지 않고, 다른 종류의 제목 있는 창이 아닐 것
+#   그리고 다음 중 하나: 콤보박스의 aria-controls/aria-owns 가 그 안을 가리킨다 / 누른 직후 초점이 그 안의
+#   입력창으로 갔다 / 목록(listbox·menu)을 품은 그릇이고 입력창에 aria-autocomplete 가 있다
+POPOVER = '[role="dialog"], [role="listbox"], [role="menu"], [role="tooltip"], [class*="popper"], [class*="popover"], [data-nuiexp^="popper"]'
+MARK_BEFORE_COMBO_JS = "(sel) => {" + PANEL_FN + """
+  document.querySelectorAll(POPOVER_SEL).forEach(e => e.setAttribute('data-auto-old', '1'));
+  document.querySelectorAll('[data-auto-combo]').forEach(e => e.removeAttribute('data-auto-combo'));
+  const combo = document.querySelector(sel);
+  if (combo) combo.setAttribute('data-auto-combo', '1');
+  return !!combo;
+}""".replace('POPOVER_SEL', repr(POPOVER))
+POPOVER_INPUT_JS = "() => {" + PANEL_FN + """
+  const p = panel(), combo = document.querySelector('[data-auto-combo="1"]');
+  if (!p || !combo || !p.contains(combo)) return null;
+  const ids = ((combo.getAttribute('aria-controls') || '') + ' ' + (combo.getAttribute('aria-owns') || ''))
+    .split(/\\s+/).filter(Boolean).map(id => document.getElementById(id)).filter(Boolean);
+  const a = document.activeElement;
+  for (const x of [...document.querySelectorAll('input')].filter(typable)) {
+    if (p.contains(x) || x.matches(FORM) || BAD.test(hint(x))) continue;
+    const box = x.closest(POPOVER_SEL);
+    if (!box || !visible(box) || box.hasAttribute('data-auto-old') || isForm(box) || box.contains(p)) continue;
+    const title = titleOf(box);
+    if (title && !ATT.test(title) && !NAME.test(title)) continue;      // 다른 종류의 제목 있는 창
+    let signal = null;
+    if (ids.some(el => el === box || box.contains(el) || el.contains(x))) signal = 'aria-controls/owns 가 가리킴';
+    else if (a === x) signal = '누른 뒤 초점이 그 입력창으로 감';
+    else if (x.getAttribute('aria-autocomplete') && (/listbox|menu/.test(box.getAttribute('role') || '')
+             || box.querySelector('[role="listbox"], [role="menu"], [role="option"]'))) signal = '목록 그릇의 자동완성 입력창';
+    if (!signal) continue;
+    document.querySelectorAll('[data-auto-attendee-popover]').forEach(e => e.removeAttribute('data-auto-attendee-popover'));
+    box.setAttribute('data-auto-attendee-popover', '1');
+    return {selector: '[data-auto-attendee-popover="1"] ' + mark(x), signal};
+  }
+  return null;
+}""".replace('POPOVER_SEL', repr(POPOVER))
 
 # 주소로 참석자 창이 안 열릴 때 경비 상세에서 누를 것. n 번째 후보.
 # **참석자라고 말하는 것만** 누른다: 폼의 참석자 칸 자체(id attendees, 라벨이 정확히 Attendees/참석자),
@@ -470,18 +511,33 @@ PREP_STEPS = (
 # 숙박: 목록 질의는 명세 자식 행을 주지 않는다(실측: 2박·2줄로 나눈 Hotel 이 children 0).
 # 화면은 GetExistingExpenseEntry 의 entry.itemizations 와 travel 로 읽는다. 선택 모양은 추정이라
 # 하나씩 시험하고, 화면이 보낸 그 문서를 잡았으면 그것도 다시 보낸다.
-ENTRY_PROBE = '''query SurveyExpenseEntry($expenseIdAsID: ID!, $reportIdAsID: ID!, $userIdAsID: ID!, $contextRole: ContextRoleType!) {
-  existingExpenseForm(
-    dataContext: {expenseId: $expenseIdAsID, reportId: $reportIdAsID}
-    userContext: {userId: $userIdAsID, contextType: $contextRole}
-  ) { expenseId %s }
+# 다섯 번째 실측: 자식 행과 날짜는 폼이 아니라 employee.expenseReport.entry 아래에 있었다(우리가 폼 아래에
+# 넣어 본 선택 셋은 모두 400). 화면의 GetExistingExpenseEntry 문서(실측, 12976자)에서 그 부분만 남긴
+# 질의로 읽는다. 변수도 폼 쪽(ID!)과 달리 String! 이다. (실제 경로의 숙박 확인은 따로 작업한다.)
+ENTRY_LODGING = '''query GetExistingExpenseEntry($expenseId: String!, $reportId: String!, $userId: String!, $contextRole: ContextRoleType!) {
+  employee(userId: $userId, contextRole: $contextRole) {
+    expenseReport(reportId: $reportId) {
+      reportId
+      entry(expenseId: $expenseId) {
+        travel { hotelCheckinDate hotelCheckoutDate }
+        itemizations {
+          id
+          transactionDate
+          attendeeCount
+          transactionAmount { value currencyCode }
+          expenseType { id code name }
+        }
+      }
+    }
+  }
 }'''
-LODGING_PROBES = {
-    'entry.itemizations': 'entry { itemizations { id transactionDate attendeeCount '
-                          'transactionAmount { value currencyCode } expenseType { id code name } } }',
-    'entry.travel': 'entry { travel { hotelCheckinDate hotelCheckoutDate } }',
-    'travel': 'travel { hotelCheckinDate hotelCheckoutDate }',
-}
+
+# 화면은 참석자 유형을 {forEmpKey: empKey} 로, x-nui 헤더 없이 묻는다(다섯 번째 실측). empKey 는
+# GetExpenseProviderData 문서의 인자 없는 최상위 필드다. 조사는 그 방식도 시험해 본다.
+EMP_KEY = '''query GetExpenseProviderData {
+  empKey
+}'''
+LEGACY_HEADERS_NO_NUI = {k: v for k, v in gq.LEGACY_HEADERS.items() if k != 'x-nui'}
 HOTEL_RE = re.compile(r'hotel|lodg|숙박', re.I)
 
 
@@ -502,6 +558,25 @@ def _find_any(value, key: str, depth: int = 0):
             if hit is not None:
                 return hit
     return None
+
+
+def describe_arg(value, known: dict) -> dict:
+    """자리로 넘기는 인자 하나: 형, 길이, 아는 ID 와 같은가. 3글자 이하의 코드(Y/N/숫자)는 그대로 남긴다."""
+    if value is None or isinstance(value, bool):
+        return {'type': 'null' if value is None else 'bool', 'literal': value}
+    if isinstance(value, (list, dict)):
+        return {'type': type(value).__name__, 'shape': shape(value, known)}
+    text = str(value)
+    out = {'type': 'int' if isinstance(value, int) else 'float' if isinstance(value, float) else 'str',
+           'length': len(text)}
+    same = sorted(name for name, k in known.items() if k not in (None, '') and str(k) == text)
+    if same:
+        out['relation'] = '=' + '|'.join(same)
+    elif len(text) <= 3 and re.fullmatch(r'[A-Za-z0-9_-]*', text):
+        out['literal'] = value
+    else:
+        out['kind'] = shape(value)
+    return out
 
 
 def describe_attendees_value(field: dict, count) -> dict:
@@ -852,6 +927,16 @@ class Survey:
                 picked, rule = e, f'{label} + 폼에 참석자 칸 있음'
         return picked, rule, dict(self.type_fields)
 
+    @staticmethod
+    def _equals_split(kids: list[dict], parent: dict, nights):
+        """자식 행 금액이 프로그램의 1박 요금 배분(nightly_split)과 같은가(순서 무시)."""
+        from .sheet import nightly_split
+        amount = (parent.get('transactionAmount') or {}).get('value')
+        if not nights or not isinstance(amount, int) or isinstance(amount, bool):
+            return None
+        got = [(k.get('transactionAmount') or {}).get('value') for k in kids]
+        return sorted(got, key=str) == sorted(nightly_split(amount, nights), key=str)
+
     def lodging(self):
         """숙박 경비의 명세 자식 행과 날짜를 상세 질의로 읽는다. 박 수·합계와 맞는지만 남긴다."""
         tops = [e for e in self.entries if not e.get('parentExpenseId')]
@@ -866,12 +951,13 @@ class Survey:
             row = {'type': self._type_key(e), 'list_hasItemizations': (e.get('meta') or {}).get('hasItemizations'),
                    'probes': {}}
             answers = []
-            for name, part in LODGING_PROBES.items():
-                try:
-                    answers.append(gq.call(self.page.context, 'SurveyExpenseEntry', ENTRY_PROBE % part, self._form_args(e)))
-                    row['probes'][name] = 'ok'
-                except gq.GraphQLError as exc:
-                    row['probes'][name] = 'error: ' + _clean_error(exc)
+            try:
+                answers.append(gq.call(self.page.context, 'GetExistingExpenseEntry', ENTRY_LODGING, {
+                    'expenseId': e.get('expenseId'), 'reportId': self.vars['reportId'],
+                    'userId': self.vars['userId'], 'contextRole': self.vars['contextRole']}))
+                row['probes']['화면 문서의 부분(entry.travel·itemizations)'] = 'ok'
+            except gq.GraphQLError as exc:
+                row['probes']['화면 문서의 부분(entry.travel·itemizations)'] = 'error: ' + _clean_error(exc)
             sent = self.page_reads.get('GetExistingExpenseEntry')
             if sent:  # 화면이 보낸 문서를 이 경비의 ID 로 다시 보낸다(읽기 질의)
                 variables = {k: (e.get('expenseId') if isinstance(v, str) and 'expenseid' in k.casefold() else v)
@@ -900,6 +986,7 @@ class Survey:
                 row.update(itemizations=len(kids), item_shape=shape(kids[0], self.known) if kids else None,
                            children_equal_nights=None if nights is None else len(kids) == nights,
                            children_sum_equals_parent=total == (e.get('transactionAmount') or {}).get('value'),
+                           children_equal_nightly_split=self._equals_split(kids, e, nights),
                            child_types=sorted({str((k.get('expenseType') or {}).get('name')) for k in kids}))
             fields = self.entry_form(e)
             if isinstance(fields, list):
@@ -935,12 +1022,23 @@ class Survey:
         plain = {'content-type': 'application/json'}
         shapes = [('forEmpKey=userId', {'forEmpKey': self.vars['userId']}), ('data 비움', {}),
                   ('forEmpKey=null', {'forEmpKey': None})]
-        for header_name, headers in (('스위치 헤더 있음', gq.LEGACY_HEADERS), ('스위치 헤더 없음', plain)):
+        try:  # 화면은 forEmpKey 에 empKey 를 넣고 x-nui 없이 부른다(다섯 번째 실측)
+            own = gq.call(self.page.context, 'GetExpenseProviderData', EMP_KEY, {}).get('empKey')
+            result['empKey'] = shape(own, self.known)
+        except gq.GraphQLError as exc:
+            own, result['empKey'] = None, 'error: ' + _clean_error(exc)
+        own = own if isinstance(own, str) and own else None
+        if own:
+            self.known['empKey'] = own
+            shapes.insert(0, ('forEmpKey=empKey', {'forEmpKey': own}))
+        for header_name, headers in (('x-nui 없이(화면 방식)', LEGACY_HEADERS_NO_NUI),
+                                     ('스위치 헤더 있음', gq.LEGACY_HEADERS), ('스위치 헤더 없음', plain)):
             for label, data in shapes:
                 key = f'{header_name} · {label}'
                 try:
                     body = self._legacy('Attendee', 'GetAttendeeTypes', data, headers)
-                    records = ((body.get('attendee_GetAttendeeTypes') or {}).get('records'))
+                    found = body.get('attendee_GetAttendeeTypes') or body.get('Attendee_GetAttendeeTypes') or {}
+                    records = found.get('records') if isinstance(found, dict) else None
                     result[key] = {'records': len(records) if isinstance(records, list) else shape(records),
                                    'top_keys': [k for k in body if not k.startswith('(')][:10],
                                    'strict_json': '(엄격한 JSON 아님)' not in body}
@@ -1027,14 +1125,24 @@ class Survey:
             return None, info
         info.update(route=route, panel=target.get('panel'), title=target.get('title'))
         selector, how = target['selector'], str(target.get('how'))
+        if not target.get('input'):
+            self._js(MARK_BEFORE_COMBO_JS, selector)  # 지금 떠 있는 것들을 표시한다. 누른 뒤 생긴 것만 팝오버로 본다
         self.page.click(selector)  # 실제 마우스로 누른다. JS click 은 React 가 안 듣는다
         if not target.get('input'):
-            selector = self._until(10, lambda: self._js(INNER_INPUT_JS))
-            if not selector:
-                info.update(how=how, reason='콤보박스를 눌렀지만 참석자 창 안에 입력창이 나오지 않았습니다',
+            def inner():
+                inside = self._js(INNER_INPUT_JS)
+                return {'selector': inside} if inside else self._js(POPOVER_INPUT_JS)
+            found = self._until(10, inner)
+            if not found:
+                info.update(how=how, reason='콤보박스를 눌렀지만 참석자 창 안에도, 그 콤보박스의 팝오버에도 입력창이 없습니다',
                             screen=self._js(SCREEN_DUMP_JS))
                 return None, info
-            how += ' → 누른 뒤 나온 입력창'
+            selector = found['selector']
+            if found.get('signal'):
+                how += ' → 그 콤보박스의 팝오버 입력창'
+                info['popover_signal'] = found['signal']
+            else:
+                how += ' → 누른 뒤 나온 입력창'
             self.page.click(selector)
         if not self._js(FOCUS_OK_JS):
             info.update(how=how, reason='초점이 참석자 창 안의 입력창에 있지 않습니다',
@@ -1070,8 +1178,9 @@ class Survey:
             if changed:
                 out['changed_fields'] = sorted(set(changed))[:20]
             if getattr(self, 'typed', False):
-                self.page.keyboard.press('Escape')
-                self.pause(400)
+                for _ in range(2):  # 팝오버를 닫고, 한 번 더 눌러 창을 닫는다. 아무것도 고르지 않는다
+                    self.page.keyboard.press('Escape')
+                    self.pause(400)
             out['unsaved_prompt'] = bool(self._js(UNSAVED_JS))
         except Exception as exc:
             out['error'] = type(exc).__name__
@@ -1141,6 +1250,7 @@ class Survey:
         """
         box = None
         self.typed, self.form_before = False, None
+        self.current_expense = expense
         self.start_capture()
         try:
             self.page.goto(ar.expense_url(self.report_url, expense['expenseId']) + '?modal=attendees&context=entry',
@@ -1174,6 +1284,11 @@ class Survey:
         for _, body in bodies:
             _strings(body, '', sources)
         term = self.known.get('searchTerm')
+        # 응답에서 나온 키들을 '아는 ID'에 더한다 - 다른 호출의 인자가 이 중 무엇과 같은지 가리려고
+        for key in ('rptKey', 'rpeKey', 'crnKey', 'empKey'):
+            found = next((x for x in (_find_any(b, key) for _, b in bodies) if isinstance(x, (str, int))), None)
+            if found not in (None, ''):
+                self.known.setdefault(key, found)
         rows, documents = [], {}
         for c in captured:
             headers = c['headers']
@@ -1189,6 +1304,8 @@ class Survey:
                     row['header_names'] = sorted(h for h in headers if not h.startswith(':'))[:40]
                     data = payload.get('data')
                     row['data'] = shape(data, self.known)
+                    if isinstance(data, list):  # 자리로 넘기는 인자: 자리마다 무엇인지
+                        row['args'] = [describe_arg(v, self.known) for v in data[:60]]
                     if isinstance(data, dict):
                         row['data_sources'] = {k: sources.get(str(v), '모름') for k, v in data.items()
                                                if isinstance(v, (str, int)) and len(str(v)) >= 8}
@@ -1224,10 +1341,48 @@ class Survey:
 
         def named(phase):
             return sorted({str(r['call']) for r in rows if r['phase'] == phase and r['mentions_attendee']})
-        return {'calls': rows, 'documents': documents, 'attendee_calls_on_open': named('open'),
+        return {'calls': rows, 'documents': documents, 'type_key_relations': self._type_key_relations(captured, bodies),
+                'attendee_calls_on_open': named('open'),
                 'attendee_calls_after_route': named('route'),
                 'calls_after_typing': sorted({str(r['call']) for r in rows if r['phase'] == 'search'}),
                 'calls_after_save': sorted({str(r['call']) for r in rows if r['phase'] == 'save'})}
+
+    def _type_key_relations(self, captured: list[dict], bodies: list):
+        """화면이 최근 참석자(GetMRUAttendees)에 넘긴 유형 키가 어디서 오는가.
+
+        GetAttendeeTypes 의 키 전부인가, 이 경비유형의 unallowAtnTypeKeys 를 뺀 것인가, defaultAtnTypeKey 인가.
+        유형 키는 설정값(작은 정수)이라 그대로 남긴다.
+        """
+        def keys_of(value):
+            return sorted({k for k in (value or []) if isinstance(k, int) and not isinstance(k, bool)})
+        sent = None
+        for c in captured:
+            for payload in (c['payload'] if isinstance(c['payload'], list) else [c['payload']]):
+                variables = payload.get('variables') if isinstance(payload, dict) else None
+                if isinstance(variables, dict) and isinstance(variables.get('includeAtnTypeKeys'), list):
+                    sent = keys_of(variables['includeAtnTypeKeys'])
+        if sent is None:
+            return None
+        out = {'includeAtnTypeKeys': sent}
+        answers = [x for x in (_find_any(b, 'attendee_GetAttendeeTypes') for _, b in bodies) if isinstance(x, dict)]
+        types = max((keys_of([r.get('atnTypeKey') for r in (a.get('records') or []) if isinstance(r, dict)])
+                     for a in answers), key=len, default=[])  # 여러 번 불렀으면 가장 많이 받은 것
+        if types:
+            out.update(GetAttendeeTypes_keys=types, sent_is_subset_of_types=set(sent) <= set(types),
+                       sent_equals_types=sent == types)
+        kind = (getattr(self, 'current_expense', None) or {}).get('expenseType') or {}
+        wanted = {str(v) for v in (kind.get('id'), kind.get('code'), kind.get('name')) if v}
+        policies = next((x for x in (_find_any(b, 'policyExpenseTypes') for _, b in bodies) if isinstance(x, list)), [])
+        mine = [t for t in policies if isinstance(t, dict) and wanted & {str(v) for v in t.values() if isinstance(v, (str, int))}]
+        out['policy_types_matching_this_expense'] = len(mine)
+        if len(mine) == 1:
+            unallow, default = keys_of(mine[0].get('unallowAtnTypeKeys')), mine[0].get('defaultAtnTypeKey')
+            out.update(unallowAtnTypeKeys=unallow, defaultAtnTypeKey=default if isinstance(default, int) else shape(default),
+                       sent_excludes_unallowed=not (set(sent) & set(unallow)),
+                       sent_has_default=default in sent if isinstance(default, int) else None)
+            if types:
+                out['sent_equals_types_minus_unallowed'] = sent == sorted(set(types) - set(unallow))
+        return out
 
     @staticmethod
     def _keep_document(documents: dict, name, text: str) -> str:

@@ -212,6 +212,13 @@ class Concur:
 
     # --- API
     def call(self, ctx, name, query, variables):
+        if name == 'GetExistingExpenseEntry' and query == s.ENTRY_LODGING:
+            if self.itemizations is None:
+                raise gq.GraphQLError('GetExistingExpenseEntry 호출이 HTTP 400 를 받았습니다')
+            return {'employee': {'expenseReport': {'entry': {'itemizations': self.itemizations, 'travel': {
+                'hotelCheckinDate': '2026-11-20', 'hotelCheckoutDate': '2026-11-22'}}}}}
+        if name == 'GetExpenseProviderData':
+            return {'empKey': 'EMP0000000000001'}
         if name == 'GetExistingExpenseEntry':
             eid = variables['expenseIdAsID']
             fields = [
@@ -224,15 +231,6 @@ class Concur:
                                                              '; '.join(['Hong Gildong', 'Kim Chulsoo'][:count or 0])}})
             return {'existingExpenseForm': {'mainForm': {
                 'attendeesLinkAccessMode': self.link_mode(eid), 'fields': fields}}}
-        if name == 'SurveyExpenseEntry':
-            if 'itemizations' in query:
-                if self.itemizations is None:
-                    raise gq.GraphQLError('SurveyExpenseEntry 호출이 HTTP 400 를 받았습니다')
-                return {'existingExpenseForm': {'entry': {'itemizations': self.itemizations}}}
-            if query.count('travel') and 'entry { travel' not in query:
-                raise gq.GraphQLError('Cannot query field travel')
-            return {'existingExpenseForm': {'entry': {'travel': {
-                'hotelCheckinDate': '2026-11-20', 'hotelCheckoutDate': '2026-11-22'}}}}
         if name == 'GetAttendeesByPredictiveSearch':
             if query == gq.SEARCH_ATTENDEES and not self.our_search_works:
                 raise gq.GraphQLError(f'{name} 호출이 HTTP 400 를 받았습니다 — An error occurred {variables["searchTerms"]}')
@@ -297,7 +295,7 @@ def test_full_run_against_fake_concur(monkeypatch):
     assert box.pop('hooks_on_page') is None and box.pop('rows_shown') is None    # 가짜 화면에는 훅이 없다
     assert box == dict(FOUND, typed=True, search_request_seen=True)
     assert screen['leaving'] == {'form_changed': False, 'unsaved_prompt': False, 'browser_asked_on_leave': []}
-    assert page.keys == ['Escape']                            # 친 뒤에는 Escape 로 닫고 나온다
+    assert page.keys == ['Escape', 'Escape']                            # 친 뒤에는 Escape 로 닫고 나온다
     calls = {c['call']: c for c in screen['calls']}
     assert calls['Attendee.GetAttendeeTypes']['switch_headers']['camelcase'] == 'Y'      # 구형 라우터는 전과 같이
     search = calls['GetAttendeesByPredictiveSearch']
@@ -407,15 +405,16 @@ def test_lodging_children_are_read_from_the_entry_not_the_list(monkeypatch):
     out = run(page)
     assert out['entries']['itemized'][0]['children'] == 0                # 목록은 자식 행을 주지 않는다
     one = out['lodging']['hotels'][0]
-    assert one['probes'] == {'entry.itemizations': 'ok', 'entry.travel': 'ok', 'travel': 'error: Cannot query field travel'}
+    assert one['probes'] == {'화면 문서의 부분(entry.travel·itemizations)': 'ok'}
     assert one['itemizations'] == 2 and one['nights'] == 2 and one['children_equal_nights'] is True
-    assert one['children_sum_equals_parent'] is True and one['child_types'] == ['Room Rate']
+    assert one['children_sum_equals_parent'] is True and one['children_equal_nightly_split'] is True
+    assert one['child_types'] == ['Room Rate']
     assert one['dates'] == {'hotelCheckinDate': 'str:date-iso', 'hotelCheckoutDate': 'str:date-iso'}
     assert one['option_labels']['custom10'] == ['국내'] and one['configured_labels_missing_in_form']['custom10'] == ['해외']
     assert '100000' not in json.dumps(out) and '200000' not in json.dumps(out)
     page.itemizations = None                                             # 선택 모양이 틀려 거부되면 그렇다고 남긴다
     one = run(page)['lodging']['hotels'][0]
-    assert one['itemizations'] == '읽지 못함' and one['probes']['entry.itemizations'].startswith('error')
+    assert one['itemizations'] == '읽지 못함' and one['probes']['화면 문서의 부분(entry.travel·itemizations)'].startswith('error')
 
 
 # --- 2026-12-10 조사 결과에서 나온 것 ---------------------------------------------
@@ -462,6 +461,8 @@ def test_legacy_answer_without_fixjson_is_read_loosely(monkeypatch):
     types = run(page)['attendee_types']
     assert types['스위치 헤더 없음 · data 비움'] == {'records': 'null', 'top_keys': ['Attendee_GetAttendeeTypes'],
                                               'strict_json': False}
+    assert types['empKey'] == 'str:len9-32'                                # 값은 남기지 않는다
+    assert types['x-nui 없이(화면 방식) · forEmpKey=empKey']['records'] == 1   # 화면이 부르는 방식도 시험한다
     assert types['스위치 헤더 있음 · data 비움'] == {'records': 1, 'top_keys': ['attendee_GetAttendeeTypes'],
                                               'strict_json': True}
     assert s._loose_json('not json at all') is None
@@ -476,6 +477,48 @@ def test_search_request_is_recognised_by_the_typed_term_not_only_by_name(monkeyp
     assert calls['FindPeople']['is_search'] and calls['FindPeople']['variables'] == {'q': '=searchTerm'}
     assert out['attendee_screen_calls']['calls_after_typing'] == ['FindPeople']
     assert out['attendee_search_variants']['page_request_resent']['ok'] is True
+
+
+def test_positional_legacy_args_and_type_key_relations_are_recorded(monkeypatch):
+    """다섯 번째 실측: 창을 열 때 Attendee.GetAttendeesForProdCode(자리 인자 23개)로 이미 든 참석자를 읽는다.
+    자리마다 무엇인지(형·길이·아는 ID 와 같은가)와, 최근 참석자에 넘긴 유형 키가 어디서 오는지 남긴다."""
+    page = Concur(monkeypatch, [entry('M1', 'BMEAL', 'Business Meals', count=1)])
+    real = page.goto
+
+    def goto(url, **kw):
+        real(url, **kw)
+        if 'modal=attendees' not in url:
+            return
+        legacy = 'https://eu2.concursolutions.com' + gq.LEGACY_PATH
+        page.emit(gq.ENDPOINT, {'operationName': 'GetAttendeesMeta', 'query': 'query GetAttendeesMeta($expenseId: ID!) { meta(expenseId: $expenseId) { rpeKey crnKey } }',
+                                'variables': {'expenseId': 'M1'}}, {'data': {'meta': {'rpeKey': 'RPE0000000000001', 'crnKey': 87}}})
+        page.emit(gq.ENDPOINT, {'operationName': 'GetExpenseProviderData', 'query': 'query GetExpenseProviderData { empKey policyExpenseTypes { expKey unallowAtnTypeKeys defaultAtnTypeKey } }',
+                                'variables': {}}, {'data': {'empKey': 'EMP0000000000001', 'policyExpenseTypes': [
+                                    {'expKey': 'BMEAL', 'unallowAtnTypeKeys': [9], 'defaultAtnTypeKey': 3},
+                                    {'expKey': 'OTHER', 'unallowAtnTypeKeys': [], 'defaultAtnTypeKey': None}]}})
+        page.emit(legacy, {'action': 'Attendee', 'method': 'GetAttendeeTypes', 'data': {'forEmpKey': 'EMP0000000000001'}},
+                  {'attendee_GetAttendeeTypes': {'records': [{'atnTypeKey': 3}, {'atnTypeKey': 7}, {'atnTypeKey': 9}]}})
+        page.emit(gq.ENDPOINT, {'operationName': 'GetMRUAttendees', 'query': 'query GetMRUAttendees($includeAtnTypeKeys: [Int!]!) { mru(keys: $includeAtnTypeKeys) { atnKey } }',
+                                'variables': {'includeAtnTypeKeys': [3, 7], 'excludeKeys': []}}, {'data': {'mru': [PERSON]}})
+        page.emit(legacy, {'action': 'Attendee', 'method': 'GetAttendeesForProdCode',
+                           'data': ['RPE0000000000001', '', 'Y', 87, 'EMP0000000000001', 'gildong.hong@x.com', None]},
+                  {'attendee_GetAttendeesForProdCode': {'records': [PERSON]}})
+    page.goto = goto
+    out = run(page)
+    screen = out['attendee_screen_calls']
+    call = next(c for c in screen['calls'] if c['call'] == 'Attendee.GetAttendeesForProdCode')
+    assert call['args'] == [
+        {'type': 'str', 'length': 16, 'relation': '=rpeKey'}, {'type': 'str', 'length': 0, 'literal': ''},
+        {'type': 'str', 'length': 1, 'literal': 'Y'}, {'type': 'int', 'length': 2, 'relation': '=crnKey'},
+        {'type': 'str', 'length': 16, 'relation': '=empKey'}, {'type': 'str', 'length': 18, 'kind': 'str:email'},
+        {'type': 'null', 'literal': None}]
+    types = next(c for c in screen['calls'] if c['call'] == 'Attendee.GetAttendeeTypes' and c['data'] != {})
+    assert types['data'] == {'forEmpKey': '=empKey'}                       # userId 가 아니라 empKey 였다
+    assert screen['type_key_relations'] == {
+        'includeAtnTypeKeys': [3, 7], 'GetAttendeeTypes_keys': [3, 7, 9], 'sent_is_subset_of_types': True,
+        'sent_equals_types': False, 'policy_types_matching_this_expense': 1, 'unallowAtnTypeKeys': [9],
+        'defaultAtnTypeKey': 3, 'sent_excludes_unallowed': True, 'sent_has_default': True,
+        'sent_equals_types_minus_unallowed': True}
 
 
 # --- 시험 자료 (쓰기). START 를 받았을 때만 ---------------------------------------

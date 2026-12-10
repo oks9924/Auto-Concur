@@ -659,3 +659,49 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
     보내기 전의 실패를 받아 화면으로 돌린다 - 막히지는 않는다). 화면 경로는 차량을 `popper-carKey` 로
     고르므로 `carKey` 와 맞는다.
   - 해외 통화 경비는 여전히 없다.
+
+- **2026-12-10 다섯 번째 조사(b34b922): 참석자 창이 열렸고, 이미 든 참석자를 읽는 호출이 보였다.**
+  안전장치는 지켜졌다(아무것도 치지 않음, 폼 변화 없음).
+  - **참석자 창.** Business Meals 경비에서 `?modal=attendees` 로 열렸다. 제목 "참석자", 훅
+    `attendees-dialog`. 검색은 DIV 콤보박스("이름 또는 기업 이메일로 검색")이고, 누르면 입력창이 그 창
+    안이 아니라 **새로 뜬 다른 창(제목·훅 없는 팝오버)** 안에 생긴다. 창 안의 훅:
+    `att-btn-advanced-options`, `sat-btn-remove-attendee`, `sat-btn-create-group`,
+    `copy-from-request`, `name`, `sat-btn-save`, `sat-btn-cancel`, 행마다 체크박스.
+    → 조사는 그 팝오버가 우리가 누른 콤보박스의 것이라고 확인될 때만 그 입력창에 친다(누른 뒤에 생겼고,
+    경비 상세 칸을 품지 않고, 다른 제목의 창이 아니며, aria-controls/owns · 초점 이동 · 목록 그릇의
+    자동완성 입력창 중 하나).
+  - **이미 든 참석자를 읽는 길.** 창이 열릴 때 구형 라우터 `Attendee.GetAttendeesForProdCode` 가 나간다
+    (스위치 헤더 camelcase/fixjson/x-nui = Y). `data` 는 **자리로 넘기는 값 23개의 배열**이고, 응답의
+    `records[]` 에 `atnKey, atnTypeKey, atnTypeCode, firstName, lastName, emailAddress, empKey,
+    externalId, versionNumber, currentVersion, transactionAmount, approvedAmount, instanceCount,
+    isDeleted, crnKey` 가 있다. **23개 자리에 무엇이 들어가는지 알면** `verify_edit` 가 참석자 이름을
+    화면이 아니라 API 로 읽을 수 있다 → 조사가 자리마다 형·길이·아는 ID(expenseId, reportId, rptKey,
+    rpeKey, empKey, crnKey, userId)와 같은지를 남긴다(`calls[].args`). 저장 경로는 아직 그대로 둔다 -
+    다음 실행의 START 흐름이 화면의 저장 호출을 잡은 뒤에 본다.
+  - 같이 나간 호출:
+    `FormsAndFields.GetAttendeeListFieldsForEntry`(구형),
+    `GetAttendeesMeta(reportId, expenseId, rptKey, userId, contextRole)` → `attendeesMetaData {rpeKey,
+    crnKey(int), areKey, uiParentRpeKey, canCopyFromRequest, showCopyFromRequest}`,
+    `GetExpenseProviderData(reportId, userId, contextRole, includeCXP, includeAttendeeTypes)` → 최상위
+    `empKey`, `attendeeSettings`, `legacyReportDetails.policyExpenseTypes.expenseTypesList[]`
+    (`expKey, expCode, name, unallowAtnTypeKeys, defaultAtnTypeKey, allowEditAtnAmt …`), 그리고
+    `attendeeTypes @include(if: $includeAttendeeTypes) {atnTypeKey, atnTypeCode, name, isDeleted …}` -
+    **참석자 유형을 GraphQL 로 주는 필드가 있다**(아직 쓰지 않는다. 구형 라우터를 대신할 수 있을지 볼 것),
+    `GetMRUAttendees(includeAtnTypeKeys:[정수 2개], excludeKeys:[], allowedAtnTypeKeys, userId)` →
+    `mruAttendees[10] {atnKey, atnTypeKey, 이름, emailAddress, versionNumber …}`.
+    유형 키가 10개가 아니라 **2개**다 - 이 경비유형에 허용된 것만 넘기는 것으로 보인다
+    (`unallowAtnTypeKeys` 를 뺀 것인지 조사가 남긴다: `type_key_relations`). 우리 검색이 400 인 이유가
+    여기 있을 수 있다.
+  - **참석자 유형을 묻는 화면의 방식.** `Attendee.GetAttendeeTypes` 의 `data` 는
+    `{forEmpKey: <GetExpenseProviderData 의 empKey>}` 이고 **x-nui 헤더가 없다**. `forEmpKey=userId` 가
+    null 이던 이유다(empKey 는 userId 가 아니다).
+    → 실제 경로(`attendee_type_keys`)를 이 방식으로 바꾸는 일은 따로 진행한다. empKey 는
+    `query GetExpenseProviderData { empKey }`(화면 문서의 부분)로 읽을 수 있을 것이다 - 조사가 이 방식도
+    시험해 `attendee_types` 에 남긴다.
+  - **숙박.** 자식 행과 날짜는 폼이 아니라 `employee.expenseReport.entry(expenseId)` 아래에 있다:
+    `travel {hotelCheckinDate, hotelCheckoutDate}`, `itemizations[] {id, transactionAmount{value,
+    currencyCode}, transactionDate, expenseType, approvedAmount, rpeKey, attendeeCount, meta}`.
+    변수는 `$expenseId: String!` 류다(폼 쪽은 `ID!`). 우리가 폼 아래에 넣어 본 선택 셋은 그래서 400 이었다.
+    화면 문서로는 2박 = 자식 2줄, 합 = 원래 금액, 자식 유형 Hotel 로 읽혔다.
+    → 조사의 `lodging` 절이 화면 문서의 그 부분만 남긴 질의로 읽는다. 실제 경로의 숙박 확인
+    (`verify_edit` 은 아직 목록의 `hasItemizations` 만 본다)을 이 길로 바꾸는 일은 따로 진행한다.

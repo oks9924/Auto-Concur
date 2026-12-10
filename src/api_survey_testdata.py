@@ -50,8 +50,9 @@ MODAL_GONE_JS = "() => {" + s.PANEL_FN + " return !panel(); }"
 SAFE_OPTION_FN = s.PANEL_FN + fe.REAL_ATTENDEE_FN + fe.MATCH_NAME_FN + """
   const safe = (o) => {
     const p = panel(), a = document.activeElement;
-    if (!p || !a || !p.contains(a)) return false;
-    if (p.contains(o)) return true;
+    const pop = document.querySelector('[data-auto-attendee-popover="1"]');   // 확인된 검색 팝오버
+    if (!p || !a || !(p.contains(a) || (pop && pop.contains(a)))) return false;
+    if (p.contains(o) || (pop && pop.contains(o))) return true;
     const box = o.closest('[role="listbox"]');
     const ids = ((a.getAttribute('aria-controls') || '') + ' ' + (a.getAttribute('aria-owns') || '')).split(/\\s+/);
     if (box && box.id && ids.includes(box.id)) return true;

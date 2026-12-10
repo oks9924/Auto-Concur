@@ -19,12 +19,24 @@ function spawn() {
   setTimeout(() => document.getElementById('srch').focus(), 0);
 }
 document.addEventListener('input', e => {
-  if (e.target.id !== 'srch' || e.target.value.length < 3) return;
+  if (!['srch', 'popin'].includes(e.target.id) || e.target.value.length < 3) return;
   const one = '<li role="option" onmousedown="pick()">Hong Gildong</li>';
-  document.getElementById('opts').innerHTML = one.repeat(window.OPTIONS || 1);
+  document.getElementById(e.target.id === 'popin' ? 'popopts' : 'opts').innerHTML = one.repeat(window.OPTIONS || 1);
 });
+// 실측(다섯 번째 조사): 검색 콤보박스를 누르면 입력창이 창 안이 아니라 새로 뜬 팝오버(제목·훅 없는 dialog)에 생긴다
+function pop(mode) {
+  const d = document.createElement('div');
+  d.setAttribute('role', 'dialog');
+  d.id = 'popover';
+  d.style.cssText = 'position:fixed;top:420px;left:520px;width:300px;height:120px';
+  d.innerHTML = (mode === 'form' ? '<input name="vendorName" value="x">' : '')
+    + '<div>검색</div><input type="text" id="popin"><ul id="popopts"></ul>';
+  document.body.appendChild(d);
+  if (mode === 'focus') setTimeout(() => document.getElementById('popin').focus(), 0);
+}
 function pick() {
   document.getElementById('opts').innerHTML = '';
+  if (document.getElementById('popopts')) document.getElementById('popopts').innerHTML = '';
   document.getElementById('rows').innerHTML =
     '<div role="row" data-testid="data-row"><span data-nuiexp="name">Hong Gildong</span></div>';
   if (window.DIRTY) document.querySelector('[name="vendorName"]').value = 'changed';
@@ -58,6 +70,13 @@ KO_DIALOG = '''<div role="dialog" data-nuiexp="attendees-dialog" style="position
   <span id="slot"></span></div>
  <ul id="opts"></ul><div id="rows"></div>
  %s
+</div>'''
+# 실측한 모양: DIV 콤보박스 '이름 또는 기업 이메일로 검색', 누르면 팝오버가 따로 뜬다
+POP_DIALOG = '''<div role="dialog" data-nuiexp="attendees-dialog" style="position:fixed;top:5px;left:520px;width:400px;height:400px">
+ <h2>참석자</h2>
+ <div role="combobox" aria-label="이름 또는 기업 이메일로 검색" %s style="width:200px;height:30px" onmousedown="pop('%s')">참석자 추가</div>
+ <ul id="opts"></ul><div id="rows"></div>
+ <button data-nuiexp="sat-btn-save" onclick="note('save-inside'); this.closest('[role=dialog]').remove()">저장</button>
 </div>'''
 EN_DIALOG = '''<div role="dialog" aria-label="Attendees" style="position:fixed;top:5px;left:520px;width:400px;height:300px">
  <input type="checkbox"><input type="text" id="en" placeholder="Search by name or email"></div>'''
@@ -135,6 +154,32 @@ def test_attendee_dialog_search_box_is_typed_into(screen):
     assert out['leaving']['form_changed'] is False and TERM not in str(out)
 
 
+@pytest.mark.parametrize('attrs, mode, signal', [
+    ('aria-controls="popover"', 'plain', 'aria-controls/owns 가 가리킴'),
+    ('aria-owns="popopts"', 'plain', 'aria-controls/owns 가 가리킴'),
+    ('', 'focus', '누른 뒤 초점이 그 입력창으로 감'),
+])
+def test_popover_input_tied_to_the_clicked_combobox_is_typed_into(screen, attrs, mode, signal):
+    show, notes = screen
+    out = watch(show(FORM % '' + POP_DIALOG % (attrs, mode)))
+    box = out['search_box']
+    assert typed_into(notes) == ['popin'] and 'save-inside' not in notes
+    assert box['typed'] and box['popover_signal'] == signal and box['panel'] == 'attendee'
+    assert box['how'] == '라벨이 이름·이메일 검색 → 그 콤보박스의 팝오버 입력창'
+    assert out['leaving']['form_changed'] is False
+
+
+@pytest.mark.parametrize('attrs, mode', [
+    ('', 'plain'),                              # 새 창에 입력창이 있지만 콤보박스와 이어진 신호가 없다
+    ('aria-controls="popover"', 'form'),        # 이어져 있어도 경비 상세의 칸을 품고 있다
+])
+def test_unrelated_new_dialog_with_an_input_is_not_typed_into(screen, attrs, mode):
+    show, notes = screen
+    box = watch(show(FORM % '' + POP_DIALOG % (attrs, mode)))['search_box']
+    assert notes == [] and box['found'] is False and 'typed' not in box
+    assert '팝오버에도 입력창이 없습니다' in box['reason']
+
+
 def test_english_attendee_dialog(screen):
     show, notes = screen
     box = watch(show(FORM % '' + EN_DIALOG))['search_box']
@@ -210,6 +255,14 @@ def test_test_data_saves_only_inside_the_attendee_dialog(screen):
     out = add(show(FORM % '' + KO_DIALOG % SAVE_INSIDE))
     assert out['saved'] is True and out['matching_options'] == 1 and out['modal_closed_after_save'] is True
     assert typed_into(notes) == ['srch'] and 'save-inside' in notes and 'save-outside' not in notes
+
+
+def test_test_data_works_through_the_search_popover(screen):
+    """검색 결과가 팝오버 안에 떠도 고르고, 저장은 참석자 창 안의 버튼으로 한다."""
+    show, notes = screen
+    out = add(show(FORM % '' + POP_DIALOG % ('aria-controls="popover"', 'plain')))
+    assert out['saved'] is True and out['matching_options'] == 1
+    assert typed_into(notes) == ['popin'] and 'save-inside' in notes and 'save-outside' not in notes
 
 
 def test_test_data_never_clicks_a_save_button_outside_the_dialog(screen):
