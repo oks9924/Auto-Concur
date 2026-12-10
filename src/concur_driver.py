@@ -97,7 +97,7 @@ class Driver:
         if not wanted:
             return None
         _, user_id, _ = gq.ids(self.page)
-        keys = gq.attendee_type_keys(self.page, user_id)
+        keys = gq.search_type_keys(self.page, user_id)
         chosen = []
         for query in wanted:
             found = gq.search_attendees(self.page, query, keys)

@@ -773,3 +773,24 @@ C단계가 하는 일에 **전부 대응되는 작전이 있다.**
        `sat-btn-remove-attendee` → 표가 비면 창 안의 `sat-btn-save`(phase `remove`). 목록 API 의 수가 0 인지 본다.
     하나라도 확실하지 않으면 멈추고(저장하지 않고 나온다) 손으로 고칠 것을 콘솔에 한국어로 적는다
     (`manual_fix`). 저장 뒤 수가 1 이 아니면(예: 본인이 기본 참석자로 같이 들어감) 빼지 않고 멈춘다.
+- **2026-12-10 참석자 검색을 화면 문서로 바꿨다**(여섯 번째 실측, `inspect-out/survey6-search.json`).
+  - 우리가 줄여 만든 `GetAttendeesByPredictiveSearch` 는 실제 계정에서 HTTP 400 이었다. 이제
+    화면이 보낸 문서를 그대로 보낸다(`src/concur_attendee_search_document.py`, 2926자, sha256 고정 -
+    `tests/test_graphql_attendee_search.py`). `$userId` 기본값은 조사가 가린 `"<str>"` 그대로라
+    **userId 를 항상 변수로 넘긴다.**
+  - 변수: `searchTerms`, `includeInactiveEmp=false`, `includeAttendeeDetails=false`, `excludeKeys=[]`,
+    `userId`, `includeAtnTypeKeys` = `allowedAtnTypeKeys` = 유형 키. 화면은 두 자리에 정수 2개씩을
+    보냈다(`allowedAtnTypeKeys` 값은 가려져 있어 같은 목록이라는 것은 추정이다).
+  - 유형 키: `gq.ATTENDEE_TYPE_KEYS` 를 정해 뒀으면 그것, 아니면 `GetAttendeeTypes` 의 전체 키
+    (`gq.search_type_keys`). 화면은 Business Meals (Staff Only) 에서 10개 중 `[2, 2001]` 만 보냈는데
+    **경비유형마다 그 둘을 고르는 규칙은 아직 모른다** - 그래서 기본값은 비워 뒀다.
+  - 전체 목록이 **HTTP 400** 이면 한 번만 좁혀서 다시 묻는다(`gq.staff_or_guest_keys`): `atnTypeCode`
+    에 `EMP` 나 `GUEST` 가 들어 있고 `isIncluded` 가 명시적으로 N/false 가 아닌 유형. `permitAdds`,
+    `isPublic` 은 보지 않는다. **실제 레코드 값으로 확인한 규칙이 아니라 추정이다.** 좁혀서 된 세션은
+    다음 사람부터 좁힌 키로 바로 묻는다. 정해 둔 키가 400 이면 다시 묻지 않는다.
+  - 실패는 전부 `NotSent` → 화면 경로. 응답은 `data.attendeesByPredictiveSearch.attendees[]`
+    (`atnKey, atnTypeKey, atnTypeCode, firstName, lastName, preferredName, emailAddress,
+    versionNumber …`). 묶음(`AttendeeGroup`, `atnKey` 없음)은 후보에서 뺀다. `pick_attendee` 의 규칙은
+    그대로다 - 메일 계정 이름이 유일하게 맞거나, 이름이 유일하게 맞을 때만 고른다.
+  - **저장(`SaveExpenseAttendees`)은 건드리지 않았다.** 아직 실측하지 못했다.
+  - 아직 실전에서 확인하지 않은 것: 전체 키 10개를 화면 문서가 받아 주는지, 좁히는 규칙이 맞는지.

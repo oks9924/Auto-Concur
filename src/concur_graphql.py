@@ -78,6 +78,8 @@ _POSTED = {'ok': None}  # None: 아직 모름, True: 됨, False: 거부됨(이 �
 class GraphQLError(Exception):
     """호출이 실패했거나 응답 모양이 예상과 다르다. 추측해서 메우지 않는다."""
 
+    status: int | None = None  # HTTP 상태로 거절됐을 때만 채운다 (참석자 검색이 400 을 가린다)
+
 
 def _why(res) -> str:
     """오류 응답의 본문을 짧게 붙인다. GraphQL 은 거기에 이유를 적는다.
@@ -107,7 +109,9 @@ def call(ctx, name: str, query: str, variables: dict) -> dict:
     except Exception as exc:  # 네트워크·세션 문제
         raise GraphQLError(f'{name} 호출 실패: {type(exc).__name__}: {exc}') from exc
     if not res.ok:
-        raise GraphQLError(f'{name} 호출이 HTTP {res.status} 를 받았습니다' + _why(res))
+        refused = GraphQLError(f'{name} 호출이 HTTP {res.status} 를 받았습니다' + _why(res))
+        refused.status = res.status
+        raise refused
     try:
         body = res.json()
     except Exception as exc:
@@ -734,24 +738,14 @@ LEGACY_PATH = '/expense/expenseDotNet/Proxy/expenseRouter.ashx'
 LEGACY_HEADERS = {'content-type': 'application/json',
                   'camelcase': 'Y', 'fixjson': 'Y', 'x-nui': 'Y'}
 
-SEARCH_ATTENDEES = '''query GetAttendeesByPredictiveSearch($searchTerms: String!, $includeInactiveEmp: Boolean!, $includeAtnTypeKeys: [Int!]!, $excludeKeys: [String!]!) {
-  attendeesByPredictiveSearch(
-    searchTerms: $searchTerms
-    includeInactiveEmp: $includeInactiveEmp
-    includeAtnTypeKeys: $includeAtnTypeKeys
-    excludeKeys: $excludeKeys
-  ) {
-    attendees {
-      atnKey
-      atnTypeCode
-      versionNumber
-      firstName
-      lastName
-      preferredName
-      emailAddress
-    }
-  }
-}'''
+# 화면이 보내는 문서 그대로다(2026-12-10 여섯 번째 실측). 우리가 줄여 만든 문서는 실제 계정에서
+# HTTP 400 이었다. 문서는 `concur_attendee_search_document` 에 해시로 고정해 둔다.
+from .concur_attendee_search_document import DOCUMENT as SEARCH_ATTENDEES  # noqa: E402
+
+# 검색에 넘길 참석자 유형 키를 손으로 정해 둘 자리. 비어 있으면 `GetAttendeeTypes` 의 키를 쓴다.
+# 화면은 Business Meals (Staff Only) 에서 [2, 2001] 을 보냈다(유형 10개 중 2개). 경비유형마다
+# 어떤 키를 고르는지 규칙은 아직 모른다 - 그래서 기본값으로 박아 두지 않는다.
+ATTENDEE_TYPE_KEYS: tuple[int, ...] = ()
 
 SAVE_ATTENDEES = '''mutation SaveExpenseAttendees($userId: String!, $contextRole: ContextRoleType!, $params: SaveAttendeesLegacyParams!, $skip: Boolean! = false) {
   employee(userId: $userId, contextRole: $contextRole) {
@@ -938,7 +932,12 @@ def emp_key(page) -> str:
 
 
 def attendee_type_keys(page, user_id: str) -> list[int]:
-    """검색에 넘길 참석자 유형 키(`includeAtnTypeKeys`). 구형 라우터 `Attendee.GetAttendeeTypes`.
+    """검색에 넘길 참석자 유형 키(`includeAtnTypeKeys`). `attendee_types` 의 키만 준다."""
+    return [r['atnTypeKey'] for r in attendee_types(page, user_id)]
+
+
+def attendee_types(page, user_id: str) -> list[dict]:
+    """지워지지 않은 참석자 유형 레코드. 구형 라우터 `Attendee.GetAttendeeTypes`.
 
     화면이 부르는 대로 먼저 부른다(2026-12-10 실측): `forEmpKey` = `emp_key()`, `x-nui` 없이
     -> records 10건. empKey 를 못 읽거나 그 호출이 비면 전에 된 모양으로 물러선다.
@@ -971,12 +970,12 @@ def attendee_type_keys(page, user_id: str) -> list[int]:
             tried.append(f'{label}: {exc}')
             continue
         records = ((body.get('attendee_GetAttendeeTypes') or {}).get('records')) or []
-        keys = [r['atnTypeKey'] for r in records
+        kept = [r for r in records
                 if isinstance(r, dict) and isinstance(r.get('atnTypeKey'), int)
                 and str(r.get('isDeleted', 'N')).upper() != 'Y']
-        if keys:
-            _say_once('atn-source', f'  (참석자 유형 목록: {label} 로 {len(keys)}개를 받았습니다)')
-            return keys
+        if kept:
+            _say_once('atn-source', f'  (참석자 유형 목록: {label} 로 {len(kept)}개를 받았습니다)')
+            return kept
         tried.append(f'{label}: 0건')
     raise NotSent('참석자 유형 목록이 비어 있습니다 (' + ' / '.join(tried) + ')')
 
@@ -993,12 +992,96 @@ def _local_part(text: str) -> str:
     return head.strip().casefold()
 
 
-def search_attendees(page, terms: str, type_keys: list[int]) -> list[dict]:
-    data = call(page.context, 'GetAttendeesByPredictiveSearch', SEARCH_ATTENDEES,
-                {'searchTerms': terms, 'includeInactiveEmp': False,
-                 'includeAtnTypeKeys': type_keys, 'excludeKeys': []})
+def _int_keys(keys) -> list[int]:
+    return [k for k in (keys or ()) if isinstance(k, int) and not isinstance(k, bool)]
+
+
+def search_type_keys(page, user_id: str) -> list[int]:
+    """검색에 넘길 유형 키. `ATTENDEE_TYPE_KEYS` 를 정해 뒀으면 그것, 아니면 `GetAttendeeTypes` 의 키."""
+    return _int_keys(ATTENDEE_TYPE_KEYS) or attendee_type_keys(page, user_id)
+
+
+def _off(value) -> bool:
+    """레코드의 표시 값이 '아니오'인가. 구형 라우터는 'Y'/'N' 글자로도, 참/거짓으로도 준다."""
+    return value is False or str(value).strip().upper() in ('N', 'FALSE', '0')
+
+
+def staff_or_guest_keys(records: list[dict]) -> list[int]:
+    """직원·사업상 손님으로 보이는 유형의 키. 전체 목록이 400 일 때 한 번 좁혀 보는 데만 쓴다.
+
+    규칙: `atnTypeCode` 에 EMP(SYSEMP, EMPL, EMPLOYEE …) 나 GUEST(BUSGUEST …) 가 들어 있고,
+    `isIncluded` 가 명시적으로 '아니오'가 아닌 것.
+    `permitAdds`(새 참석자를 만들 수 있는가)와 `isPublic` 은 보지 않는다 - 이미 있는 사람을
+    찾는 것과 무관하거나 뜻을 실측하지 못했다. 실제 레코드 값으로 확인한 규칙이 아니라 추정이다.
+    좁힌 목록으로도 안 되면 멈추고 화면 경로로 간다.
+    """
+    keys = []
+    for r in records:
+        if not isinstance(r, dict) or not _int_keys([r.get('atnTypeKey')]):
+            continue
+        code = str(r.get('atnTypeCode') or '').upper()
+        if ('EMP' in code or 'GUEST' in code) and not _off(r.get('isIncluded')):
+            keys.append(r['atnTypeKey'])
+    return keys
+
+
+# 세션 주소 -> (세션, 400 이던 전체 키, 좁혀서 된 키). 사람마다 400 을 다시 받지 않으려고 둔다.
+_NARROWED: dict[int, tuple[object, tuple, list]] = {}
+
+
+def _search(ctx, query: str, keys: list[int], user_id: str) -> list[dict]:
+    """화면이 보낸 변수 꼴 그대로(2026-12-10 실측). 읽기다."""
+    data = call(ctx, 'GetAttendeesByPredictiveSearch', SEARCH_ATTENDEES, {
+        'includeAttendeeDetails': False, 'userId': user_id, 'searchTerms': query,
+        'includeInactiveEmp': False, 'includeAtnTypeKeys': list(keys), 'excludeKeys': [],
+        'allowedAtnTypeKeys': list(keys)})
     found = (data.get('attendeesByPredictiveSearch') or {}).get('attendees')
-    return [a for a in (found or []) if isinstance(a, dict) and a.get('atnKey')]
+    if not isinstance(found, list):
+        raise GraphQLError('GetAttendeesByPredictiveSearch 응답에 attendees 목록이 없습니다')
+    # 묶음(AttendeeGroup)은 atnKey 가 없다 - 사람만 남긴다
+    return [a for a in found if isinstance(a, dict) and a.get('atnKey')]
+
+
+def search_attendees(page, query: str, keys: list[int]) -> list[dict]:
+    """참석자 후보를 찾는다. 읽기만 한다. 실패는 전부 NotSent 다 - 화면 경로가 이어받는다.
+
+    유형 키는 `ATTENDEE_TYPE_KEYS` 를 정해 뒀으면 그것, 아니면 넘겨받은 `keys`
+    (`attendee_type_keys` 의 전체 목록)다. `includeAtnTypeKeys` 와 `allowedAtnTypeKeys` 에 같은
+    목록을 넣는다(화면도 두 자리에 같은 개수를 보냈다).
+
+    전체 목록으로 **HTTP 400** 이면 `staff_or_guest_keys` 로 좁혀 한 번만 다시 묻는다. 화면은
+    유형 10개 중 2개만 보냈고, 전체를 받아 주는지는 모른다. 손으로 정한 키가 400 이면 다시
+    묻지 않는다 - 정한 사람이 고쳐야 한다.
+    """
+    _, user_id, _ = ids(page)
+    ctx = page.context
+    configured = _int_keys(ATTENDEE_TYPE_KEYS)
+    keys = configured or _int_keys(keys)
+    if not keys:
+        raise NotSent('검색에 넘길 참석자 유형 키가 없습니다')
+    known = _NARROWED.get(id(ctx))
+    if not configured and known is not None and known[0] is ctx and known[1] == tuple(keys):
+        try:                           # 이 세션에서 전체 목록이 이미 400 이었다 - 좁힌 것으로 바로 묻는다
+            return _search(ctx, query, known[2], user_id)
+        except GraphQLError as exc:
+            raise NotSent(str(exc)) from exc
+    try:
+        return _search(ctx, query, keys, user_id)
+    except GraphQLError as exc:
+        if exc.status != 400 or configured:
+            raise NotSent(str(exc)) from exc
+        refused = exc
+    narrowed = [k for k in staff_or_guest_keys(attendee_types(page, user_id)) if k in keys]
+    if not narrowed or narrowed == keys:
+        raise NotSent(f'{refused} (유형 키 {len(keys)}개를 더 좁히지 못했습니다)') from refused
+    try:
+        found = _search(ctx, query, narrowed, user_id)
+    except GraphQLError as exc:
+        raise NotSent(f'{exc} (유형 키 {len(keys)}개와 좁힌 {len(narrowed)}개 모두 안 됐습니다)') from exc
+    _NARROWED[id(ctx)] = (ctx, tuple(keys), narrowed)
+    _say_once('atn-narrowed', f'  (참석자 검색: 유형 키 {len(keys)}개는 HTTP 400, '
+                              f'직원·손님 유형 {len(narrowed)}개로 됐습니다)')
+    return found
 
 
 def pick_attendee(query: str, found: list[dict]):
@@ -1007,18 +1090,28 @@ def pick_attendee(query: str, found: list[dict]):
     메일 주소를 적었으면 `emailAddress` 로 정확히 맞춘다. 화면 이름을 토막 내서
     맞추던 것보다 확실하다 - 'kyungsik.oh' 가 'Oh Kyungsik' 과 안 맞던 문제가
     여기서는 생기지 않는다.
+
+    화면 문서의 응답(2026-12-10)은 이름이 `preferredName` 에만 있거나 `firstName`/`lastName`
+    에만 있을 수 있고 나머지는 null 이다. 있는 것만 본다. 메일이 맞는 사람이 여럿이거나
+    이름이 맞는 사람이 여럿이면 고르지 않는다.
     """
     from .fix_expenses import name_matches
+
+    def text(a, key):
+        value = a.get(key)
+        return value.strip() if isinstance(value, str) else ''
+    found = [a for a in found if isinstance(a, dict)]
     want = _local_part(query)
-    exact = [a for a in found if _local_part(a.get('emailAddress') or '') == want and want]
+    exact = [a for a in found if want and _local_part(text(a, 'emailAddress')) == want]
     if len(exact) == 1:
         return exact[0]
     if exact:
         return None  # 여럿이면 고르지 않는다
+
     def shown(a):
-        full = ' '.join(x for x in (a.get('firstName'), a.get('lastName')) if x)
-        return [x for x in (full, a.get('preferredName'), a.get('emailAddress')) if x]
-    loose = [a for a in found if any(name_matches(query, text) for text in shown(a))]
+        full = ' '.join(x for x in (text(a, 'firstName'), text(a, 'lastName')) if x)
+        return [x for x in (full, text(a, 'preferredName'), text(a, 'emailAddress')) if x]
+    loose = [a for a in found if any(name_matches(query, x) for x in shown(a))]
     return loose[0] if len(loose) == 1 else None
 
 
