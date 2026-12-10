@@ -1,6 +1,8 @@
 """Concur API 조사 (변경 없음). 남은 문제를 실제 리포트에서 확인하고 결과를 파일 하나로 남긴다.
 
-    python -m src.api_survey            # 또는 첫 화면 '설정 · 도구' → 'Concur API 조사 (변경 없음)'
+    survey.bat                          # 또는 python -m src.api_survey [작업 폴더]
+
+일반 사용자가 쓰는 run.bat(프로그램 창)과는 분리돼 있다. 개발·조사용이다.
 
 **아무것도 쓰지 않는다.** 읽기 질의만 보내고, 참석자 창은 열기만 하고 저장하지 않는다.
 쓰기 작전(mutation)은 이 파일에 없다 - 테스트로 강제한다.
@@ -450,10 +452,30 @@ def run_in_browser(folder: Path | None = None, cfg: dict | None = None) -> int:
         pw.stop()
 
 
-def main() -> int:
-    from . import console
+def _last_work_folder(cfg: dict) -> Path | None:
+    """첫 화면에 마지막으로 쓴 전표 폴더·조회 기간의 작업 폴더. 해외 결제를 전표와 견줄 때 쓴다."""
+    try:
+        from .date_input import parse_date
+        from .work_folder import resolve
+        first, last = parse_date(cfg.get('period_from', '')), parse_date(cfg.get('period_to', ''))
+        if not (first and last):
+            return None
+        folder = resolve(paths.folder(cfg.get('downloads_dir') or ''), first, last)
+        return folder if folder.is_dir() else None
+    except Exception:
+        return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    """survey.bat 이 부른다. 인수로 작업 폴더를 주면 그 폴더의 전표와 견준다."""
+    import sys
+    from . import console, settings
     console.setup()
-    return run_in_browser(None)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cfg = settings.load()
+    folder = Path(argv[0]) if argv else _last_work_folder(cfg)
+    print(f'전표와 견줄 작업 폴더: {folder or "(없음 - 해외 결제 금액 비교는 건너뜁니다)"}')
+    return run_in_browser(folder, cfg)
 
 
 if __name__ == '__main__':

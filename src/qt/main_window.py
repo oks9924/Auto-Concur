@@ -116,8 +116,7 @@ class MainWindow(QMainWindow):
                    ('AI 설정', self.show_ai_settings)]
         if secret_store.load():  # AI 기능은 이 PC에 Bedrock 키가 있을 때만
             entries.append(('프로젝트 관리', self.show_projects))
-        entries += [None, ('경비유형 코드 확인', self.step_list_types), ('숙박비 목록 확인', self.step_list_lodging),
-                    None, ('Concur API 조사 (변경 없음)', self.step_survey)]
+        entries += [None, ('경비유형 코드 확인', self.step_list_types), ('숙박비 목록 확인', self.step_list_lodging)]
         for entry in entries:
             if entry is None:
                 menu.addSeparator()
@@ -422,8 +421,7 @@ class MainWindow(QMainWindow):
         self.log.append(text)
         self.set_busy(False, text.strip())
         self.refresh()
-        stay, self._stay_on_log = getattr(self, '_stay_on_log', False), False
-        if ok and not stay:  # 오류·실패 없이 끝났으면 작업 공간으로 돌아가 다음 할 일을 보여 준다. 아니면 로그에 남는다
+        if ok:  # 오류·실패 없이 끝났으면 작업 공간으로 돌아가 다음 할 일을 보여 준다. 아니면 로그에 남는다
             self.show_page(0)
 
     def step_download(self) -> None:
@@ -466,17 +464,6 @@ class MainWindow(QMainWindow):
             return update_concur.run(folder, True, int(self.cfg['date_tolerance_days']), None,
                                      update_concur.pick_sheet(folder, None), cfg=dict(self.cfg))
         self._start('Concur 반영', work, 'Concur 화면에서 결과를 확인해 주세요. 실패한 건이 있으면 위 기록에 남아 있습니다.')
-
-    def step_survey(self) -> None:
-        """남은 API 문제를 실제 리포트에서 읽기만 해서 조사한다. 결과 파일을 개발자에게 보낸다."""
-        folder = self.work_folder(quiet=True)
-
-        def work():
-            from .. import api_survey
-            return api_survey.run_in_browser(folder if folder and folder.is_dir() else None, dict(self.cfg))
-        self._stay_on_log = True  # 결과 파일 경로가 로그에 있다
-        self._start('Concur API 조사 (변경 없음)', work,
-                    'inspect-out 폴더의 api-survey-*.json 파일을 보내 주세요. 실제 이름·금액·ID는 들어 있지 않습니다.')
 
     def step_list_types(self) -> None:
         self._start('경비유형 코드 확인', lambda: _module('fix_expenses').run(False, None, True))

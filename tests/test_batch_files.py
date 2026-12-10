@@ -14,7 +14,7 @@ BATS = sorted(Path(__file__).resolve().parent.parent.glob("*.bat"))
 
 
 def test_배치_파일이_있다():
-    assert {p.name for p in BATS} == {"setup.bat", "run.bat", "run_old.bat", "build_exe.bat", "make_exe.bat"}
+    assert {p.name for p in BATS} == {"setup.bat", "run.bat", "run_old.bat", "survey.bat", "build_exe.bat", "make_exe.bat"}
 
 
 def test_새_화면으로_실행하고_예전_화면도_남긴다():

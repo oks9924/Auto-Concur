@@ -269,6 +269,10 @@ def test_ids_are_asked_once_per_session(monkeypatch):
     page = SimpleNamespace(context=object())
     assert gq.ids(page) == gq.ids(page) == ('R9', 'U', 'TRAVELER')
     assert calls == ['R9']
+    # 다른 세션이 같은 주소를 물려받아도 예전 세션 값을 쓰지 않는다
+    other = SimpleNamespace(context=object())
+    gq._IDS[(id(other.context), 'R9')] = (object(), 'STALE', 'X')
+    assert gq.ids(other) == ('R9', 'U', 'TRAVELER') and calls == ['R9', 'R9']
 
 
 def test_switch_off_uses_screen_driver(monkeypatch):

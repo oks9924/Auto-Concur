@@ -525,7 +525,9 @@ def _write(ctx, name: str, query: str, variables: dict, *, dry: bool) -> dict:
     return data
 
 
-_IDS: dict[tuple[int, str], tuple[str, str]] = {}  # (세션, 리포트) -> (userId, contextRole)
+# (세션 주소, 리포트) -> (세션, userId, contextRole). 세션 객체도 함께 둔다 - 닫힌 세션의 주소를
+# 새 세션이 물려받으면 id() 만으로는 다른 세션의 값을 꺼내게 된다(같은 프로그램에서 여러 번 실행).
+_IDS: dict[tuple[int, str], tuple[object, str, str]] = {}
 
 
 def ids(page) -> tuple[str, str, str]:
@@ -538,13 +540,14 @@ def ids(page) -> tuple[str, str, str]:
     if not report_id:
         raise NotSent('지금 화면에서 리포트 ID를 알 수 없습니다')
     key = (id(page.context), report_id)
-    if key not in _IDS:
+    cached = _IDS.get(key)
+    if cached is None or cached[0] is not page.context:
         try:
-            _IDS[key] = identify(page.context, report_id)
+            user_id, role = identify(page.context, report_id)
         except GraphQLError as exc:
             raise NotSent(str(exc)) from exc
-    user_id, role = _IDS[key]
-    return report_id, user_id, role
+        cached = _IDS[key] = (page.context, user_id, role)
+    return report_id, cached[1], cached[2]
 
 
 def save_fields(page, expense_id: str, fields: dict) -> Saved:

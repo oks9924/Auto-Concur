@@ -59,9 +59,12 @@ def test_entries_summary_with_fake_api(monkeypatch, tmp_path):
     assert '11000' not in json.dumps(out)
 
 
-def test_menu_has_survey():
+def test_survey_is_separate_from_the_program_window():
+    """일반 사용자는 run.bat(프로그램 창)만 쓴다. 조사는 survey.bat 으로만 돈다."""
     from src.qt import main_window
-    assert 'Concur API 조사 (변경 없음)' in inspect.getsource(main_window.MainWindow._fill_tools)
+    assert 'api_survey' not in inspect.getsource(main_window)
+    bat = Path('survey.bat').read_text(encoding='ascii')
+    assert '-m src.api_survey' in bat and 'src.qt' not in bat
 
 
 def test_full_run_against_fake_concur(monkeypatch):
