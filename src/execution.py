@@ -13,6 +13,10 @@ class Task:
     label: str
     apply: object
     verify: object
+    # 다시 보내도 결과가 같은 작업(필드 저장·참석자 명단 교체 등). 이전 기록이 '확인 필요'
+    # 여도, 지금 조회가 '확실히 아직' 이면 이어서 반영한다. 영수증 첨부처럼 두 번 하면
+    # 중복이 생기는 작업은 False 그대로 - 사람이 확인하기 전에는 다시 보내지 않는다.
+    idempotent: bool = False
 
 
 def task_key(report, expense, kind, intent):
@@ -61,7 +65,9 @@ def execute(tasks, journal, guard):
             journal.set(task, 'verified')
             print(f'{here}  이미 반영됨')
             continue
-        if previous in ('running', 'needs_review') or before is None:
+        if before is False and previous in ('running', 'needs_review') and task.idempotent:
+            print(f'{here}  이전 기록은 확인 필요였지만 아직 반영 전으로 확인됐습니다 · 다시 보내도 같은 결과라 이어서 반영합니다')
+        elif previous in ('running', 'needs_review') or before is None:
             journal.set(task, 'needs_review' if previous in ('running', 'needs_review') else 'pending',
                         '이전 작업 또는 현재 상태를 확정할 수 없어 자동 재실행하지 않았습니다.')
             print(f'{here}  확인 필요 · 자동 재실행하지 않음')

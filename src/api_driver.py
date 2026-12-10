@@ -93,6 +93,9 @@ class ApiDetailDriver(DetailDriver):
         if entry.amount is None or entry.when is None:
             # KRW가 아니거나(해외 결제) 값이 비었다. 화면도 같은 이유로 못 읽는다 - 추측하지 않는다.
             raise ar.AttachError('상세 금액 또는 통화 미확인 (API: ' + (entry.note or '값 없음') + ')')
+        if entry.foreign and getattr(self, '_told_foreign', None) != row.expense_id:
+            self._told_foreign = row.expense_id
+            print(f'   ├ 해외 결제 · {entry.foreign} → 원화 {entry.amount:,}원(Concur 환산 금액)으로 전표와 맞춥니다')
         return replace(row, when=entry.when, amount=entry.amount,
                        vendor=entry.vendor or row.vendor, expense_type=entry.expense_type or row.expense_type,
                        raw_date=entry.raw_date, raw_amount=entry.raw_amount, read_problem='')

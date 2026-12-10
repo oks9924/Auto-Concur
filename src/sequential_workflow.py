@@ -225,7 +225,8 @@ def _walk(page, report, folder, cfg, apply, limit, tolerance, targets, queue):
                     intent.pop('row'); intent.pop('type_code')
                     tasks.append(('edit', Task(task_key(report.url, row.expense_id, 'edit', intent),
                         f'{row.when} {row.amount:,}원 · {plan.summary()}',
-                        lambda p=plan: driver.apply_edit(p), lambda p=plan: driver.verify_edit(p))))
+                        lambda p=plan: driver.apply_edit(p), lambda p=plan: driver.verify_edit(p),
+                        idempotent=True)))
                     scheduled['edit'] += 1
             if not apply:
                 for _, task in tasks:

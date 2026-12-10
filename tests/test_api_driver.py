@@ -274,3 +274,67 @@ def test_ids_are_asked_once_per_session(monkeypatch):
 def test_switch_off_uses_screen_driver(monkeypatch):
     monkeypatch.setenv('AUTO_CONCUR_NO_GRAPHQL', '1')
     assert gq.disabled()
+
+
+# --- 2026-12-10 실사용 로그 -----------------------------------------------------
+def test_foreign_expense_uses_krw_posted_amount(monkeypatch):
+    """THB 경비는 transactionAmount 가 현지 통화다. 원화 환산 금액으로 전표와 맞춘다."""
+    gq._POSTED['ok'] = None
+    item = {'expenseId': 'E1', 'summary': {
+        'transactionDate': '2026-11-20', 'transactionAmount': {'value': 1250, 'currencyCode': 'THB'},
+        'postedAmount': {'value': 48210, 'currencyCode': 'KRW'}, 'meta': {'hasReceiptImage': False}}}
+    sent = []
+    monkeypatch.setattr(gq, 'call', lambda ctx, name, query, v: sent.append(query) or
+                        {'reportEntriesDetails': {'reportId': 'R1', 'entries': [item]}})
+    found = gq.entries(None, 'R1', 'U1', 'TRAVELER')
+    assert found[0].amount == 48210 and found[0].foreign == 'THB 1250' and 'postedAmount' in sent[0]
+
+
+def test_posted_amount_query_refused_falls_back_to_base(monkeypatch, capsys):
+    gq._POSTED['ok'] = None
+    item = {'expenseId': 'E1', 'summary': {
+        'transactionDate': '2026-11-20', 'transactionAmount': {'value': 1250, 'currencyCode': 'THB'}}}
+
+    def call(ctx, name, query, v):
+        if 'postedAmount' in query:
+            raise gq.GraphQLError('Cannot query field postedAmount')
+        return {'reportEntriesDetails': {'reportId': 'R1', 'entries': [item]}}
+    monkeypatch.setattr(gq, 'call', call)
+    found = gq.entries(None, 'R1', 'U1', 'TRAVELER')
+    assert found[0].amount is None and 'KRW가 아님' in found[0].note     # 예전처럼 보류
+    assert gq._POSTED['ok'] is False
+    gq._POSTED['ok'] = None
+
+
+def test_attendee_types_try_other_request_shapes(monkeypatch):
+    asked = []
+
+    def legacy(page, action, method, data):
+        asked.append(data)
+        if data:                                   # forEmpKey 를 주면 0건 (실측)
+            return {'attendee_GetAttendeeTypes': {'records': []}}
+        return {'attendee_GetAttendeeTypes': {'records': [{'atnTypeKey': 3}, {'atnTypeKey': 7, 'isDeleted': 'Y'}]}}
+    monkeypatch.setattr(gq, 'legacy', legacy)
+    assert gq.attendee_type_keys(None, 'U1') == [3]
+    assert asked[:2] == [{'forEmpKey': 'U1'}, {}]
+    monkeypatch.setattr(gq, 'legacy', lambda *a: {'attendee_GetAttendeeTypes': {'records': []}})
+    with pytest.raises(gq.NotSent, match='forEmpKey 없이: 0건'):
+        gq.attendee_type_keys(None, 'U1')
+
+
+def test_idempotent_edit_retries_after_needs_review_but_receipt_does_not(tmp_path, capsys):
+    from src.execution import Journal, Task, execute
+    journal = Journal(tmp_path / 'p.json')
+    applied = []
+    state = {'done': False}
+
+    def apply_():
+        applied.append(1)
+        state['done'] = True
+    edit = Task('R|E|edit|h', '입력', apply_, lambda: state['done'], idempotent=True)
+    receipt = Task('R|E|receipt|h', '영수증', lambda: applied.append('r'), lambda: False)
+    journal.set(edit, 'needs_review', '오전 화면 실행 실패')
+    journal.set(receipt, 'needs_review', '오전 화면 실행 실패')
+    assert execute([edit], journal, lambda: None) == 0 and applied == [1]
+    assert journal.state(edit.key) == 'verified'
+    assert execute([receipt], journal, lambda: None) == 1 and 'r' not in applied

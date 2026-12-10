@@ -65,6 +65,16 @@ ENTRIES = '''query GetExistingExpenseEntries($userId: String!, $reportId: String
 }'''
 
 
+# 해외 결제(2026-12-10 실측: THB)는 transactionAmount 가 현지 통화다. 카드 전표는 원화라
+# 그대로는 맞출 수 없다. 같은 목록의 postedAmount(리포트 통화로 환산·게시된 금액, 실측 문서
+# 2026-11-05 의 필드)를 함께 받아 원화일 때만 그 금액으로 맞춘다. 서버가 이 판을 거부하면
+# 기본 질의로 돌아간다 - 보완 때문에 목록 읽기 전체가 멈추면 안 된다.
+ENTRIES_POSTED = ENTRIES.replace(
+    'transactionAmount { value currencyCode }',
+    'transactionAmount { value currencyCode } postedAmount { value currencyCode }')
+_POSTED = {'ok': None}  # None: 아직 모름, True: 됨, False: 거부됨(이 실행에서는 다시 안 씀)
+
+
 class GraphQLError(Exception):
     """호출이 실패했거나 응답 모양이 예상과 다르다. 추측해서 메우지 않는다."""
 
@@ -151,6 +161,7 @@ class Entry:
     raw_date: str = ''
     raw_amount: str = ''
     note: str = ''
+    foreign: str = ''   # 해외 결제면 현지 금액(예: 'THB 1,250'). amount 는 원화 환산액
 
 
 def _as_date(value) -> tuple[date | None, str]:
@@ -181,8 +192,17 @@ def _as_amount(money) -> tuple[int | None, str]:
 
 
 def entries(ctx, report_id: str, user_id: str, context_role: str) -> list[Entry]:
-    data = call(ctx, 'GetExistingExpenseEntries', ENTRIES,
-                {'userId': user_id, 'reportId': report_id, 'contextRole': context_role})
+    variables = {'userId': user_id, 'reportId': report_id, 'contextRole': context_role}
+    data = None
+    if _POSTED['ok'] is not False:
+        try:
+            data = call(ctx, 'GetExistingExpenseEntries', ENTRIES_POSTED, variables)
+            _POSTED['ok'] = True
+        except GraphQLError as exc:
+            _POSTED['ok'] = False
+            _say_once('posted', f'  (원화 환산 금액을 받지 못해 기본 목록으로 읽습니다: {exc})')
+    if data is None:
+        data = call(ctx, 'GetExistingExpenseEntries', ENTRIES, variables)
     details = data.get('reportEntriesDetails') or {}
     if details.get('reportId') != report_id:
         raise GraphQLError('목록 응답의 리포트 ID가 요청과 다릅니다')
@@ -194,6 +214,13 @@ def entries(ctx, report_id: str, user_id: str, context_role: str) -> list[Entry]
         summary = (item or {}).get('summary') or {}
         when, why_date = _as_date(summary.get('transactionDate'))
         amount, why_amount = _as_amount(summary.get('transactionAmount'))
+        foreign = ''
+        if amount is None and why_amount.startswith('KRW가 아님'):
+            posted, _ = _as_amount(summary.get('postedAmount'))
+            if posted is not None:
+                money = summary.get('transactionAmount') or {}
+                foreign = f"{money.get('currencyCode')} {money.get('value')}"
+                amount, why_amount = posted, ''
         meta = summary.get('meta') or {}
         found.append(Entry(
             expense_id=item.get('expenseId') or summary.get('id') or '',
@@ -207,7 +234,7 @@ def entries(ctx, report_id: str, user_id: str, context_role: str) -> list[Entry]
             attendee_count=summary.get('attendeeCount') if isinstance(summary.get('attendeeCount'), int) else None,
             raw_date=str(summary.get('transactionDate') or ''),
             raw_amount=str((summary.get('transactionAmount') or {}).get('value', '')),
-            note='; '.join(x for x in (why_date, why_amount) if x)))
+            note='; '.join(x for x in (why_date, why_amount) if x), foreign=foreign))
     return found
 
 
@@ -752,20 +779,36 @@ def legacy(page, action: str, method: str, data) -> dict:
 
 
 def attendee_type_keys(page, user_id: str) -> list[int]:
-    """검색에 넘길 참석자 유형 키. `forEmpKey` 가 userId 와 같은 값이라고 본다.
+    """검색에 넘길 참석자 유형 키(`includeAtnTypeKeys`). 구형 라우터 `Attendee.GetAttendeeTypes`.
 
-    둘 다 같은 꼴(len33-128)이라 그렇게 추정한다. 틀리면 records 가 비어서
-    이 함수가 멈추고, 부르는 쪽이 화면 경로로 간다 - 조용히 빈 목록으로
-    검색하지 않는다(그러면 후보가 안 나와서 참석자를 못 찾는다).
+    `forEmpKey` 가 GraphQL userId 와 같다는 추정(2026-11-05)은 2026-12-10 실측에서
+    틀렸다(records 0건). 그래서 요청 모양을 몇 가지 시도하고, 된 것을 기억해 로그에 남긴다.
+    모두 비면 멈추고 부르는 쪽이 화면 경로로 간다 - 빈 목록으로 검색하지 않는다
+    (그러면 후보가 안 나와 참석자를 못 찾는다).
     """
-    body = legacy(page, 'Attendee', 'GetAttendeeTypes', {'forEmpKey': user_id})
-    records = ((body.get('attendee_GetAttendeeTypes') or {}).get('records')) or []
-    keys = [r['atnTypeKey'] for r in records
-            if isinstance(r, dict) and isinstance(r.get('atnTypeKey'), int)
-            and str(r.get('isDeleted', 'N')).upper() != 'Y']
-    if not keys:
-        raise NotSent('참석자 유형 목록이 비어 있습니다 (forEmpKey 가 다를 수 있습니다)')
-    return keys
+    tried = []
+    for label, data in _ATTENDEE_TYPE_REQUESTS(user_id):
+        try:
+            body = legacy(page, 'Attendee', 'GetAttendeeTypes', data)
+        except NotSent as exc:
+            tried.append(f'{label}: {exc}')
+            continue
+        records = ((body.get('attendee_GetAttendeeTypes') or {}).get('records')) or []
+        keys = [r['atnTypeKey'] for r in records
+                if isinstance(r, dict) and isinstance(r.get('atnTypeKey'), int)
+                and str(r.get('isDeleted', 'N')).upper() != 'Y']
+        if keys:
+            _say_once('atn-source', f'  (참석자 유형 목록: {label} 로 {len(keys)}개를 받았습니다)')
+            return keys
+        tried.append(f'{label}: 0건')
+    raise NotSent('참석자 유형 목록이 비어 있습니다 (' + ' / '.join(tried) + ')')
+
+
+def _ATTENDEE_TYPE_REQUESTS(user_id: str):
+    """시도할 요청 모양. 앞의 것이 되면 뒤는 묻지 않는다."""
+    yield 'forEmpKey=userId', {'forEmpKey': user_id}
+    yield 'forEmpKey 없이', {}
+    yield 'forEmpKey=null', {'forEmpKey': None}
 
 
 def _local_part(text: str) -> str:
